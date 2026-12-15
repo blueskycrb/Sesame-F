@@ -644,39 +644,33 @@ fun MainScreen(activity: MiuixMainActivity) {
 @Composable
 fun HomeTab(activity: MiuixMainActivity) {
     val context = LocalContext.current
-    // 订阅 Compose state：onServiceBind / 状态广播到达时会自动重组刷新首页状态
-    val activated = activity.uiRunType == RunType.MODEL
-    val version = ViewAppInfo.getAppVersion()
+    // 精简版首页：不再展示「已激活/检测中」状态、勾选图标与「运行环境」卡片，
+    // 只保留应用名、版本与数据统计，界面更干净。
 
-    // 标题与加载状态合并成一张主页横幅；示意图只表达排版，正文仍按统一边线对齐。
+    // 标题与「有新版」提示合并成一张简洁横幅。
     val scheme = MiuixTheme.colorScheme
     val darkCard = scheme.surface.luminance() < 0.35f
     val statusText = if (darkCard) Color(0xFFA5D6A7) else Color(0xFF2E7D32)
-    val statusIcon = if (darkCard) Color(0xFF81C784) else Color(0xFF2E7D32)
+    val version = ViewAppInfo.getAppVersion()
     GlassCardColumn(
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(Modifier.fillMaxWidth().padding(16.dp)) {
-            // 标题与状态分居两端；「有新版」放在正中间，检测到更新才出现。
             Box(Modifier.fillMaxWidth()) {
-                Text(
-                    text = "芝麻粒-F",
-                    fontSize = 24.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = statusText,
-                    modifier = Modifier.align(Alignment.CenterStart)
-                )
-                Text(
-                    text = when (activity.uiRunType) {
-                        RunType.MODEL -> "已激活"
-                        RunType.PACKAGE -> "检测中"
-                        RunType.DISABLE -> "已关闭"
-                    },
-                    fontSize = 24.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = statusText,
-                    modifier = Modifier.align(Alignment.CenterEnd)
-                )
+                Column(Modifier.align(Alignment.CenterStart)) {
+                    Text(
+                        text = "芝麻粒-F",
+                        fontSize = 24.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = statusText
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = "v$version",
+                        style = MiuixTheme.textStyles.body2,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                    )
+                }
                 if (hasUpdateState.value) {
                     Text(
                         text = "🔔 有新版",
@@ -684,7 +678,7 @@ fun HomeTab(activity: MiuixMainActivity) {
                         fontWeight = FontWeight.Medium,
                         color = statusText,
                         modifier = Modifier
-                            .align(Alignment.Center)
+                            .align(Alignment.CenterEnd)
                             .background(
                                 statusText.copy(alpha = if (darkCard) 0.20f else 0.12f),
                                 RoundedCornerShape(percent = 50)
@@ -702,70 +696,7 @@ fun HomeTab(activity: MiuixMainActivity) {
                     )
                 }
             }
-            Spacer(Modifier.height(12.dp))
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                // 版本和 API 共用同一左边线，不随右侧图标有无而偏移。
-                Column {
-                    Text(
-                        text = "$version (${io.github.daqinshihuang.sesame.BuildConfig.VERSION_CODE})",
-                        style = MiuixTheme.textStyles.body2,
-                        color = statusText
-                    )
-                    Text(
-                        text = "API 102",
-                        style = MiuixTheme.textStyles.body2,
-                        color = statusText
-                    )
-                }
-                if (activated) {
-                    Image(
-                        imageVector = Icons.Filled.CheckCircle,
-                        contentDescription = null,
-                        modifier = Modifier.size(48.dp),
-                        alignment = Alignment.Center,
-                        colorFilter = androidx.compose.ui.graphics.ColorFilter.tint(statusIcon)
-                    )
-                }
-            }
         }
-    }
-    Spacer(Modifier.height(16.dp))
-
-    SmallTitle(text = "运行环境")
-    CardColumn {
-        // 不再放「模块状态」「版本」两行：顶部绿色 banner 已经显示激活状态与版本，重复
-        StatusRow("SDK API", Build.VERSION.SDK_INT.toString())
-        StatusRow("设备", MiuixMainActivity.getDeviceDisplayName())
-        StatusRow("系统架构", Build.SUPPORTED_ABIS?.firstOrNull() ?: "")
-        val injection = activity.frameworkInjection
-        val frameworkDisplay = if (injection.isNullOrBlank() || activity.frameworkName.contains(injection)) {
-            activity.frameworkName
-        } else {
-            "${activity.frameworkName} $injection"
-        }
-        StatusRow(
-            when (activity.frameworkRoot) {
-                true -> "root"
-                false -> "免root"
-                null -> "框架"
-            },
-            frameworkDisplay
-        )
-        val buildState = githubBuildState.value
-        StatusRow(
-            "GitHub 构建校验",
-            when (buildState) {
-                GitHubApkVerifier.State.MATCH -> "通过"
-                GitHubApkVerifier.State.MISMATCH -> "不通过"
-                GitHubApkVerifier.State.UNKNOWN -> "未知"
-                null -> "检测中"
-            },
-            if (buildState == GitHubApkVerifier.State.MISMATCH) Color(0xFFD32F2F) else null
-        )
     }
     Spacer(Modifier.height(16.dp))
 
@@ -937,7 +868,6 @@ fun LogRecordSettings(
             onReloadConfig()
             if (!it) FileUtil.clearLog("forest")
         }
-        ModuleLogSwitch(LogType.MODULE_FRIEND, null, onReloadConfig, onOpenLog)
         var farm by remember { mutableStateOf(AppConfig.INSTANCE.enableFarmLog ?: true) }
         LogSwitchRow("庄园记录", farm, onClick = { onOpenLog(LogType.FARM) }) {
             farm = it
@@ -946,41 +876,8 @@ fun LogRecordSettings(
             onReloadConfig()
             if (!it) FileUtil.clearLog("farm")
         }
-        var goldenBeans by remember { mutableStateOf(AppConfig.INSTANCE.enableGoldenBeansLog ?: true) }
-        LogSwitchRow("金豆记录", goldenBeans, onClick = { onOpenLog(LogType.GOLDENBEANS) }) {
-            goldenBeans = it
-            AppConfig.INSTANCE.enableGoldenBeansLog = it
-            AppConfig.save()
-            onReloadConfig()
-            if (!it) FileUtil.clearLog("goldenbeans")
-        }
-        var other by remember { mutableStateOf(AppConfig.INSTANCE.enableOtherLog ?: true) }
-        LogSwitchRow("其他记录", other, onClick = { onOpenLog(LogType.OTHER) }) {
-            other = it
-            AppConfig.INSTANCE.enableOtherLog = it
-            AppConfig.save()
-            onReloadConfig()
-            if (!it) FileUtil.clearLog("other")
-        }
-        var info by remember { mutableStateOf(AppConfig.INSTANCE.enableInfoLog ?: true) }
-        LogSwitchRow("信息记录", info, onClick = { onOpenLog(LogType.INFO) }) {
-            info = it
-            AppConfig.INSTANCE.enableInfoLog = it
-            AppConfig.save()
-            onReloadConfig()
-            if (!it) FileUtil.clearLog("info")
-        }
-        var tieTie by remember { mutableStateOf(AppConfig.INSTANCE.enableViewTieTieLog ?: true) }
-        LogSwitchRow(
-            "贴浇记录", tieTie,
-            onClick = { onOpenLog(LogType.TIETIE) },
-            summary = "钉钉贴贴/浇水流水，仅控制展示"
-        ) {
-            tieTie = it
-            AppConfig.INSTANCE.enableViewTieTieLog = it
-            AppConfig.save()
-            onReloadConfig()
-        }
+        // 精简版日志开关：森林/庄园有独立文件；海洋/农场/会员的流程统一进「运行日志」。
+        // 好友/金豆/其他/信息/贴浇属于被裁功能，已移除开关。
         var debug by remember { mutableStateOf(AppConfig.INSTANCE.enableDebugLog ?: false) }
         LogSwitchRow(
             "抓包记录", debug,

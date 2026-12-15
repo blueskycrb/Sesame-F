@@ -170,7 +170,9 @@ enum class LogType(val displayName: String) {
     }
 }
 
-/** 日志页顶部分类：上游细分模块 + 我们已有的信息、钉钉等分类。 */
+/** 日志页顶部分类：精简版只展示有实际内容且与被保留活动相关的分类。
+ *  海洋/农场/会员没有独立日志文件，其流程统一记录在「运行日志」中（带模块 tag）。
+ *  其余枚举项保留以兼容历史保存的分类顺序（logTabOrder）与代码引用，仅不再显示。 */
 enum class LogTab(val label: String, val types: List<LogType>) {
     TOTAL("总记录", listOf(LogType.TOTAL)),
     FOREST("森林", listOf(LogType.FOREST)),
@@ -184,21 +186,18 @@ enum class LogTab(val label: String, val types: List<LogType>) {
     ERROR("异常", listOf(LogType.ERROR)),
     RUNTIME("运行", listOf(LogType.RUNTIME));
 
-    /** 设置页勾选了才会出现在顶栏分类条。 */
+    /** 设置页勾选了才会出现在顶栏分类条；精简版只放行 森林/庄园/抓包/运行/异常/总记录。 */
     val enabled: Boolean
         get() = when (this) {
             TOTAL -> AppConfig.INSTANCE.isModuleLogEnabled("TOTAL")
             FOREST -> AppConfig.INSTANCE.enableForestLog ?: true
-            GOLDENBEANS -> AppConfig.INSTANCE.enableGoldenBeansLog ?: true
             FARM -> AppConfig.INSTANCE.enableFarmLog ?: true
-            OTHER -> AppConfig.INSTANCE.enableOtherLog ?: true
-            INFO -> AppConfig.INSTANCE.enableInfoLog ?: true
-            TIETIE -> AppConfig.INSTANCE.enableViewTieTieLog ?: true
             DEBUG -> (AppConfig.INSTANCE.enableDebugLog ?: false) ||
                     (AppConfig.INSTANCE.gameAutoCapture ?: true)
             ERROR -> AppConfig.INSTANCE.enableViewErrorLog ?: true
             RUNTIME -> AppConfig.INSTANCE.enableViewRuntimeLog ?: true
-            FRIEND -> AppConfig.INSTANCE.isModuleLogEnabled(name)
+            // 金豆/其他/好友/信息/贴浇 属于被裁功能，精简版不再显示
+            else -> false
         }
 
     companion object {

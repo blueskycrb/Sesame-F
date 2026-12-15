@@ -222,6 +222,7 @@ public class ApplicationHook {
     @Getter
     private static volatile boolean hooked = false;
 
+    @Getter
     private static volatile boolean init = false;
 
     /** 标记一次重载是否正在进行，避免重载期间被主线程反复丢后台线程造成重复初始化 */
@@ -513,6 +514,9 @@ public class ApplicationHook {
                 XHelpers.findAndHookMethod("com.alipay.mobile.quinox.LauncherActivity", classLoader, "onResume", new XC_MethodHook() {
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
+                        // 精简版触发：打开支付宝（回到 LauncherActivity）即尝试执行一轮任务。
+                        // 内部有 4 小时节流 + 原子执行权申请，重复 resume 不会重复跑。
+                        AppOpenTrigger.triggerFromLauncher();
                         // 用账号服务判定登录账号：切号刚生效时社交服务 getUserId() 还没刷新，
                         // 用它会误判成「用户已切换」→ 触发整轮重载 → 打断正在进行的切号
                         String targetUid = resolveLoggedUid();
@@ -829,7 +833,9 @@ public class ApplicationHook {
                                         return;
                                     }
                                     TaskCommon.update();
-                                    ModelTask.startAllTask(false);
+                                    // 精简版自动链路同样走「打开支付宝」节流：森林每次、其余每日一次。
+                                    // AppOpenTrigger.tryAcquire 原子保证与前台事件不会重复执行。
+                                    ModelTask.startAllTaskOnAppOpen();
                                     AccountSwitchController.onTasksStarted();
                                     lastExecTime = System.currentTimeMillis();
 
@@ -852,17 +858,16 @@ public class ApplicationHook {
                                         Log.err(TAG, "execAtTime err:", e);
                                     }
 
-                                    // 只收能量窗口内要高频重收，不能按执行间隔整段跳过窗口
-                                    execDelayedHandler(getNextInterval(checkInterval));
+                                    // 精简版：不再按执行间隔周期续排，任务链在此自然结束。
+                                    // 下一轮由「打开支付宝」事件（AppOpenTrigger）驱动。
+                                    Log.record("本轮执行完毕，等待下次打开支付宝触发");
                                     FileUtil.clearLog();
                                 } catch (Exception e) {
                                     Log.record("执行异常:");
                                     Log.printStackTrace(e);
                                 } finally {
-                                    // 单链之下"本轮没人排期"就等于永久停摆：兜住 !init、各处 return 与未捕获异常
-                                    if (!tickScheduled) {
-                                        execDelayedHandler(checkInterval > 0 ? checkInterval : FALLBACK_INTERVAL);
-                                    }
+                                    // 精简版：不补兜底周期排期。失败重试仍由网络/reLogin 分支的短间隔
+                                    // execDelayedHandler 负责；正常一轮跑完就停，等打开支付宝再触发。
                                 }
                             }
                         });
@@ -971,6 +976,9 @@ public class ApplicationHook {
                     ApplicationHook::ensureDeferredNetworkHook, 10_000L);
             // 启动时不再调 getAuthCode：返回值被丢弃，且在当前版本必然失败（facade 为 null）
             installFeatureHooks();
+            // 精简版触发：注册「应用回到前台」监听，用打开支付宝替代原来的定时周期执行
+            AppOpenTrigger.install(context instanceof android.app.Application
+                    ? (android.app.Application) context : null);
         } catch (Throwable t) {
             Log.printStackTrace(TAG + "#initializeHostContext", t);
         }

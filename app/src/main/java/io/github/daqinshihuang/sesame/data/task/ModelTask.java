@@ -428,6 +428,88 @@ public abstract class ModelTask extends Model {
     }
 
     /**
+     * 精简版：由「打开支付宝」事件触发的一轮执行。
+     * <p>与原 {@link #startAllTask()} 的区别：
+     * <ul>
+     *   <li>4 小时节流：距上次触发不足 4 小时，整轮跳过（森林也不跑）；</li>
+     *   <li>森林每次都跑（内部可多次收能量）；</li>
+     *   <li>海洋 / 庄园 / 农场 / 会员每天只跑一次，跑过即落当日标记。</li>
+     * </ul>
+     * 复用原执行链的所有前置动作（轮次序号、能量清零、配置备份、RPC 请求等），
+     * 只是把「逐模型起跑」换成带节流的版本。
+     */
+    public static void startAllTaskOnAppOpen() {
+        // 未登录 / 自动切号中不触发，避免跑在错误账号上
+        if (StringUtil.isEmpty(UserIdMap.getCurrentUid())) {
+            Log.record("打开支付宝：账号未就绪，本次不触发");
+            return;
+        }
+        if (io.github.daqinshihuang.sesame.hook.AccountSwitchController.isPaused()
+                || io.github.daqinshihuang.sesame.hook.AccountSwitchController.isCrossAccountBusy()) {
+            Log.record("打开支付宝：自动切号中，本次不触发");
+            return;
+        }
+        // 4 小时节流 + 执行权申请（原子）：不足则整轮不跑，且不会与冷启动链路重复触发
+        if (!io.github.daqinshihuang.sesame.hook.AppOpenTrigger.tryAcquire()) {
+            long remainMin = io.github.daqinshihuang.sesame.hook.AppOpenTrigger.remainingMs() / 60_000L;
+            Log.record("打开支付宝：距上次执行不足 4 小时（约 " + (remainMin + 1)
+                    + " 分钟后再可执行），本轮跳过");
+            return;
+        }
+        Log.record("打开支付宝：已间隔 4 小时，开始执行任务");
+
+        FriendOperationBus.onRoundStart();
+        NotificationUtil.startRound();
+        io.github.daqinshihuang.sesame.model.base.TaskCommon.resetRestrictions();
+        if (!Status.hasFlagToday("Config::backup")) {
+            FileUtil.backupConfigV2WithRolling(UserIdMap.getCurrentUid());
+            Status.flagToday("Config::backup");
+        }
+        taskRpcRequest();
+
+        roundDispatching.incrementAndGet();
+        try {
+            for (Model model : getModelArray()) {
+                if (RunGeneration.isStale()) {
+                    Log.record("⏹已停止，本轮不再启动后续任务");
+                    return;
+                }
+                if (model == null || ModelType.TASK != model.getType()) {
+                    continue;
+                }
+                ModelTask task = (ModelTask) model;
+                ModelGroup group = task.getGroup();
+
+                // 森林每次都跑；其余四个每天只跑一次
+                if (!io.github.daqinshihuang.sesame.hook.AppOpenTrigger.isForest(group)) {
+                    if (io.github.daqinshihuang.sesame.hook.AppOpenTrigger.isDailyDone(group)) {
+                        Log.record("打开支付宝：" + task.getName() + "今日已执行，跳过");
+                        continue;
+                    }
+                }
+                try {
+                    boolean started = task.startTask(false);
+                    // 只有真正起跑了才落「今日已执行」，避免模块未启用时误标记
+                    if (started && !io.github.daqinshihuang.sesame.hook.AppOpenTrigger.isForest(group)) {
+                        io.github.daqinshihuang.sesame.hook.AppOpenTrigger.markDailyDone(group);
+                    }
+                    if (started && !task.isSync()) {
+                        try {
+                            TimeUtil.sleep(DISPATCH_INTERVAL_MS);
+                        } catch (TaskCancelledException e) {
+                            return;
+                        }
+                    }
+                } catch (Throwable t) {
+                    Log.err("ModelTask", "打开支付宝触发失败:" + task.getName(), t);
+                }
+            }
+        } finally {
+            roundDispatching.decrementAndGet();
+        }
+    }
+
+    /**
      * 只执行指定分组下的任务（{@code groupCode} 取 {@link ModelGroup#getCode()}）。
      * <p>配置页的"执行"按钮必须通过广播交给<strong>注入进程</strong>跑：模块 App 自己的进程没有
      * libxposed 类（{@code ApplicationHook}/{@code hook.Toast}/{@code NotificationUtil} 一碰就是
