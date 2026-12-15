@@ -1010,7 +1010,9 @@ public class ApplicationHook {
             } catch (Exception e) {
                 Log.err(TAG, "setWakenAt0 err:", e);
             }
-            List<String> wakenAtTimeList = BaseModel.getWakenAtTimeList().getValue();
+            // 精简版：不再按配置的时间点定时唤醒执行任务（任务只由打开支付宝触发）。
+            // 下面的 wakenAtTimeList 循环整段跳过；仅保留上面的 00:00 闹钟用于黑名单跨天重置。
+            List<String> wakenAtTimeList = null; // BaseModel.getWakenAtTimeList().getValue();
             if (wakenAtTimeList != null && !wakenAtTimeList.isEmpty()) {
                 Calendar nowCalendar = Calendar.getInstance();
                 // 从 0 开始：原实现从下标 1 起，第一个唤醒时刻永远不注册（只配一个时刻时整体失效）。
@@ -3388,23 +3390,22 @@ public class ApplicationHook {
                         Log.record("定时唤醒校验失败，已忽略");
                         return;
                     }
-                    // 深睡唤醒：WiFi/移动数据无线电可能还在省电，先主动叫起来并等网络就绪再跑任务，
-                    // 否则请求打在链路空档上，宿主会弹「连接失败，请确认网络设置」
+                    // 精简版：闹钟唤醒不再执行任务，任务的唯一入口是「打开支付宝」。
+                    // 闹钟仍保留：00:00 黑名单重置 + 提前唤醒网络，让用户打开支付宝时链路已就绪、响应更快。
                     new Thread(() -> {
                         try {
-                            // 必须在任务链之前清空，确保 00:00 后这一轮立即使用重置结果。
+                            // 必须在打开支付宝触发的任务链之前清空，确保 00:00 后第一轮就用重置结果。
                             resetBlacklistsIfDue();
                             acquireWifiLock();
                             awaitNetworkBeforeExec(WAKEUP_NETWORK_WAIT_MS);
-                            executeGroup(null);
-                            // executeGroup 是异步起线程的，这里不能立刻放锁：
-                            // 任务还在跑就放掉等于白申请。改为延时释放，覆盖整轮执行窗口。
-                            releaseWifiLockLater(WAKEUP_WIFI_LOCK_HOLD_MS);
+                            Log.record("定时唤醒：已预热网络与重置黑名单，等待打开支付宝后执行任务");
+                            // 短暂持锁覆盖预热窗口即可，不再覆盖整轮任务执行
+                            releaseWifiLockLater(30_000L);
                             NetworkUtil.releaseWakeRequest();
                         } catch (Throwable th) {
                             Log.printStackTrace(TAG, th);
                         }
-                    }, "Sesame-AlarmExec").start();
+                    }, "Sesame-AlarmWarmup").start();
                     return;
                 case ACTION_CONTROL:
                     // uid 白名单在 API 34 以下取不到发送方，只能当补充；令牌才是这条通道的门

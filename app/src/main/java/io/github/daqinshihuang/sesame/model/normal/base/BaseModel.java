@@ -108,11 +108,13 @@ public class BaseModel extends Model {
     public ModelFields getFields() {
         ModelFields modelFields = new ModelFields();
         modelFields.addField(stayAwake);
-        modelFields.addField(checkInterval);
-        modelFields.addField(execAtTimeList);
-        modelFields.addField(wakenAtTimeList);
-        modelFields.addField(energyTime);
-        modelFields.addField(timedTaskModel);
+        // 精简版：任务改为「打开支付宝」触发，原来的定时类字段不再在基础页展示与生效。
+        // 字段声明保留（内部仍有兼容引用），但不加入表单 = 用户看不到、也配不了定时。
+        // modelFields.addField(checkInterval);      // 执行间隔
+        // modelFields.addField(execAtTimeList);     // 定时执行
+        // modelFields.addField(wakenAtTimeList);    // 定时唤醒
+        // modelFields.addField(energyTime);         // 只收能量时间
+        // modelFields.addField(timedTaskModel);     // 定时任务模式
         modelFields.addField(timeoutRestart);
         // 字段早已声明并被 AntForestV2 / OldRpcBridge 读取，但漏了注册，导致界面无法修改、恒为默认 60 分钟
         modelFields.addField(waitWhenException);

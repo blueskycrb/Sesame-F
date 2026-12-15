@@ -1962,8 +1962,8 @@ public final class AccountSwitchController {
         int count = 0;
         if (groupCodes == null || groupCodes.isEmpty()) {
             ModelTask.stopAllTask();
-            Log.record("自动切号🔄️ 开始执行全部任务");
-            ModelTask.startAllTask(false);
+            Log.record("自动切号🔄️ 开始执行全部任务（精简版：走打开支付宝节流）");
+            ModelTask.startAllTaskOnAppOpen();
             return 1;
         }
         for (String groupCode : groupCodes) {
@@ -1972,8 +1972,8 @@ public final class AccountSwitchController {
             }
             ModelTask.stopAllTask();
             if (ModelGroup.BASE == ModelGroup.getByCode(groupCode)) {
-                Log.record("自动切号🔄️ 开始执行全部任务");
-                ModelTask.startAllTask(false);
+                Log.record("自动切号🔄️ 开始执行全部任务（精简版：走打开支付宝节流）");
+                ModelTask.startAllTaskOnAppOpen();
                 count++;
                 continue;
             }
