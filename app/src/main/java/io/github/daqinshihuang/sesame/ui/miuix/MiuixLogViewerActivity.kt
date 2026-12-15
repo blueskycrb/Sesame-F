@@ -632,19 +632,25 @@ fun LogScreen(activity: ComponentActivity, initialLogType: LogType, onBack: (() 
         revealIndex = null
     }
 
-    // 计算可见条目:根据搜索文本和 tag 过滤
-    val filteredEntries = shownEntries.filter { e ->
-        val matchSearch = searchQuery.isBlank() ||
-                (e.tag?.contains(searchQuery, ignoreCase = true) == true) ||
-                e.body.contains(searchQuery, ignoreCase = true)
-        val matchTag = selectedTag == null || e.tag == selectedTag
-        matchSearch && matchTag
+    // 计算可见条目:根据搜索文本和 tag 过滤。
+    // 用 remember 缓存:否则每秒刷新/滚动状态变化都会触发重组,把整份日志重新过滤一遍是卡顿主因之一。
+    val filteredEntries = remember(shownEntries, searchQuery, selectedTag) {
+        shownEntries.filter { e ->
+            val matchSearch = searchQuery.isBlank() ||
+                    (e.tag?.contains(searchQuery, ignoreCase = true) == true) ||
+                    e.body.contains(searchQuery, ignoreCase = true)
+            val matchTag = selectedTag == null || e.tag == selectedTag
+            matchSearch && matchTag
+        }
     }
-    // 按轮模式用聚合后的轮次列表,按条模式用原始单条列表；右侧快速滚轮也基于该列表
-    val displayList: List<Any> = if (viewMode == LogViewMode.BY_RUN) {
-        filteredRuns.asReversed()
-    } else {
-        filteredEntries.asReversed()
+    // 按轮模式用聚合后的轮次列表,按条模式用原始单条列表；右侧快速滚轮也基于该列表。
+    // 同样缓存 asReversed():它不是 O(1) 视图而是复制,避免每次重组都重建整表。
+    val displayList: List<Any> = remember(filteredRuns, filteredEntries, viewMode) {
+        if (viewMode == LogViewMode.BY_RUN) {
+            filteredRuns.asReversed()
+        } else {
+            filteredEntries.asReversed()
+        }
     }
 
     // 沉浸式液玻头：顶栏 + 搜索作为一层磨砂玻璃覆盖在列表之上，
@@ -1402,8 +1408,8 @@ private fun readTailText(file: File, maxBytes: Long): String {
     }
 }
 
-/** 日志自动刷新间隔(毫秒) */
-private const val LOG_REFRESH_INTERVAL_MS = 1000L
+/** 日志自动刷新间隔(毫秒)：1500ms 在「实时感」与「重组/过滤开销」间更平衡，滑动更顺 */
+private const val LOG_REFRESH_INTERVAL_MS = 1500L
 
 // 两种行格式：
 // runtime/system/debug: 13:34:10.251 RUNTIME: 执行结束-庄园

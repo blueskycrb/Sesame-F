@@ -29,10 +29,23 @@ import io.github.daqinshihuang.sesame.util.Status;
 public final class AppOpenTrigger {
 
     private static final String TAG = "AppOpenTrigger";
-    /** 4 小时节流窗口 */
-    public static final long INTERVAL_MS = 4L * 60L * 60L * 1000L;
+    /** 默认节流窗口（4 小时）；实际值由用户在设置页配置，见 intervalMs()。 */
+    private static final long DEFAULT_INTERVAL_MS = 4L * 60L * 60L * 1000L;
     /** 上次触发的时间戳文件（设备级，不按账号） */
     private static final String LAST_RUN_FILE = "app_open_last_run.txt";
+
+    /** 当前配置的最小触发间隔（毫秒），范围 1~72 小时，非法值回落默认 4 小时。 */
+    public static long intervalMs() {
+        try {
+            Integer hours = io.github.daqinshihuang.sesame.data.AppConfig.INSTANCE.getAppOpenIntervalHours();
+            if (hours == null || hours < 1 || hours > 72) {
+                return DEFAULT_INTERVAL_MS;
+            }
+            return hours.longValue() * 60L * 60L * 1000L;
+        } catch (Throwable t) {
+            return DEFAULT_INTERVAL_MS;
+        }
+    }
 
     /** 每日一次的标记前缀，存进按账号隔离的 status.json */
     private static final String DAILY_FLAG_PREFIX = "appopen::daily::";
@@ -182,11 +195,11 @@ public final class AppOpenTrigger {
     /** 是否距上次执行已满 4 小时。 */
     public static boolean isIntervalPassed() {
         long last = getLastRunAt();
-        return last <= 0L || System.currentTimeMillis() - last >= INTERVAL_MS;
+        return last <= 0L || System.currentTimeMillis() - last >= intervalMs();
     }
 
     /**
-     * 原子地「申请本轮执行权」：已满 4 小时则落本次时间戳并返回 true，
+     * 原子地「申请本轮执行权」：距上次执行已满配置间隔则落时间戳并返回 true，
      * 否则返回 false。冷启动链路与前台事件可能并发，用 synchronized 保证
      * 同一时刻只有一个线程拿到执行权，避免重复跑两轮。
      */
@@ -204,7 +217,7 @@ public final class AppOpenTrigger {
         if (last <= 0L) {
             return 0L;
         }
-        return Math.max(0L, INTERVAL_MS - (System.currentTimeMillis() - last));
+        return Math.max(0L, intervalMs() - (System.currentTimeMillis() - last));
     }
 
     // ==================== 每日一次标记（森林除外）====================

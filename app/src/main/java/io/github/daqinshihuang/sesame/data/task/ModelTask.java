@@ -452,11 +452,12 @@ public abstract class ModelTask extends Model {
         // 4 小时节流 + 执行权申请（原子）：不足则整轮不跑，且不会与冷启动链路重复触发
         if (!io.github.daqinshihuang.sesame.hook.AppOpenTrigger.tryAcquire()) {
             long remainMin = io.github.daqinshihuang.sesame.hook.AppOpenTrigger.remainingMs() / 60_000L;
-            Log.record("打开支付宝：距上次执行不足 4 小时（约 " + (remainMin + 1)
-                    + " 分钟后再可执行），本轮跳过");
+            long intervalHours = io.github.daqinshihuang.sesame.hook.AppOpenTrigger.intervalMs() / 3_600_000L;
+            Log.record("打开支付宝：距上次执行不足 " + intervalHours + " 小时（约 "
+                    + (remainMin + 1) + " 分钟后再可执行），本轮跳过");
             return;
         }
-        Log.record("打开支付宝：已间隔 4 小时，开始执行任务");
+        Log.record("打开支付宝：已间隔配置的触发周期，开始执行任务");
 
         FriendOperationBus.onRoundStart();
         NotificationUtil.startRound();

@@ -32,6 +32,13 @@ public class AppConfig {
     private Boolean newUI = true;
     private Boolean languageSimplifiedChinese = true;
 
+    /**
+     * 精简版：打开支付宝触发任务的最小间隔（小时）。默认 4 小时。
+     * <p>此值由模块 App 的设置页写入，注入进程 reloadConfig 后动态读取；
+     * 用户可按需调整（例如改为 2 小时或 12 小时），不必固定 4 小时。
+     */
+    private Integer appOpenIntervalHours = 4;
+
     private Boolean darkMode = false;
     private Boolean followSystem = true;
 
@@ -224,6 +231,9 @@ public class AppConfig {
 
     public Boolean getEnableViewDdRuntimeLog() { return enableViewDdRuntimeLog; }
     public void setEnableViewDdRuntimeLog(Boolean value) { enableViewDdRuntimeLog = value; }
+
+    public Integer getAppOpenIntervalHours() { return appOpenIntervalHours; }
+    public void setAppOpenIntervalHours(Integer value) { appOpenIntervalHours = value; }
 
     public Boolean getEnableDebugLog() { return enableDebugLog; }
     public void setEnableDebugLog(Boolean value) { enableDebugLog = value; }

@@ -700,6 +700,37 @@ fun HomeTab(activity: MiuixMainActivity) {
     }
     Spacer(Modifier.height(16.dp))
 
+    // 精简版运行触发设置：打开支付宝跑任务的最小间隔，可自行调整（默认 4 小时）
+    SmallTitle(text = "运行触发")
+    CardColumn {
+        var intervalHours by remember {
+            mutableFloatStateOf((AppConfig.INSTANCE.appOpenIntervalHours ?: 4).coerceIn(1, 72).toFloat())
+        }
+        SliderModePreference(
+            title = "触发间隔",
+            summary = "打开支付宝时，距上次运行满该时长才执行任务；期间反复打开不跑",
+            value = intervalHours,
+            valueRange = 1f..72f,
+            valueText = "${intervalHours.roundToInt()} 小时",
+            onValueChange = { intervalHours = it },
+            onValueChangeFinished = {
+                val value = intervalHours.roundToInt().coerceIn(1, 72)
+                intervalHours = value.toFloat()
+                AppConfig.INSTANCE.appOpenIntervalHours = value
+                AppConfig.save()
+                activity.broadcastReloadConfig()
+                ToastUtil.show(context, "触发间隔已设为 $value 小时")
+            }
+        )
+        Text(
+            text = "森林每次触发都执行；海洋/庄园/农场/会员每天各执行一次。",
+            style = MiuixTheme.textStyles.body2,
+            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+        )
+    }
+    Spacer(Modifier.height(16.dp))
+
     SmallTitle(text = "数据统计")
     CardColumn {
         StatisticsTable(activity)
