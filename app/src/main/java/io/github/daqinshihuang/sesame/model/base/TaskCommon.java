@@ -246,7 +246,11 @@ public class TaskCommon {
 
     public static void update() {
         long currentTimeMillis = System.currentTimeMillis();
-        IS_ENERGY_TIME = TimeUtil.checkInTimeRange(currentTimeMillis, BaseModel.getEnergyTime().getValue());
+        // 精简版：5 个活动每次打开支付宝都要完整执行（含领奖 / 森林乐园 / 森林寻宝抽奖），
+        // 不再启用上游的「只收能量时段」。原逻辑在 energyTime（默认 07:00-07:31）内会把森林的
+        // 领奖、森林乐园、森林寻宝抽奖等整段跳过 —— 在打开触发 + 长间隔模式下表现为
+        // 「任务做完了却不领奖 / 不抽奖」。精简版只有 5 个活动，不需要该优化机制，恒关。
+        IS_ENERGY_TIME = false;
         IS_AFTER_6AM = TimeUtil.isAfterOrCompareTimeStr(currentTimeMillis, "0600");
         IS_AFTER_8AM = TimeUtil.isAfterOrCompareTimeStr(currentTimeMillis, "0800");
     }
