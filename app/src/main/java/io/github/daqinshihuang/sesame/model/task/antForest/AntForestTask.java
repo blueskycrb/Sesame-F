@@ -432,25 +432,27 @@ final class AntForestTask {
         queryVitalityYouthTaskList();
         try {
             boolean doubleCheck = true;
-            // 复核最多 5 轮：领奖/上报后要重取列表（新判定完成的任务要能接着处理），
+            // 复核最多 8 轮：领奖/上报后要重取列表（新判定完成的任务要能接着处理），
             // 但服务端若对已处理任务仍回需要继续，这里就会无上限空转刷请求，故与下方循环同样设上限兜底。
+            // 注意：每轮结果必须用「或」累积到 changed，不能用最后一次赋值覆盖——
+            // 同一轮里既有任务刚完成、后面又跟了已试过/交易类等不产生变化的条目时，
+            // 覆盖会把「本轮有待领奖的新完成任务」误判成 false，直接结束循环，
+            // 那些刚完成的任务就不会再拉一次列表去领奖（实测每天漏领 4~5 个森林任务）。
             int listPass = 0;
-            while (doubleCheck && listPass++ < 5) {
+            while (doubleCheck && listPass++ < 8) {
                 JSONObject jo = new JSONObject(AntForestRpcCall.queryTaskList());
                 if (!MessageUtil.checkResultCode(TAG, jo)) {
-                    doubleCheck = false;
-                    continue;
+                    break;
                 }
                 // 添加安全的空值判断
                 if (!jo.has("forestTasksNew")) {
-                    doubleCheck = false;
-                    continue;
+                    break;
                 }
                 JSONArray forestTasksNew = jo.optJSONArray("forestTasksNew");
                 if (forestTasksNew == null || forestTasksNew.length() == 0) {
-                    doubleCheck = false;
-                    continue;
+                    break;
                 }
+                boolean changed = false;
                 for (int i = 0; i < forestTasksNew.length(); i++) {
                     JSONObject forestTask = forestTasksNew.optJSONObject(i);
                     if (forestTask == null) {
@@ -460,14 +462,17 @@ final class AntForestTask {
                     if (taskInfoList == null) {
                         continue;
                     }
-                    doubleCheck = doForsetTaskList(taskInfoList, canWaterFriend, waterFriendEnergy);
+                    if (doForsetTaskList(taskInfoList, canWaterFriend, waterFriendEnergy)) {
+                        changed = true;
+                    }
                 }
+                doubleCheck = changed;
             }
             doubleCheck = true;
-            // 复核最多 5 轮：领奖后要重取列表（新判定完成的子任务要能接着领），但服务端若对已领奖任务
+            // 复核最多 8 轮：领奖后要重取列表（新判定完成的子任务要能接着领），但服务端若对已领奖任务
             // 仍回 success，这里就会空转刷请求，故设上限兜底。
             int pass = 0;
-            while (doubleCheck && pass++ < 5) {
+            while (doubleCheck && pass++ < 8) {
                 JSONObject jo = new JSONObject(AntForestRpcCall.listTaskopengreen());
                 if (!MessageUtil.checkResultCode(TAG, jo)) {
                     return;
@@ -569,7 +574,9 @@ final class AntForestTask {
                                     (k) -> probeForestVitalityStatus(sceneCode, taskType))
                                     // 本家值：任务场景 + ANTFOREST
                                     .withScene(sceneCode).withSource("ANTFOREST"));
-                    doubleCheck = outcome == Outcome.DONE || outcome == Outcome.TRIGGERED;
+                    if (outcome == Outcome.DONE || outcome == Outcome.TRIGGERED) {
+                        doubleCheck = true;
+                    }
                 }
             }
             //可能是触发限时挑战奖励的
