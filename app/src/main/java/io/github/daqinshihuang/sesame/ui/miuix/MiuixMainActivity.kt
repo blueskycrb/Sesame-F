@@ -907,7 +907,31 @@ fun LogRecordSettings(
             onReloadConfig()
             if (!it) FileUtil.clearLog("farm")
         }
-        // 精简版日志开关：森林/庄园有独立文件；海洋/农场/会员的流程统一进「运行日志」。
+        // 5 个活动各有独立分类日志：森林/庄园用专用开关（旧配置字段），海洋/农场/会员复用模块日志开关。
+        var ocean by remember { mutableStateOf(AppConfig.INSTANCE.isModuleLogEnabled("OCEAN")) }
+        LogSwitchRow("海洋记录", ocean, onClick = { onOpenLog(LogType.MODULE_OCEAN) }) {
+            ocean = it
+            AppConfig.INSTANCE.setModuleLogEnabled("OCEAN", it)
+            AppConfig.save()
+            onReloadConfig()
+            if (!it) FileUtil.clearLog(LogType.MODULE_OCEAN.prefix)
+        }
+        var orchard by remember { mutableStateOf(AppConfig.INSTANCE.isModuleLogEnabled("ORCHARD")) }
+        LogSwitchRow("农场记录", orchard, onClick = { onOpenLog(LogType.MODULE_ORCHARD) }) {
+            orchard = it
+            AppConfig.INSTANCE.setModuleLogEnabled("ORCHARD", it)
+            AppConfig.save()
+            onReloadConfig()
+            if (!it) FileUtil.clearLog(LogType.MODULE_ORCHARD.prefix)
+        }
+        var member by remember { mutableStateOf(AppConfig.INSTANCE.isModuleLogEnabled("MEMBER")) }
+        LogSwitchRow("会员记录", member, onClick = { onOpenLog(LogType.MODULE_MEMBER) }) {
+            member = it
+            AppConfig.INSTANCE.setModuleLogEnabled("MEMBER", it)
+            AppConfig.save()
+            onReloadConfig()
+            if (!it) FileUtil.clearLog(LogType.MODULE_MEMBER.prefix)
+        }
         // 好友/金豆/其他/信息/贴浇属于被裁功能，已移除开关。
         var debug by remember { mutableStateOf(AppConfig.INSTANCE.enableDebugLog ?: false) }
         LogSwitchRow(

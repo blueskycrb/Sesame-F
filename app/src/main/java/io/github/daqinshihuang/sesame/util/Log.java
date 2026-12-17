@@ -76,10 +76,14 @@ public class Log {
             .build();
     private static final Logger totalLogger = XLog.tag("TOTAL").printers(TOTAL_FILE_PRINTER).build();
 
-    /** 仅好友等仍需独立文件的模块记录：module-<GROUP>.<segment>.log */
+    /**
+     * 独立分类文件的模块：结果日志写到自己的 module-<GROUP>.<segment>.log，不混入通用文件。
+     * <p>森林/庄园已有专用写入入口（forest/farm），这里补上海洋、农场、会员三个活动模块，
+     * 使 5 个活动各有独立分类日志；FRIEND 保留兼容。未列入的模块（运动/经营等）仍归 other。
+     */
     private static final Map<String, Logger> MODULE_FILE_LOGGERS = new ConcurrentHashMap<>();
     private static final java.util.Set<String> SEPARATE_MODULE_TAGS = new java.util.HashSet<>(java.util.Arrays.asList(
-            "FRIEND"));
+            "FRIEND", "OCEAN", "ORCHARD", "MEMBER"));
 
     private static Logger moduleLoggerOf(String moduleCode) {
         if (!SEPARATE_MODULE_TAGS.contains(moduleCode)) {
@@ -91,7 +95,7 @@ public class Log {
                     .fileNameGenerator(new CustomDateFileNameGenerator("module-" + moduleCode))
                     .backupStrategy(new NeverBackupStrategy())
                     .cleanStrategy(new NeverCleanStrategy())
-                    .flattener(new PatternFlattener("{d HH:mm:ss.SSS} {m}"))
+                    .flattener(new PatternFlattener("{d HH:mm:ss.SSS} {t}: {m}"))
                     .build();
             logger = XLog.tag(moduleCode).printers(printer).build();
             Logger previous = MODULE_FILE_LOGGERS.putIfAbsent(moduleCode, logger);
