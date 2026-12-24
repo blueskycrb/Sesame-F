@@ -161,10 +161,10 @@ public abstract class ModelTask extends Model {
                         : (Log.stopModuleLogCount() == 0 ? "✅本轮无操作" : "✅本轮完成")));
                 Log.record("执行结束-" + task.getName() + "，耗时" + formatCost(System.currentTimeMillis() - startAt));
                 Log.endModule(prevModule);
-                // 打开支付宝触发的每日活动：只有本轮正常跑完才写「今日已执行」。
-                // 进程被杀（划掉后台）、代际作废或抛异常都不会走到 completedNormally=true，
+                // 打开支付宝触发的每日活动：只有本轮正常跑完且未被代际作废才写「今日已执行」。
+                // 进程被杀（划掉后台）不会进入收尾逻辑，取消（代际递增）或抛异常也不写标记，
                 // 标记保持未写，下次（过了触发间隔）打开支付宝会重新执行这些活动。
-                if (completedNormally && run.markDailyOnDone) {
+                if (completedNormally && run.markDailyOnDone && task.generation == myGen) {
                     try {
                         io.github.daqinshihuang.sesame.hook.AppOpenTrigger.markDailyDone(group);
                     } catch (Throwable t) {
