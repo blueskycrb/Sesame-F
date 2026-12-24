@@ -45,9 +45,17 @@ public abstract class ModelTask extends Model {
         volatile Thread thread;
         /** 线程是否已经起来过（起来过又退出才算结束） */
         volatile boolean started;
+        /**
+         * 本次运行正常完成后，是否把所属活动记为「今日已执行」。
+         * <p>仅打开支付宝触发的每日活动为 true。标记必须在任务真正跑完后才落盘：
+         * 起跑时就写标记的话，用户刚打开就划掉后台（进程被杀）也会被当成「今日已跑」，
+         * 导致当天这些活动被跳过、实际一个都没执行。
+         */
+        final boolean markDailyOnDone;
 
-        TaskRun(long generation) {
+        TaskRun(long generation, boolean markDailyOnDone) {
             this.generation = generation;
+            this.markDailyOnDone = markDailyOnDone;
         }
     }
 
@@ -129,8 +137,10 @@ public abstract class ModelTask extends Model {
             Log.startModuleLogCount();
             Log.resetUnresolved();
             long startAt = System.currentTimeMillis();
+            boolean completedNormally = false;
             try {
                 task.run();
+                completedNormally = true;
             } catch (TaskCancelledException e) {
                 Log.record(task.getName() + "⏹代际已作废，本轮提前结束");
             } catch (Throwable e) {
@@ -151,6 +161,16 @@ public abstract class ModelTask extends Model {
                         : (Log.stopModuleLogCount() == 0 ? "✅本轮无操作" : "✅本轮完成")));
                 Log.record("执行结束-" + task.getName() + "，耗时" + formatCost(System.currentTimeMillis() - startAt));
                 Log.endModule(prevModule);
+                // 打开支付宝触发的每日活动：只有本轮正常跑完才写「今日已执行」。
+                // 进程被杀（划掉后台）、代际作废或抛异常都不会走到 completedNormally=true，
+                // 标记保持未写，下次（过了触发间隔）打开支付宝会重新执行这些活动。
+                if (completedNormally && run.markDailyOnDone) {
+                    try {
+                        io.github.daqinshihuang.sesame.hook.AppOpenTrigger.markDailyDone(group);
+                    } catch (Throwable t) {
+                        Log.printStackTrace(t);
+                    }
+                }
                 // 身份化移除：只删本代登记的那条，避免旧代收尾误删新一代条目
                 MAIN_TASK_MAP.remove(task, run);
                 task.running.set(false);
@@ -300,6 +320,16 @@ public abstract class ModelTask extends Model {
      * <p>抢槽在本方法内完成，故返回值如实反映「是否真的开始跑」：抢不到返回 false。
      */
     public Boolean startTask(Boolean force) {
+        return startTask(force, false);
+    }
+
+    /**
+     * 启动一轮，可指定「正常跑完后是否记为每日活动已执行」。
+     *
+     * @param markDailyOnDone 仅打开支付宝触发的每日活动传 true；完成后在任务收尾处写每日标记，
+     *                        进程被杀/取消/异常都不会写，避免没跑也被当成今日已完成
+     */
+    public Boolean startTask(Boolean force, boolean markDailyOnDone) {
         if (force) {
             stopTask();
             if (!waitForIdle(3000L)) {
@@ -320,7 +350,7 @@ public abstract class ModelTask extends Model {
         }
         // 同步登记：线程池是异步的，若等到线程真正跑起来才登记，
         // 「本轮是否已结束」会在这段空窗里误判为已结束（切号就会切在半路上）
-        TaskRun run = new TaskRun(generation);
+        TaskRun run = new TaskRun(generation, markDailyOnDone);
         startRun = run;
         MAIN_TASK_MAP.put(this, run);
         try {
@@ -482,18 +512,18 @@ public abstract class ModelTask extends Model {
                 ModelGroup group = task.getGroup();
 
                 // 森林每次都跑；其余四个每天只跑一次
-                if (!io.github.daqinshihuang.sesame.hook.AppOpenTrigger.isForest(group)) {
+                boolean dailyOnce = !io.github.daqinshihuang.sesame.hook.AppOpenTrigger.isForest(group);
+                if (dailyOnce) {
                     if (io.github.daqinshihuang.sesame.hook.AppOpenTrigger.isDailyDone(group)) {
                         Log.record("打开支付宝：" + task.getName() + "今日已执行，跳过");
                         continue;
                     }
                 }
                 try {
-                    boolean started = task.startTask(false);
-                    // 只有真正起跑了才落「今日已执行」，避免模块未启用时误标记
-                    if (started && !io.github.daqinshihuang.sesame.hook.AppOpenTrigger.isForest(group)) {
-                        io.github.daqinshihuang.sesame.hook.AppOpenTrigger.markDailyDone(group);
-                    }
+                    // 每日活动的「今日已执行」标记不在起跑时写，而是传给任务线程：
+                    // 只有任务正常跑完后由收尾逻辑落盘。这样中途划掉后台/进程被杀时
+                    // 标记不会写，下次打开支付宝仍会重新执行，不会出现「默认跑过其实没跑」。
+                    boolean started = task.startTask(false, dailyOnce);
                     if (started && !task.isSync()) {
                         try {
                             TimeUtil.sleep(DISPATCH_INTERVAL_MS);
