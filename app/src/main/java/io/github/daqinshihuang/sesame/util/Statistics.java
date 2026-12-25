@@ -9,7 +9,11 @@ import java.util.Calendar;
 import java.util.List;
 
 import io.github.daqinshihuang.sesame.R;
+import io.github.daqinshihuang.sesame.ui.home.HomeClock;
+import io.github.daqinshihuang.sesame.ui.home.HomeStatsCache;
+import io.github.daqinshihuang.sesame.ui.home.HomeStatsPolicy;
 import io.github.daqinshihuang.sesame.util.idMap.UserIdMap;
+import io.github.daqinshihuang.sesame.ui.settings.WriteResultPolicy;
 import androidx.annotation.Keep;
 import lombok.Data;
 
@@ -40,6 +44,15 @@ public class Statistics {
     /** 本轮收取能量 */
     public static int getRoundCollected() {
         return roundCollected;
+    }
+
+    /** 今日已收取能量（今日概览展示用；读不到返回 0） */
+    public static int getDayCollected() {
+        try {
+            return getData(TimeType.DAY, DataType.COLLECTED);
+        } catch (Throwable ignored) {
+            return 0;
+        }
     }
 
     /**
@@ -220,7 +233,9 @@ public class Statistics {
                     // 回写只允许改格式、不许改数据
                     if (JsonUtil.isRewriteLossless(json, formatted)) {
                         Log.i(TAG, "重新格式化 statistics.json");
-                        FileUtil.write2File(formatted, statisticsFile);
+                        if (!WriteResultPolicy.isSaved(FileUtil.write2File(formatted, statisticsFile))) {
+                            Log.err(TAG, WriteResultPolicy.failedText("重新格式化统计"));
+                        }
                     } else {
                         Log.i(TAG, "statistics.json 加载结果与磁盘数据不一致，已跳过重新格式化");
                     }
@@ -229,7 +244,9 @@ public class Statistics {
             else {
                 JsonUtil.copyMapper().updateValue(INSTANCE, new Statistics());
                 Log.i(TAG, "初始化 statistics.json");
-                FileUtil.write2File(JsonUtil.toFormatJsonString(INSTANCE), statisticsFile);
+                if (!WriteResultPolicy.isSaved(FileUtil.write2File(JsonUtil.toFormatJsonString(INSTANCE), statisticsFile))) {
+                    Log.err(TAG, WriteResultPolicy.failedText("初始化统计"));
+                }
             }
         }
         catch (Throwable t) {
@@ -253,21 +270,43 @@ public class Statistics {
      * 否则界面一浏览就会给所有账号铺出空统计文件，令下文的一次性迁移判据失效。
      */
     public static Statistics readFrom(String userId) {
-        Statistics statistics = new Statistics();
         try {
             File file = FileUtil.getStatisticsFile(userId);
             if (!file.exists()) {
-                return statistics;
+                return new Statistics();
             }
+            long now = System.currentTimeMillis();
+            String dayKey = HomeClock.todayKey(now);
+            String cacheKey = "stats:" + userId;
+            long modified = file.lastModified();
+            long length = file.length();
+            // 文件未变（mtime + 长度 + 北京业务日一致）直接复用上次解析结果，省掉读盘与 Jackson 解析；
+            // 缓存里那份只读，返回给调用方的始终是深拷贝
+            Statistics cached = HomeStatsCache.get(cacheKey, modified, length, dayKey);
+            if (cached != null) {
+                return copyOf(cached);
+            }
+            Statistics statistics = new Statistics();
             String json = FileUtil.readFromFile(file);
-            JsonUtil.copyMapper().readerForUpdating(statistics).readValue(json);
+            JsonUtil.readerForUpdating(statistics).readValue(json);
             // 只动内存地按当前时间归零：模块当天还没跑时，首页不该还显示昨天的「今日」
             statistics.updateDayOf(Calendar.getInstance());
+            HomeStatsCache.put(cacheKey, modified, length, dayKey, statistics);
+            return copyOf(statistics);
         }
         catch (Throwable t) {
             Log.printStackTrace(TAG, t);
         }
-        return statistics;
+        return new Statistics();
+    }
+
+    /** 深拷贝：缓存里那份只读，返回给调用方的必须能自由使用 */
+    private static Statistics copyOf(Statistics src) {
+        Statistics copy = new Statistics();
+        copy.year.copyFrom(src.year);
+        copy.month.copyFrom(src.month);
+        copy.day.copyFrom(src.day);
+        return copy;
     }
 
     /**
@@ -329,6 +368,22 @@ public class Statistics {
             Log.debug(TAG + ", 统计文件加载失败，跳过保存");
             return;
         }
+        // 跨天重置前先把昨天那份按日归档，供主题首页的趋势图/区间汇总使用；
+        // 归档失败不影响统计正常落盘。
+        try {
+            int nowYear = nowCalendar.get(Calendar.YEAR);
+            int nowMonth = nowCalendar.get(Calendar.MONTH) + 1;
+            int nowDay = nowCalendar.get(Calendar.DAY_OF_MONTH);
+            boolean willRollover = INSTANCE.year.time != nowYear
+                    || INSTANCE.month.time != nowMonth
+                    || INSTANCE.day.time != nowDay;
+            if (willRollover && INSTANCE.year.time > 0 && INSTANCE.month.time > 0 && INSTANCE.day.time > 0) {
+                DailyStatsHistory.recordEnergy(
+                        uid, INSTANCE.year.time, INSTANCE.month.time, INSTANCE.day.time, INSTANCE.day.collected);
+            }
+        } catch (Throwable t) {
+            Log.debug(TAG + " 归档按日统计失败: " + t);
+        }
         if (updateDay(nowCalendar)) {
             Log.system(TAG, "重置 statistics.json");
         }
@@ -336,7 +391,11 @@ public class Statistics {
             // 每次落盘都记一行会淹没有效日志（实测约 75 行/天），降为由「抓包记录」开关控制的调试日志
             Log.debug(TAG + ", 保存 statistics.json");
         }
-        FileUtil.write2File(JsonUtil.toFormatJsonString(INSTANCE), FileUtil.getStatisticsFile(uid));
+        if (!WriteResultPolicy.isSaved(FileUtil.write2File(JsonUtil.toFormatJsonString(INSTANCE), FileUtil.getStatisticsFile(uid)))) {
+            Log.err(TAG, WriteResultPolicy.failedText("保存统计"));
+        }
+        // 写盘后主动失效：同一毫秒内写入、且长度未变时 mtime 判据可能失灵
+        HomeStatsCache.invalidate("stats:" + uid);
     }
     
     public static Boolean updateDay(Calendar nowCalendar) {
@@ -401,11 +460,21 @@ public class Statistics {
 
         /** 供「全部账号合计」相加；time 不是计数，由调用方单独取最大值 */
         void add(TimeStatistics other) {
-            collected += other.collected;
-            helped += other.helped;
-            watered += other.watered;
-            wateredcount += other.wateredcount;
-            wateringcount += other.wateringcount;
+            // 合计多账号时逐字段饱和相加：普通 int 相加在累计量很大时会翻负
+            collected = HomeStatsPolicy.saturatingAdd(collected, other.collected);
+            helped = HomeStatsPolicy.saturatingAdd(helped, other.helped);
+            watered = HomeStatsPolicy.saturatingAdd(watered, other.watered);
+            wateredcount = HomeStatsPolicy.saturatingAdd(wateredcount, other.wateredcount);
+            wateringcount = HomeStatsPolicy.saturatingAdd(wateringcount, other.wateringcount);
+        }
+
+        void copyFrom(TimeStatistics other) {
+            time = other.time;
+            collected = other.collected;
+            helped = other.helped;
+            watered = other.watered;
+            wateredcount = other.wateredcount;
+            wateringcount = other.wateringcount;
         }
     }
     

@@ -1,6 +1,5 @@
 package io.github.daqinshihuang.sesame.hook;
 
-import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.Application;
 import android.app.Dialog;
@@ -114,17 +113,6 @@ public final class PuzzleCaptchaHook {
     private static volatile String sLastCaptchaTips;
     /** 已提示过的账号级限制文案，避免同一文案反复弹 Toast */
     private static volatile String sRestrictedTipsReported;
-    /** 页面路径的“请手动完成”提示节流，避免被动扫描反复失败时刷屏。 */
-    private static volatile long sLastPageManualAt;
-    private static final long PAGE_MANUAL_REPORT_INTERVAL_MS = 60_000L;
-    /**
-     * 页面级拼图扫描的冷却时间。
-     * <p>兜底滑动一旦触发，扫描循环就结束了；用户下一次回到该页面又会重新 arm，
-     * 于是兜底滑动会被反复触发（每次都带 500ms 以上的 sleep），既拖慢又显得异常。
-     */
-    private static volatile long sLastPageArmAt;
-    private static final long PAGE_ARM_COOLDOWN_MS = 30_000L;
-
     private static boolean installed;
     private static ClassLoader sClassLoader;
     private static Class<?> sDialogUtilClass;
@@ -149,7 +137,7 @@ public final class PuzzleCaptchaHook {
     private static final int SLIDER_READY_MAX_POLLS_SHOWING = 15; // ~3s
     /** 窗口未显示（isShowing 始终为 false 的异常弹窗 / 异步 show）：只给较短窗口，
      *  避免每个弹窗空等 5 秒；整轮上千次会累加成数小时，占掉整轮 15% 以上。 */
-    private static final int SLIDER_READY_MAX_POLLS_NOT_SHOWING = 5; // ~1s
+    private static final int SLIDER_READY_MAX_POLLS_NOT_SHOWING = 15; // ~3s：宿主异步 show，1 秒常常等不到
     private static final Map<Object, Long> sLastDirectSubmitAt =
             Collections.synchronizedMap(new WeakHashMap<>());
     /** 正在等待视图就绪的弹窗，防止 show() 多次回调时重复排队。 */
@@ -183,7 +171,6 @@ public final class PuzzleCaptchaHook {
         hookClassGroup(candidates(CAPTCHA_DIALOG_CLASSES,
                 "view.CaptchaDialog", "CaptchaDialog"), PuzzleCaptchaHook::hookDialogShow);
         hookDialogShowFallback();
-        hookActivityDiagnostics();
         hookH5RiskUrl();
         hookClassGroup(candidates(CAPTCHA_MANAGER_CLASSES,
                 "CaptchaManager"), PuzzleCaptchaHook::hookCaptchaManager);
@@ -309,6 +296,16 @@ public final class PuzzleCaptchaHook {
         if (view != null && sViewDumped.compareAndSet(false, true)) {
             dumpStructure(view.getClass());
         }
+        // 全局 Dialog.show 兜底会经过大量普通弹窗。没有验证参数、提示、滑块结构或 WebView 时
+        // 不应把登录进度框等普通 ImageView 弹窗误报为“拼图验证需手动”。
+        String dialogClass = dialog.getClass().getName();
+        boolean knownCaptchaDialog = dialogClass.contains("rdssecuritysdk")
+                || dialogClass.contains("CaptchaDialog");
+        boolean hasWebView = view != null && PuzzleCaptchaSolver.containsWebView(view);
+        if (map == null && !knownCaptchaDialog && mode == SliderMode.UNKNOWN && !hasWebView) {
+            Log.i(TAG, "非验证弹窗，忽略: " + dialogClass);
+            return;
+        }
         // 保重点：模式A（字段直提）优先；不可用或没通过再走拼图手势方案；最后才提示手动完成。
         if (handleDialogShownLegacy(dialog, tips, view)) {
             return;
@@ -377,79 +374,6 @@ public final class PuzzleCaptchaHook {
             }
             reportManualNeeded(dialog, tips);
         }, 300L);
-    }
-
-    /**
-     * 诊断用：记录前台 Activity 的类名；XRiver（Nebula/H5）页面出现时启动拼图自动验证。
-     * <p>只有命中 XRiver/Nebula/H5 的 Activity 才记日志：每个 Activity 都记会随切页刷屏。
-     */
-    private static void hookActivityDiagnostics() {
-        try {
-            XHelpers.findAndHookMethod(android.app.Activity.class, "onResume", new XC_MethodHook() {
-                @Override
-                protected void afterHookedMethod(MethodHookParam param) {
-                    if (!FeatureFlagStore.isSlideCaptchaEnabled()) {
-                        return;
-                    }
-                    Object activity = param.thisObject;
-                    String name = activity.getClass().getName();
-                    String lower = name.toLowerCase(Locale.ROOT);
-                    if ((lower.contains("xriver") || lower.contains("nebula") || lower.contains("h5activity"))
-                            && activity instanceof Activity) {
-                        Log.i(TAG, "Activity 显示: " + name);
-                        armPuzzleForPage((Activity) activity);
-                    }
-                }
-            });
-        } catch (Throwable t) {
-            Log.printStackTrace(TAG + "#挂载 Activity 诊断失败", t);
-        }
-    }
-
-    /**
-     * XRiver/Nebula 页面：先静默扫描，识别到 H5 拼图滑块后按拼图方案（截图+缺口识别+拖动）自动过验证；
-     * 拼图自动尝试失败时再跑项目原有的“滑动到底”页面处理器。
-     * <p>
-     * 兜底要跑完整的旧逻辑：{@link Captcha1Handler} 和 {@link Captcha2Handler} 分别对应历史保存的两条
-     * 滑动路径（slide_path_Sheng_Huo / slide_path_API），哪个能识别到页面上的“向右滑动验证”就用哪个。
-     * 只跑其中一个时，另一条路径的页面会表现为“未发现滑动验证”，等于没兜底。
-     * 弹窗场景的“模式A/B 直接写字段提交”在 {@link #handleDialogShownLegacy} 里，页面路径拿不到 CaptchaDialog
-     * 对象，这里只负责视图层的滑动兜底。
-     */
-    // 处理器内部会 sleep 等界面稳定并做滑动，放主线程会卡住宿主界面，故必须留在后台线程；
-    // 视图读取失败已在方法内 try/catch 兜住，不会抛到线程外。
-    @SuppressLint("ThreadConstraint")
-    private static void armPuzzleForPage(final Activity activity) {
-        final View decor = activity.getWindow() == null ? null : activity.getWindow().getDecorView();
-        if (decor == null) {
-            return;
-        }
-        // 冷却：兜底滑动触发后扫描循环就结束了，用户切回该页面会再次 arm，
-        // 不加冷却的话兜底滑动会被反复触发（每次都带几百毫秒 sleep）。
-        long now = SystemClock.uptimeMillis();
-        if (now - sLastPageArmAt < PAGE_ARM_COOLDOWN_MS) {
-            return;
-        }
-        sLastPageArmAt = now;
-        Runnable legacy = () -> new Thread(() -> {
-            try {
-                boolean handled = new Captcha1Handler()
-                        .handleActivity(activity, new SimpleViewImage(decor));
-                if (!handled) {
-                    handled = new Captcha2Handler()
-                            .handleActivity(activity, new SimpleViewImage(decor));
-                }
-                Log.i(TAG, "本地滑动验证(页面): " + (handled ? "已触发" : "未发现滑动验证"));
-                // 顺序：拼图手势 → 本地滑动 → 提示手动。只有真的拖过拼图（说明页面上确实有验证）
-                // 才提示，避免普通页面被动扫描后误报。
-                if (!handled && PuzzleCaptchaSolver.sawPuzzle()) {
-                    reportManualForPage();
-                }
-            } catch (Throwable t) {
-                Log.printStackTrace(TAG + "#页面滑动验证失败", t);
-            }
-        }, "CaptchaLegacyPageSwipe").start();
-        PuzzleCaptchaSolver.armPassive("XRiver页面", legacy);
     }
 
     /** H5 风险页 URL 关键词（与 Sesame-M 一致），命中即启动拼图自动验证。 */
@@ -1318,18 +1242,6 @@ public final class PuzzleCaptchaHook {
         return false;
     }
 
-    /** 页面路径（XRiver/H5）自动验证失败：提示手动，并只记一条失败。 */
-    private static void reportManualForPage() {
-        long now = SystemClock.uptimeMillis();
-        if (now - sLastPageManualAt < PAGE_MANUAL_REPORT_INTERVAL_MS) {
-            return;
-        }
-        sLastPageManualAt = now;
-        Log.record("拼图验证❌失败（页面拼图与本地滑动都未通过），请手动完成验证");
-        Log.record("拼图验证❌失败（页面拼图与本地滑动都未通过），请手动完成验证");
-        Toast.show("自动验证未通过，请手动完成", true);
-    }
-
     private static void reportManualNeeded(Object target, String tips) {
         if (sManualNeededReported.put(target, Boolean.TRUE) != null) {
             return;
@@ -1342,7 +1254,9 @@ public final class PuzzleCaptchaHook {
     /**
      * 账号级验证限制兜底提示。
      * <p>支付宝直接回「访问被拒绝」「您的设备可能存在风险」时，自动验证没有可通过的路径，
-     * 后续任务必然全部失败；原先只留一条内部调试日志，用户完全无感，这里补一条可见提示（按文案去重）。
+     * 手动验证同样解除不了（这多半是出口 IP/设备被风控，例如开了代理、VPN 或加速器）。
+     * 原先提示「请手动完成验证」会把用户引到登录页的拒绝页上，看起来就是「支付宝打不开」；
+     * 这里改成可执行的提示，并把任务全局限停一段时间，避免继续请求把风险分推高。
      */
     private static void reportAccountRestrictedIfNeeded() {
         String tips = sLastCaptchaTips;
@@ -1356,8 +1270,10 @@ public final class PuzzleCaptchaHook {
             return;
         }
         sRestrictedTipsReported = tips;
-        Log.record("拼图验证⚠️ 支付宝提示[" + tips + "]，自动验证无法通过，请手动完成验证后重试");
-        Toast.show("账号被要求验证（" + tips + "），请手动完成", true);
+        Log.record("⛔账号级限制：支付宝提示[" + tips + "]，不是滑块/拼图验证，手动验证无法解除；"
+                + "请关闭代理/VPN 或切换网络，任务已暂停 30 分钟");
+        Toast.show("支付宝拒绝访问，请关闭代理/VPN 或切换网络；任务已暂停", true);
+        ServerGuard.suspendForAccountRestriction(tips);
     }
 
     private static void closeTipBar(Object target) {

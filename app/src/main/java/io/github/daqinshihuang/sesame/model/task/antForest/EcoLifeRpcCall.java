@@ -10,7 +10,7 @@ public class EcoLifeRpcCall {
      * @return 结果
      */
     public static String queryHomePage() {
-        return ApplicationHook.requestString("alipay.ecolife.rpc.h5.queryHomePage", "[{\"channel\":\"ALIPAY\"," +
+        return AntForestRpcCall.call("alipay.ecolife.rpc.h5.queryHomePage", "[{\"channel\":\"ALIPAY\"," +
                 "\"source\":\"search_brandbox\"}]");
     }
 
@@ -20,7 +20,7 @@ public class EcoLifeRpcCall {
      * @return 结果
      */
     public static String openEcolife() {
-        return ApplicationHook.requestString("alipay.ecolife.rpc.h5.openEcolife", "[{\"channel\":\"ALIPAY\"," +
+        return AntForestRpcCall.call("alipay.ecolife.rpc.h5.openEcolife", "[{\"channel\":\"ALIPAY\"," +
                 "\"source\":\"renwuGD\"}]");
     }
 
@@ -35,7 +35,7 @@ public class EcoLifeRpcCall {
     public static String tick(String actionId, String dayPoint, String source) {
         String args1 = "[{\"actionId\":\"" + actionId + "\",\"channel\":\"ALIPAY\",\"dayPoint\":\"" + dayPoint + "\","
                 + "\"generateEnergy\":false,\"source\":\"" + source + "\"}]";
-        return ApplicationHook.requestString("alipay.ecolife.rpc.h5.tick", args1);
+        return AntForestRpcCall.call("alipay.ecolife.rpc.h5.tick", args1);
     }
 
     /**
@@ -46,7 +46,7 @@ public class EcoLifeRpcCall {
      * @return 结果
      */
     public static String queryDish(String source, String dayPoint) {
-        return ApplicationHook.requestString("alipay.ecolife.rpc.h5.queryDish", "[{\"channel\":\"ALIPAY\"," +
+        return AntForestRpcCall.call("alipay.ecolife.rpc.h5.queryDish", "[{\"channel\":\"ALIPAY\"," +
                 "\"dayPoint\":\"" + dayPoint + "\",\"source\":\"" + source + "\"}]");
     }
 
@@ -62,7 +62,7 @@ public class EcoLifeRpcCall {
      */
     public static String uploadDishImage(String operateType, String imageId, double conf1, double conf2, double conf3
             , String dayPoint) {
-        return ApplicationHook.requestString("alipay.ecolife.rpc.h5.uploadDishImage", "[{\"channel\":\"ALIPAY\"," +
+        return AntForestRpcCall.call("alipay.ecolife.rpc.h5.uploadDishImage", "[{\"channel\":\"ALIPAY\"," +
                 "\"dayPoint\":\"" + dayPoint + "\",\"source\":\"photo-comparison\"," + "\"uploadParamMap" +
                 "\":{\"AIResult\":[{\"conf\":" + conf1 + ",\"kvPair\":false," + "\"label\":\"other\"," + "\"pos\":[1" +
                 ".0002995,0.22104378,0.0011976048,0.77727276],\"value\":\"\"}," + "{\"conf\":" + conf2 + "," +

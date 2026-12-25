@@ -1,5 +1,6 @@
 package io.github.daqinshihuang.sesame.data.modelFieldExt;
 
+import io.github.daqinshihuang.sesame.ui.settings.AccountSwitchPolicy;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 
 import io.github.daqinshihuang.sesame.data.AccountSwitchConfig;
@@ -55,14 +56,22 @@ public class AccountSwitchIntervalModelField extends IntegerModelField implement
     }
 
     @Override
-    public void applyGlobalValue(Object value) {
+    public boolean applyGlobalValue(Object value) {
         int minutes = parseMinutes(value);
+        boolean saved;
         if (kind == KIND_ROUND) {
-            AccountSwitchConfig.setAccountSwitchRoundIntervalMinutes(minutes);
+            saved = AccountSwitchConfig.setAccountSwitchRoundIntervalMinutes(minutes);
         } else {
-            AccountSwitchConfig.setAccountSwitchIntervalMinutes(minutes);
+            saved = AccountSwitchConfig.setAccountSwitchIntervalMinutes(minutes);
         }
-        super.setObjectValue(minutes);
+        if (saved) {
+            super.setObjectValue(minutes);
+        } else {
+            super.setObjectValue(kind == KIND_ROUND
+                    ? AccountSwitchConfig.getAccountSwitchRoundIntervalMinutes()
+                    : AccountSwitchConfig.getAccountSwitchIntervalMinutes());
+        }
+        return saved;
     }
 
     private static int parseMinutes(Object value) {
@@ -74,6 +83,6 @@ public class AccountSwitchIntervalModelField extends IntegerModelField implement
                 minutes = 0;
             }
         }
-        return Math.max(0, Math.min(minutes, 24 * 60));
+        return AccountSwitchPolicy.clampMinutes(minutes);
     }
 }

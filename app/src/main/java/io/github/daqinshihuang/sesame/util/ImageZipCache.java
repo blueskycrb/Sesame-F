@@ -158,7 +158,7 @@ public class ImageZipCache {
                 String name = entry.getName();
                 if (name.equals(dg) || name.startsWith(dg + ".")) {
                     try (InputStream in = zf.getInputStream(entry)) {
-                        return readAll(in);
+                        return FileUtil.readAllBytes(in);
                     }
                 }
             }
@@ -333,7 +333,7 @@ public class ImageZipCache {
                 return null;
             }
             try (InputStream in = conn.getInputStream()) {
-                return readAll(in);
+                return FileUtil.readAllBytes(in);
             }
         } catch (Throwable t) {
             Log.printStackTrace(TAG, t);
@@ -367,16 +367,6 @@ public class ImageZipCache {
             return "bmp";
         }
         return "img";
-    }
-
-    private static byte[] readAll(InputStream in) throws Exception {
-        ByteArrayOutputStream bos = new ByteArrayOutputStream();
-        byte[] buf = new byte[8192];
-        int len;
-        while ((len = in.read(buf)) != -1) {
-            bos.write(buf, 0, len);
-        }
-        return bos.toByteArray();
     }
 
     private static void copy(InputStream in, OutputStream out) throws Exception {

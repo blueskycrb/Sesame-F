@@ -1,0 +1,17 @@
+{
+  "_comment": "STEP 1.3：融合后「仅编译保留 / 同名共存 / 休眠」实现白名单。同步工具对 listed_paths 统一按 --conflict=ours 处理，消除已知伪冲突；与 CompileOnlyAllowlist.java 保持一致。",
+  "policy": "ours",
+  "listed_paths": [
+    "model/task/antMember/GameCenter.java",
+    "model/task/antFarm/ChickenKitchen.java",
+    "model/task/antForest/MultiplierCardPlanner.java",
+    "hook/AlipayAccountSwitchBridge.java",
+    "mtop/bridge/MtopCaller.java",
+    "mtop/bridge/MtopHook.java",
+    "model/task/antBookRead/AntBookRead.java",
+    "model/task/omegakoiTown/OmegakoiTown.java",
+    "model/base/TaskAlternative.java",
+    "model/task/antGame/TaskAlternative.java",
+    "model/task/antMember/YouthPrivilege.java"
+  ]
+}

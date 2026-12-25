@@ -9,6 +9,7 @@ import java.util.Set;
 import io.github.daqinshihuang.sesame.data.task.ModelTask;
 import io.github.daqinshihuang.sesame.model.base.TaskCommon;
 import io.github.daqinshihuang.sesame.model.extensions.ExtensionsHandle;
+import io.github.daqinshihuang.sesame.util.FileUtil;
 import io.github.daqinshihuang.sesame.util.Log;
 import io.github.daqinshihuang.sesame.util.MessageUtil;
 import io.github.daqinshihuang.sesame.util.Status;
@@ -19,6 +20,8 @@ import io.github.daqinshihuang.sesame.util.idMap.AntMemberAdTaskListMap;
 import io.github.daqinshihuang.sesame.util.idMap.AntMemberTaskListMap;
 import io.github.daqinshihuang.sesame.util.idMap.UserIdMap;
 
+import java.io.File;
+
 /**
  * 蚂蚁会员任务的公共基类。
  * <p>会员任务与会员广告任务共用同一套任务列表接口(signPageTaskList / queryAllStatusTaskList)与
@@ -27,12 +30,22 @@ import io.github.daqinshihuang.sesame.util.idMap.UserIdMap;
  * 由同一个 AntMember.run() 先后跑两遍（会员 + 广告），从而成为两个互相隔离的执行路径，
  * 各自有独立的开关与黑名单配置，但配置页只出现一块「会员任务」。
  * <p><b>取数去重</b>：两类共用同一次 RPC 取数结果（静态缓存 + 每轮 TTL），避免同一账号同时开启两类时
- * 每轮重复请求 signPageTaskList / queryAllStatusTaskList 加重风控；列表连续多次取不到时写入
- * 共享的当日标记，两条路径一同跳过、当日不再重试。
+ * 每轮重复请求 signPageTaskList / queryAllStatusTaskList 加重风控；普通取数失败累计到上限才写入
+ * 当日标记，两条路径一同跳过；1009 限流只按连续命中次数拉长冷却，到期后可再试。
  */
 public abstract class BaseAntMember extends ModelTask {
 
     protected final String TAG = getClass().getSimpleName();
+
+    /** 读取当日标记：tag 自动加北京业务日后缀（次日北京 0 点自然失效）。 */
+    protected static boolean hasFlag(String tag) {
+        return Status.hasFlagToday(MemberClock.dayScoped(tag, System.currentTimeMillis()));
+    }
+
+    /** 写入当日标记：tag 自动加北京业务日后缀。 */
+    protected static void flagDay(String tag) {
+        Status.flagToday(MemberClock.dayScoped(tag, System.currentTimeMillis()));
+    }
 
     /** 两个类共享的当日失败标记：取数连续失败到上限才置位，之后两条路径一起跳过、不再发 RPC */
     private static final String FLAG_SIGN_PAGE_TASK_FAILED = "MemberTask::signPageTaskListFailed";
@@ -40,7 +53,7 @@ public abstract class BaseAntMember extends ModelTask {
     /** 两个类共享的当日"任务已完成"标记：列表为空(当天无可做任务)即置位，后续轮次跳过，不再发 RPC */
     private static final String FLAG_SIGN_PAGE_TASK_DONE = "MemberTask::signPageTaskListDone";
     private static final String FLAG_QUERY_ALL_TASK_DONE = "MemberTask::queryAllStatusTaskListDone";
-    /** 可领任务列表独自的限流标记：与 signPageTaskList 分开，避免一个接口被限流连累另一个 */
+    /** 可领任务列表达到当日上限的标记：与 signPageTaskList 分开，1009 限流不再写这个标记 */
     private static final String FLAG_QUERY_ALL_TASK_FAILED = "MemberTask::queryAllStatusTaskListFailed";
 
     /** 当日取数失败计数：连续失败到上限才落上面的标记，一次抖动不再废掉整天 */
@@ -50,6 +63,11 @@ public abstract class BaseAntMember extends ModelTask {
     /** 取数失败后的冷却：1009 属限流，失败后立刻重试只会把风控窗口拉长 */
     private static final String INT_FLAG_FETCH_COOLDOWN = "MemberTask::fetchCooldownUntilSec";
     private static final int FETCH_FAIL_COOLDOWN_SEC = 600;
+    /** 1009 连续命中次数：只用于计算冷却阶梯，成功后清零；不写当日失败标记 */
+    private static final String INT_FLAG_SIGN_PAGE_RISK_HITS = "MemberTask::signPageTaskListRiskHits";
+    /** 可领任务列表独立冷却，避免与 signPageTaskList 互相拖停 */
+    private static final String INT_FLAG_QUERY_ALL_COOLDOWN = "MemberTask::queryAllStatusCooldownUntilSec";
+    private static final String INT_FLAG_QUERY_ALL_RISK_HITS = "MemberTask::queryAllStatusTaskRiskHits";
 
     /** 共享取数缓存：两个接口各自记时间，避免一个接口刷新把另一个的过期缓存变成"新鲜" */
     private static final long CACHE_TTL = 60_000L;
@@ -100,7 +118,7 @@ public abstract class BaseAntMember extends ModelTask {
      * @return 是否成功取到任务列表；取不到(风控/无列表)返回 false，调用方不应再发起其它任务 RPC
      */
     protected boolean runSignPageTaskList(boolean adOnly, Set<String> blacklist) {
-        if (Status.hasFlagToday(FLAG_SIGN_PAGE_TASK_FAILED)) {
+        if (hasFlag(FLAG_SIGN_PAGE_TASK_FAILED)) {
             // 当日已标记过失败：这里是"按标记跳过"，不是又失败了一次，
             // 原先复用失败文案会让同一轮打印两条相同的"获取失败(风控)"
             Log.i(TAG, "今日会员任务列表已被标记不可用，跳过");
@@ -144,20 +162,24 @@ public abstract class BaseAntMember extends ModelTask {
             return cachedSignPage;
         }
         // 当日已确认取不到列表(风控/1009)：两条路径一起跳过，不再请求
-        if (Status.hasFlagToday(FLAG_SIGN_PAGE_TASK_FAILED)) {
+        if (hasFlag(FLAG_SIGN_PAGE_TASK_FAILED)) {
             // 同上：按既有标记跳过，不再重复打"获取失败"，失败原因已在置标记时记录过一次
             Log.i(TAG, "今日任务列表已被标记不可用，跳过");
             return null;
         }
         // 当日任务已完成(列表为空)：后续轮次跳过，不再请求
-        if (Status.hasFlagToday(FLAG_SIGN_PAGE_TASK_DONE)) {
+        if (hasFlag(FLAG_SIGN_PAGE_TASK_DONE)) {
             Log.i(TAG, "今日无可做任务列表，跳过");
             return null;
         }
         try {
+            if (!consumeBudget(MemberActionBudget.CAT_TASK_FETCH)) {
+                return null;
+            }
             // 1009（人气太旺/请验证/系统繁忙）按退避重试：一次被限流就整天放弃等于把偶发限流当永久不可用
             JSONObject jo = ThrottleRetry.call(TAG + " signPageTaskList", AntMemberRpcCall::signPageTaskList);
-            TimeUtil.sleep(500);
+            recordOutcome(MemberResultPolicy.classify(jo));
+            paceSleep();
             if (jo == null) {
                 if (!force) {
                     handleFetchFailure("请求异常");
@@ -166,12 +188,15 @@ public abstract class BaseAntMember extends ModelTask {
             }
             if (!MessageUtil.checkResultCode(TAG + " signPageTaskList", jo)) {
                 // 复查刷新(force)失败通常是限流 1009：本轮任务已处理过，不该因此累计失败、更不该锁掉当天
+                MemberResultPolicy.Outcome outcome = MemberResultPolicy.classify(jo);
                 if (force) {
                     Log.i(TAG, "会员任务列表复查刷新失败，沿用本轮结果");
-                } else if (isRiskControl(jo)) {
-                    // 1009 是服务端限流：命中后通常持续数小时，重试只会延长风控窗口，当日直接停手
-                    Status.flagToday(FLAG_SIGN_PAGE_TASK_FAILED);
-                    Log.record("会员任务⏭️任务列表被限流(1009)，今日不再重试");
+                } else if (outcome == MemberResultPolicy.Outcome.RISK_CONTROL) {
+                    // 1009 是临时风控：冷却阶梯逐次拉长，到期后下一轮再试；不能一次命中就废掉整天
+                    deferAfterRisk(INT_FLAG_SIGN_PAGE_RISK_HITS, INT_FLAG_FETCH_COOLDOWN, "会员任务列表");
+                } else if (outcome == MemberResultPolicy.Outcome.QUOTA_LIMIT) {
+                    flagDay(FLAG_SIGN_PAGE_TASK_FAILED);
+                    Log.record("会员任务⏭️任务列表今日已达上限，不再重试");
                 } else {
                     handleFetchFailure("接口返回失败");
                 }
@@ -180,6 +205,9 @@ public abstract class BaseAntMember extends ModelTask {
             // 成功后清掉计数：只有「连续」失败才按风控处理，零星失败不该累积
             if (Status.getIntFlagToday(INT_FLAG_SIGN_PAGE_FETCH_FAIL) > 0) {
                 Status.setIntFlagToday(INT_FLAG_SIGN_PAGE_FETCH_FAIL, 0);
+            }
+            if (Status.getIntFlagToday(INT_FLAG_SIGN_PAGE_RISK_HITS) > 0) {
+                Status.setIntFlagToday(INT_FLAG_SIGN_PAGE_RISK_HITS, 0);
             }
             // 成功响应即缓存(即使任务列表为空)，确保广告路径复用、不再重复请求；空列表由 process 处理
             cacheUid = uid;
@@ -207,7 +235,7 @@ public abstract class BaseAntMember extends ModelTask {
         Status.setIntFlagToday(INT_FLAG_FETCH_COOLDOWN,
                 (int) (System.currentTimeMillis() / 1000) + FETCH_FAIL_COOLDOWN_SEC);
         if (failures >= MAX_FETCH_FAILURES) {
-            Status.flagToday(FLAG_SIGN_PAGE_TASK_FAILED);
+            flagDay(FLAG_SIGN_PAGE_TASK_FAILED);
             Log.record("会员任务⏭️任务列表连续" + failures + "次获取失败(" + reason + ")，今日不再重试");
         } else {
             Log.i(TAG, "任务列表获取失败(" + reason + ")，第" + failures + "/" + MAX_FETCH_FAILURES + "次，冷却"
@@ -215,41 +243,116 @@ public abstract class BaseAntMember extends ModelTask {
         }
     }
 
-    /** 服务端限流(1009「人气太旺」)：字段名各接口不统一，逐个兜一遍 */
-    private static boolean isRiskControl(JSONObject jo) {
-        if (jo == null) {
-            return false;
-        }
-        String[] fields = {"error", "errorTip", "code", "resultCode"};
-        for (String field : fields) {
-            if ("1009".equals(jo.optString(field, ""))) {
-                return true;
-            }
-        }
-        String msg = jo.optString("errorMessage", "");
-        return msg.contains("人气太旺");
-    }
-
     /** 失败冷却期：直接跳过，不再发请求 */
     private boolean isFetchCoolingDown() {
-        int until = Status.getIntFlagToday(INT_FLAG_FETCH_COOLDOWN);
-        if (until <= 0) {
-            return false;
-        }
-        if (System.currentTimeMillis() / 1000 < until) {
-            Log.i(TAG, "会员任务列表限流冷却中，本轮跳过");
+        return isCoolingDown(INT_FLAG_FETCH_COOLDOWN, "会员任务列表");
+    }
+
+    /** 读取某接口的独立冷却窗口；到期后允许下一轮重新请求 */
+    private boolean isCoolingDown(String cooldownFlag, String label) {
+        int until = Status.getIntFlagToday(cooldownFlag);
+        if (MemberRiskCooldown.isCoolingDown(System.currentTimeMillis() / 1000L, until)) {
+            Log.i(TAG, label + "限流冷却中，本轮跳过");
             return true;
         }
         return false;
     }
 
+    /** 1009 命中：记录连续次数、拉长该接口冷却；不置当日失败标记，冷却到期自动恢复尝试 */
+    private void deferAfterRisk(String hitsFlag, String cooldownFlag, String label) {
+        int hits = MemberRiskCooldown.nextHits(Status.getIntFlagToday(hitsFlag));
+        Status.setIntFlagToday(hitsFlag, hits);
+        int seconds = MemberRiskCooldown.cooldownSeconds(hits);
+        long deadline = MemberRiskCooldown.deadlineSeconds(System.currentTimeMillis() / 1000L, hits);
+        Status.setIntFlagToday(cooldownFlag, (int) Math.min(deadline, Integer.MAX_VALUE));
+        Log.record(label + "被限流(1009)，冷却" + MemberRiskCooldown.describeSeconds(seconds) + "后重试");
+    }
+
     /** 跳过原因每日只记一次：排查「列表里有任务却一个都没做」时够用，又不至于每轮刷屏 */
     private void logSkipOnce(String flag, String message) {
-        if (Status.hasFlagToday(flag)) {
+        if (hasFlag(flag)) {
             return;
         }
-        Status.flagToday(flag);
+        flagDay(flag);
         Log.i(TAG, message);
+    }
+
+    /** 每日预算文件：落在 config/<uid>/ 下，切号按新 uid 隔离、跨重启保留。 */
+    private static final String BUDGET_FILE = "member_daily_budget.json";
+    /** 单轮节拍器：固定等待改「最小间隔 + 稳定抖动」，并带连续失败/风控/上限熔断。 */
+    protected static final MemberActionPacer PACER = new MemberActionPacer();
+    /** 单轮循环守卫：轮内请求预算 + 按 key 尝试上限 + 跨列表去重。 */
+    protected static final MemberLoopGuard GUARD = new MemberLoopGuard();
+
+    private static volatile MemberActionBudget memberBudget;
+    private static volatile String memberBudgetUid;
+
+    /** 当前 uid 对应的每日预算；切号时按新 uid 重建（落盘目录随 uid 切换）。 */
+    protected static MemberActionBudget budget() {
+        String uid = UserIdMap.getCurrentUid();
+        String key = uid == null ? "" : uid.trim();
+        MemberActionBudget b = memberBudget;
+        if (b != null && key.equals(memberBudgetUid)) {
+            return b;
+        }
+        synchronized (BaseAntMember.class) {
+            if (memberBudget == null || !key.equals(memberBudgetUid)) {
+                memberBudgetUid = key;
+                final File dir = key.isEmpty() ? null : FileUtil.getUserConfigDirectoryFile(key);
+                final File budgetFile = dir == null ? null : new File(dir, BUDGET_FILE);
+                memberBudget = new MemberActionBudget(new MemberActionBudget.Store() {
+                    @Override
+                    public String read() {
+                        return budgetFile == null ? "" : FileUtil.readFromFile(budgetFile);
+                    }
+
+                    @Override
+                    public void write(String content) {
+                        if (budgetFile != null) {
+                            FileUtil.write2File(content, budgetFile);
+                        }
+                    }
+                }, key, System.currentTimeMillis());
+            }
+            return memberBudget;
+        }
+    }
+
+    /** 每轮开头重置节拍/守卫并校验业务日预算。 */
+    protected static void beginMemberRound() {
+        PACER.reset();
+        GUARD.beginRound();
+        budget().roll(System.currentTimeMillis());
+    }
+
+    /** 占用一次每日额度；超限按分类只记一次日志，返回是否允许本次请求。 */
+    protected static boolean consumeBudget(String category) {
+        boolean ok = budget().tryConsume(category, System.currentTimeMillis());
+        if (!ok && !hasFlag("antmember::budget::" + category)) {
+            flagDay("antmember::budget::" + category);
+            Log.record("会员⏭️今日请求已达上限[" + MemberActionBudget.label(category) + "/"
+                    + budget().limit(category) + "]，跳过");
+        }
+        return ok;
+    }
+
+    /** 按节拍器的「最小间隔 + 抖动」等待；已熔断时不再等待。 */
+    protected static void paceSleep() {
+        if (PACER.isStopped()) {
+            return;
+        }
+        long wait = PACER.delayBeforeNext(System.currentTimeMillis());
+        if (wait > 0L) {
+            TimeUtil.sleep(wait);
+        }
+    }
+
+    /** 统一登记一次请求结果：节拍器与循环守卫同步驱动熔断。 */
+    protected static boolean recordOutcome(MemberResultPolicy.Outcome outcome) {
+        long now = System.currentTimeMillis();
+        boolean pacerOk = PACER.record(outcome, now);
+        boolean guardOk = GUARD.record(outcome);
+        return pacerOk && guardOk;
     }
 
     /**
@@ -259,7 +362,8 @@ public abstract class BaseAntMember extends ModelTask {
      * 故以业务字段为准：无列表且不符合通用成功响应（如 1009 风控）时才算失败。
      */
     private static boolean isQueryAllTaskListOk(JSONObject jo) {
-        return jo.has("availableTaskList") || MessageUtil.checkResultCode(jo);
+        return jo.has("availableTaskList")
+                || MemberResultPolicy.isSuccessLike(MemberResultPolicy.classify(jo));
     }
 
     /**
@@ -270,33 +374,46 @@ public abstract class BaseAntMember extends ModelTask {
         long now = System.currentTimeMillis();
         // 不共用 signPageTaskList 的冷却窗口：那个窗口由它的失败写入，
         // 共用会把可领任务列表一起拖停，正是解耦要避免的情况。
-        if (Status.hasFlagToday(FLAG_QUERY_ALL_TASK_FAILED)) {
-            Log.i(TAG, "今日可领任务列表被限流，跳过");
+        if (!force && isCoolingDown(INT_FLAG_QUERY_ALL_COOLDOWN, "可领任务列表")) {
+            return null;
+        }
+        if (hasFlag(FLAG_QUERY_ALL_TASK_FAILED)) {
+            Log.i(TAG, "今日可领任务列表已达上限，跳过");
             return null;
         }
         if (!force && cachedQueryAll != null && Objects.equals(cacheUid, uid) && (now - queryAllCacheTime) < CACHE_TTL) {
             return cachedQueryAll;
         }
         // 当日可领任务已完成(列表为空)：后续轮次跳过，不再请求
-        if (Status.hasFlagToday(FLAG_QUERY_ALL_TASK_DONE)) {
+        if (hasFlag(FLAG_QUERY_ALL_TASK_DONE)) {
             Log.i(TAG, "今日无可做任务列表，跳过");
             return null;
         }
         try {
+            if (!consumeBudget(MemberActionBudget.CAT_TASK_QUERY)) {
+                return null;
+            }
             JSONObject jo = ThrottleRetry.call(TAG + " queryAllStatusTaskList", AntMemberRpcCall::queryAllStatusTaskList);
-            TimeUtil.sleep(500);
+            recordOutcome(MemberResultPolicy.classify(jo));
+            paceSleep();
             if (jo == null) {
                 return null;
             }
             if (!isQueryAllTaskListOk(jo)) {
-                if (isRiskControl(jo)) {
-                    Status.flagToday(FLAG_QUERY_ALL_TASK_FAILED);
-                    Log.record("会员任务⏭️可领任务列表被限流(1009)，今日不再重试");
+                MemberResultPolicy.Outcome outcome = MemberResultPolicy.classify(jo);
+                if (outcome == MemberResultPolicy.Outcome.RISK_CONTROL) {
+                    deferAfterRisk(INT_FLAG_QUERY_ALL_RISK_HITS, INT_FLAG_QUERY_ALL_COOLDOWN, "可领任务列表");
+                } else if (outcome == MemberResultPolicy.Outcome.QUOTA_LIMIT) {
+                    flagDay(FLAG_QUERY_ALL_TASK_FAILED);
+                    Log.record("会员任务⏭️可领任务列表今日已达上限，不再重试");
                 } else {
                     Log.i(TAG, "queryAllStatusTaskList 接口返回失败: "
                             + StringUtil.truncate(jo.toString(), 160));
                 }
                 return null;
+            }
+            if (Status.getIntFlagToday(INT_FLAG_QUERY_ALL_RISK_HITS) > 0) {
+                Status.setIntFlagToday(INT_FLAG_QUERY_ALL_RISK_HITS, 0);
             }
             // 成功响应即缓存(即使 availableTaskList 为空)，确保广告路径复用、不再重复请求；空列表由 process 处理
             cacheUid = uid;
@@ -316,7 +433,7 @@ public abstract class BaseAntMember extends ModelTask {
         try {
             JSONArray categoryTaskList = jo.optJSONArray("categoryTaskList");
             if (categoryTaskList == null || categoryTaskList.length() == 0) {
-                Status.flagToday(FLAG_SIGN_PAGE_TASK_DONE);
+                flagDay(FLAG_SIGN_PAGE_TASK_DONE);
                 Log.i(TAG, labelFor(adOnly) + "无可做任务列表");
                 return false;
             }
@@ -412,7 +529,7 @@ public abstract class BaseAntMember extends ModelTask {
             JSONArray availableTaskList = jo.optJSONArray("availableTaskList");
             if (availableTaskList == null || availableTaskList.length() == 0) {
                 Log.i(TAG, labelFor(adOnly) + "无可做任务列表");
-                Status.flagToday(FLAG_QUERY_ALL_TASK_DONE);
+                flagDay(FLAG_QUERY_ALL_TASK_DONE);
                 return false;
             }
             doubleCheck = doBrowseTask(availableTaskList, adOnly, blacklist);
@@ -502,26 +619,43 @@ public abstract class BaseAntMember extends ModelTask {
                 return false;
             }
             String targetBusiness = targetBusinessArr.getString(0);
+            // 同一条任务可能同时出现在 signPageTaskList 与 queryAllStatusTaskList：本轮只处理一次
+            if (!GUARD.claim(adOnly ? "adBrowse" : "memberBrowse", name + ":" + id)) {
+                logSkipOnce("antmember::dup::" + name, label + "⏭️跳过[" + name + "]#本轮已处理");
+                return false;
+            }
             // targetBusiness 格式为 bizType#bizSubType#bizParam，第 1 段是 bizType。
             // 仅处理 BROWSE 类任务：其它类型（如 CALL_APP）与 executeTask 固定的 bizType=BROWSE
             // 组合不被服务端支持，跳过并打当日标记，避免每轮 applyTask/executeTask 反复失败刷屏
             String[] targetBusinessArray = targetBusiness.split("#");
             if (targetBusinessArray.length < 2 || !"BROWSE".equals(targetBusinessArray[0])) {
                 String bizType = targetBusinessArray.length > 0 ? targetBusinessArray[0] : "";
-                if (!Status.hasFlagToday("antmember::skipBizType::" + name)) {
+                if (!hasFlag("antmember::skipBizType::" + name)) {
                     Log.other(label + "⏭️跳过[" + name + "]#非浏览类任务(" + bizType + ")");
-                    Status.flagToday("antmember::skipBizType::" + name);
+                    flagDay("antmember::skipBizType::" + name);
                 }
                 return false;
             }
             for (int i = left; i <= right; i++) {
+                if (!GUARD.tryRequest()) {
+                    Log.i(TAG, label + "本轮请求预算已达上限，停止[" + name + "]后续次数");
+                    break;
+                }
+                if (!consumeBudget(MemberActionBudget.CAT_TASK_APPLY)) {
+                    break;
+                }
                 JSONObject jo = new JSONObject(AntMemberRpcCall.applyTask(name, id));
-                TimeUtil.sleep(300);
+                MemberResultPolicy.Outcome applyOutcome = MemberResultPolicy.classify(jo);
+                recordOutcome(applyOutcome);
+                paceSleep();
                 if (!MessageUtil.checkResultCode(TAG, jo)) {
                     logSkipOnce("antmember::applyFail::" + name, label + "⏭️跳过[" + name + "]#申请失败: "
                             + StringUtil.truncate(jo.toString(), 160));
                     //检查并标记黑名单任务
                     MessageUtil.checkResultCodeAndMarkTaskBlackList("AntMemberTaskList", name, jo);
+                    if (MemberResultPolicy.shouldStopLoop(applyOutcome)) {
+                        break;
+                    }
                     continue;
                 }
                 String bizParam;
@@ -534,12 +668,17 @@ public abstract class BaseAntMember extends ModelTask {
                     bizSubType = targetBusinessArray[0];
                 }
                 jo = new JSONObject(AntMemberRpcCall.executeTask(bizParam, bizSubType));
-                TimeUtil.sleep(300);
+                MemberResultPolicy.Outcome execOutcome = MemberResultPolicy.classify(jo);
+                recordOutcome(execOutcome);
+                paceSleep();
                 if (!MessageUtil.checkResultCode(TAG, jo)) {
                     logSkipOnce("antmember::execFail::" + name, label + "⏭️跳过[" + name + "]#上报失败: "
                             + StringUtil.truncate(jo.toString(), 160));
                     //检查并标记黑名单任务
                     MessageUtil.checkResultCodeAndMarkTaskBlackList("AntMemberTaskList", name, jo);
+                    if (MemberResultPolicy.shouldStopLoop(execOutcome)) {
+                        break;
+                    }
                     continue;
                 }
                 String ex = left == right && left == 1 ? "" : "(" + (i + 1) + "/" + right + ")";
@@ -575,7 +714,15 @@ public abstract class BaseAntMember extends ModelTask {
                 awardNum = Integer.parseInt(awardParamPoint);
             } catch (Throwable ignored) {
             }
+            if (!GUARD.claim("adTask", bizId + ":" + adId)) {
+                logSkipOnce("antmember::dupAd::" + name, label + "⏭️跳过[" + name + "]#本轮已处理");
+                return false;
+            }
+            if (!consumeBudget(MemberActionBudget.CAT_AD_TASK)) {
+                return false;
+            }
             JSONObject applyJo = new JSONObject(AntMemberRpcCall.applyAdTask(bizId, adId, awardNum, extMap));
+            recordOutcome(MemberResultPolicy.classify(applyJo));
             if (!isAdTaskOk(applyJo)) {
                 Log.record(label + "⏭️跳过[" + name + "]#广告任务申请失败");
                 MessageUtil.checkResultCodeAndMarkTaskBlackList("AntMemberAdTaskList", name, applyJo);
@@ -585,6 +732,8 @@ public abstract class BaseAntMember extends ModelTask {
             int browseSeconds = config.optInt("browseSeconds", 15);
             TimeUtil.sleep(Math.max(browseSeconds, 15) * 1000L);
             JSONObject finishJo = new JSONObject(AntMemberRpcCall.finishAdTask(bizId));
+            recordOutcome(MemberResultPolicy.classify(finishJo));
+            paceSleep();
             if (!isAdTaskOk(finishJo)) {
                 Log.record(label + "⏭️跳过[" + name + "]#广告任务完成失败");
                 MessageUtil.checkResultCodeAndMarkTaskBlackList("AntMemberAdTaskList", name, finishJo);

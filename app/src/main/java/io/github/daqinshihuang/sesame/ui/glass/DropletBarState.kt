@@ -4,9 +4,12 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -46,6 +49,8 @@ class DropletBarState(private val tabCount: Int) {
     private var dragging = false
     private var gestureIndex = -1
     private var dragVelocity = 0f
+    /** 手势代次：每次按下 +1，用于作废上一轮迟到的「落位后回落」。 */
+    private var gestureToken = 0
 
     private fun clampIndex(v: Float) = v.coerceIn(0f, (tabCount - 1).coerceAtLeast(0).toFloat())
 
@@ -88,6 +93,7 @@ class DropletBarState(private val tabCount: Int) {
     /** DOWN：同一颗胶囊滑到按下的项并鼓起。 */
     fun onPress(scope: CoroutineScope, index: Int) {
         positionJob?.cancel()
+        gestureToken++
         val target = clampIndex(index.toFloat())
         dragging = false
         dragVelocity = 0f
@@ -106,7 +112,8 @@ class DropletBarState(private val tabCount: Int) {
         positionJob?.cancel()
         position = clampIndex(valueInTabs)
         dragVelocity = velocityInTabsPerSecond
-        val target = (velocityInTabsPerSecond / 3f).coerceIn(-1f, 1f) *
+        // 速度形变：按 10 格/秒 归一，上限 ±0.2；比原先的 /3 更平缓，慢拖不会被放大成抖动
+        val target = (velocityInTabsPerSecond / 10f).coerceIn(-1f, 1f) *
             GlassSpringSpec.STRETCH_LIMIT
         stretchJob?.cancel()
         stretchJob = scope.launch {
@@ -114,11 +121,10 @@ class DropletBarState(private val tabCount: Int) {
         }
     }
 
-    /** 拖拽松手：位置和缩放同时回落；快速滑动按速度方向选择落点。 */
+    /** 拖拽松手：先让胶囊滑到落点，再回落缩放；快速滑动按速度方向选择落点。 */
     fun onReleaseToIndex(scope: CoroutineScope, index: Int): Int {
         dragging = false
         positionJob?.cancel()
-        releaseScale(scope)
         val target = if (abs(dragVelocity) > 0.65f) {
             clampIndex((position + dragVelocity * 0.12f).roundToInt().toFloat())
         } else {
@@ -133,6 +139,16 @@ class DropletBarState(private val tabCount: Int) {
                 GlassSpringSpec.value,
                 initialVelocity = startVelocity
             ) { position = value }
+        }
+        // 手指离开时胶囊还在滑行，立刻缩小会打断「被吸过去」的连贯感：
+        // 等位置进入目标的 2.5% 容差内再回落。期间若又有新的按下，token 变化使本次回落作废。
+        val token = ++gestureToken
+        scope.launch {
+            withTimeoutOrNull(800) {
+                snapshotFlow { position }
+                    .first { abs(it - target) <= GlassSpringSpec.RELEASE_SNAP_TOLERANCE }
+            }
+            if (token == gestureToken) releaseScale(scope)
         }
         return target.roundToInt()
     }

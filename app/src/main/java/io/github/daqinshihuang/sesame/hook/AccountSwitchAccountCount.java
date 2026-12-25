@@ -7,12 +7,9 @@
  */
 package io.github.daqinshihuang.sesame.hook;
 
+import io.github.daqinshihuang.sesame.ui.settings.WriteResultPolicy;
 import io.github.daqinshihuang.sesame.util.FileUtil;
-import java.io.ByteArrayOutputStream;
 import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
-import java.nio.charset.StandardCharsets;
 import org.json.JSONObject;
 
 public final class AccountSwitchAccountCount {
@@ -33,17 +30,10 @@ public final class AccountSwitchAccountCount {
             JSONObject jSONObject = new JSONObject();
             jSONObject.put("count", i);
             jSONObject.put("updatedAt", System.currentTimeMillis());
-            FileOutputStream fileOutputStream = new FileOutputStream(file());
-            try {
-                fileOutputStream.write(jSONObject.toString().getBytes(StandardCharsets.UTF_8));
-                fileOutputStream.close();
-            } catch (Throwable th) {
-                try {
-                    fileOutputStream.close();
-                } catch (Throwable th2) {
-                    th.addSuppressed(th2);
-                }
-                throw th;
+            if (!WriteResultPolicy.isSaved(FileUtil.write2File(jSONObject.toString(), file()))) {
+                io.github.daqinshihuang.sesame.util.Log.err(
+                        "AccountSwitchAccountCount",
+                        WriteResultPolicy.failedText("本机可轮询账号数"));
             }
         } catch (Throwable unused) {
         }
@@ -53,19 +43,8 @@ public final class AccountSwitchAccountCount {
         try {
             File file = file();
             if (file.isFile() && file.length() <= 256) {
-                ByteArrayOutputStream byteArrayOutputStream = new ByteArrayOutputStream();
-                FileInputStream fileInputStream = new FileInputStream(file);
                 try {
-                    byte[] bArr = new byte[256];
-                    while (true) {
-                        int i = fileInputStream.read(bArr);
-                        if (i == -1) {
-                            break;
-                        }
-                        byteArrayOutputStream.write(bArr, 0, i);
-                    }
-                    fileInputStream.close();
-                    JSONObject jSONObject = new JSONObject(new String(byteArrayOutputStream.toByteArray(), StandardCharsets.UTF_8));
+                    JSONObject jSONObject = new JSONObject(FileUtil.readFromFile(file));
                     int iOptInt = jSONObject.optInt("count", -1);
                     long jOptLong = jSONObject.optLong("updatedAt", 0L);
                     long jCurrentTimeMillis = System.currentTimeMillis();
@@ -81,13 +60,7 @@ public final class AccountSwitchAccountCount {
                         return sb.toString();
                     }
                     return "本机可轮询账号：等待读取（请先打开支付宝）";
-                } catch (Throwable th) {
-                    try {
-                        fileInputStream.close();
-                    } catch (Throwable th2) {
-                        th.addSuppressed(th2);
-                    }
-                    throw th;
+                } catch (Throwable ignored) {
                 }
             }
         } catch (Throwable unused) {

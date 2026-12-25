@@ -1,0 +1,87 @@
+package io.github.daqinshihuang.sesame.model.task.antDodo;
+
+import java.io.File;
+
+import io.github.daqinshihuang.sesame.model.task.antMember.MemberActionBudget;
+import io.github.daqinshihuang.sesame.util.FileUtil;
+import io.github.daqinshihuang.sesame.util.Log;
+import io.github.daqinshihuang.sesame.util.Status;
+import io.github.daqinshihuang.sesame.util.idMap.UserIdMap;
+
+/**
+ * 神奇物种每日请求预算：按「uid + 北京业务日」落盘到 {@code config/<uid>/antdodo_daily_budget.json}。
+ *
+ * <p>复用 {@link MemberActionBudget} 的分类限额、业务日滚动与持久化实现；与会员积分预算（member_daily_budget.json）、
+ * 金豆夺宝预算（goldenbeans_daily_budget.json）、蚂蚁新村预算（antstall_daily_budget.json）、
+ * 神奇海洋预算（antocean_daily_budget.json）各存独立文件，切号按 uid 重建、跨重启保留当日计数、跨北京 0 点自动清零。
+ *
+ * <p>神奇物种原先只有「当日开关」布尔标记（{@code dodo::collect}、{@code dodo::scratchOffHint}）与
+ * 单模块的 {@code DodoGiftBudget}（只限赠卡张数），没有跨轮/跨重启的请求上限：
+ * 图鉴翻页统计、万能卡翻页、勋章合成翻页、道具整表重拉、刮卡、帮抽都会按每日节奏反复打接口，
+ * 多轮调度/多账号下请求量被放大。
+ */
+public final class DodoBudget {
+
+    /** 每日预算文件名（落在 config/<uid>/ 下） */
+    private static final String BUDGET_FILE = "antdodo_daily_budget.json";
+    /** 预算超限日志的当日去重前缀（按业务日隔离）。 */
+    private static final String BUDGET_FLAG_PREFIX = "antdodo::budget::";
+
+    private static volatile MemberActionBudget budget;
+    private static volatile String budgetUid;
+
+    private DodoBudget() {
+    }
+
+    /** 当前 uid 对应的每日预算；切号时按新 uid 重建（落盘目录随 uid 切换）。 */
+    public static MemberActionBudget current() {
+        String uid = UserIdMap.getCurrentUid();
+        String key = uid == null ? "" : uid.trim();
+        MemberActionBudget b = budget;
+        if (b != null && key.equals(budgetUid)) {
+            return b;
+        }
+        synchronized (DodoBudget.class) {
+            if (budget == null || !key.equals(budgetUid)) {
+                budgetUid = key;
+                final File dir = key.isEmpty() ? null : FileUtil.getUserConfigDirectoryFile(key);
+                final File file = dir == null ? null : new File(dir, BUDGET_FILE);
+                budget = new MemberActionBudget(new MemberActionBudget.Store() {
+                    @Override
+                    public String read() {
+                        return file == null ? "" : FileUtil.readFromFile(file);
+                    }
+
+                    @Override
+                    public void write(String content) {
+                        if (file != null) {
+                            FileUtil.write2File(content, file);
+                        }
+                    }
+                }, key, System.currentTimeMillis());
+            }
+            return budget;
+        }
+    }
+
+    /** 占用一次每日额度；超限按分类只记一次日志，避免每轮刷屏。 */
+    public static boolean consume(String category) {
+        MemberActionBudget b = current();
+        long now = System.currentTimeMillis();
+        boolean ok = b.tryConsume(category, now);
+        if (!ok) {
+            String flag = DodoClock.dayScoped(BUDGET_FLAG_PREFIX + category, now);
+            if (!Status.hasFlagToday(flag)) {
+                Status.flagToday(flag);
+                Log.record("神奇物种⏭️今日请求已达上限[" + MemberActionBudget.label(category) + "/"
+                        + b.limit(category) + "]，跳过");
+            }
+        }
+        return ok;
+    }
+
+    /** 业务日切换时对齐（每轮开头由请求闸门调用）。 */
+    public static void roll() {
+        current().roll(System.currentTimeMillis());
+    }
+}

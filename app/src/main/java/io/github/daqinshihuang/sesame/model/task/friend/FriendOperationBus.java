@@ -109,7 +109,7 @@ public final class FriendOperationBus {
         if (deletedUserId != null && !deletedUserId.isEmpty()) {
             st.deletedToday.add(deletedUserId);
         }
-        Log.record("好友总线🗑共享配额+1：今日已删" + total
+        Log.record("好友总线🗑️共享配额+1：今日已删" + total
                 + (deletedUserId != null && !deletedUserId.isEmpty() ? "（含[" + deletedUserId + "]）" : ""));
     }
 

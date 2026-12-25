@@ -20,6 +20,11 @@ public class ReadingDada {
     }
 
     public static boolean answerQuestion(JSONObject bizInfo) {
+        // 自动开轮：60 秒内无请求即视为新一轮
+        ReadingDadaRequestGate.beginRoundIfIdle();
+        if (ReadingDadaRequestGate.isStopped()) {
+            return false;
+        }
         try {
             String taskJumpUrl = bizInfo.optString("taskJumpUrl");
             if (StringUtil.isEmpty(taskJumpUrl)) {
@@ -34,6 +39,10 @@ public class ReadingDada {
             }
             String outBizId = StringUtil.getSubString(taskJumpUrl, "outBizId%3D", "%26");
             String s = ReadingDadaRpcCall.getQuestion(activityId);
+            if (s == null || s.isEmpty()) {
+                Log.record("答题跳过：获取问题被闸门拒绝或空响应");
+                return false;
+            }
             JSONObject jo = new JSONObject(s);
             if ("200".equals(jo.optString("resultCode", ""))) {
                 JSONArray jsonArray = jo.optJSONArray("options");
@@ -48,7 +57,15 @@ public class ReadingDada {
                 }
                 // title 用 optString：缺该字段时不应让整条答题失败（AI 仍可凭选项作答）
                 String answer = AnswerAI.getAnswer(jo.optString("title"), JsonUtil.jsonArrayToList(jsonArray));
+                if (ReadingDadaRequestGate.isStopped()) {
+                    Log.record("答题跳过：本轮已熔断");
+                    return false;
+                }
                 s = ReadingDadaRpcCall.submitAnswer(activityId, outBizId, questionId, answer);
+                if (s == null || s.isEmpty()) {
+                    Log.record("答题跳过：提交答案被闸门拒绝或空响应");
+                    return false;
+                }
                 jo = new JSONObject(s);
                 if ("200".equals(jo.optString("resultCode", ""))) {
                     Log.other("新村答题🧾[完成]");

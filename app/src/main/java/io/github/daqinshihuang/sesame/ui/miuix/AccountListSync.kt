@@ -1,11 +1,12 @@
 package io.github.daqinshihuang.sesame.ui.miuix
 
+import java.util.concurrent.atomic.AtomicReference
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import androidx.core.content.ContextCompat
-import io.github.daqinshihuang.sesame.data.AccountSwitchConfig
+import io.github.daqinshihuang.sesame.BuildConfig
 import io.github.daqinshihuang.sesame.ui.HostBridge
 import io.github.daqinshihuang.sesame.util.Log
 import kotlinx.coroutines.delay
@@ -33,10 +34,9 @@ object AccountListSync {
      * @return 刷新结果，供界面提示
      */
     suspend fun refresh(context: Context): Result {
-        var replied = false
-        var success = false
-        var count = 0
-        var replyMessage: String? = null
+        // 回包在广播接收器所在线程写入、等待循环在协程线程读取：
+        // 用原子引用发布，避免普通 var 在线程间缺少 happens-before 导致读不到回包
+        val reply = AtomicReference<Result?>(null)
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(c: Context?, intent: Intent?) {
                 // 回包必须带本机已配对的令牌：对不上就是别人伪造的，忽略
@@ -45,13 +45,18 @@ object AccountListSync {
                     Log.i("account sync reply without valid token, ignored")
                     return
                 }
-                replied = true
-                success = intent.getBooleanExtra("success", false)
-                count = intent.getIntExtra("count", 0)
-                replyMessage = intent.getStringExtra("message")
+                reply.set(
+                    Result(
+                        replied = true,
+                        success = intent.getBooleanExtra("success", false),
+                        count = intent.getIntExtra("count", 0),
+                        message = intent.getStringExtra("message"),
+                        sent = intent.getBooleanExtra("sent", true)
+                    )
+                )
             }
         }
-        val filter = IntentFilter("io.github.daqinshihuang.sesame.accountsync")
+        val filter = IntentFilter(BuildConfig.APPLICATION_ID + ".accountsync")
         var registered = false
         try {
             // 回包来自注入宿主的模块进程 ⇒ EXPORTED；低版本由兼容层忽略该参数
@@ -67,6 +72,11 @@ object AccountListSync {
         try {
             val deadline = WAIT_TIMEOUT_MILLIS / WAIT_INTERVAL_MILLIS
             for (attempt in 0 until deadline) {
+                // 先查回包再等待：宿主已回包时立刻结束，不必白等一个轮询间隔
+                val replied = reply.get() != null
+                if (replied) {
+                    break
+                }
                 delay(WAIT_INTERVAL_MILLIS)
                 if (!sent) {
                     // 没配对时先配对，配上后再发控制指令：
@@ -81,11 +91,8 @@ object AccountListSync {
                     }
                     continue
                 }
-                // 列表有变化就先把界面更新上，回包可能稍晚才到
-                val fresh = AccountSwitchConfig.readFresh().accountSwitchAccounts
-                if (replied) {
-                    break
-                }
+                // 回包已到就结束等待；列表由调用方在 IO 线程重新读取，
+                // 避免在这个 500ms 轮询循环里反复读盘
             }
         } finally {
             if (registered) {
@@ -95,13 +102,12 @@ object AccountListSync {
                 }
             }
         }
-        return Result(
-            replied = replied,
-            success = success,
-            count = count,
-            message = replyMessage,
-            sent = sent
-        )
+        val received = reply.get()
+        return if (received != null) {
+            received.copy(sent = sent || received.sent)
+        } else {
+            Result(replied = false, success = false, count = 0, message = null, sent = sent)
+        }
     }
 
     /** 刷新结果 */

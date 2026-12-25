@@ -31,10 +31,26 @@ public final class GitHubApkVerifier {
 
     public static void verifyAsync(Context context, Callback callback) {
         Context appContext = context.getApplicationContext();
+        android.os.Handler mainHandler = new android.os.Handler(android.os.Looper.getMainLooper());
         new Thread(() -> {
-            State state = verify(appContext);
+            // 用 final 变量交给回调 lambda：state 在 try 里被赋值，直接捕获不是 effectively final
+            State checked;
+            try {
+                checked = verify(appContext);
+            } catch (Throwable t) {
+                Log.error(TAG, "APK 校验线程异常: " + t.getMessage());
+                checked = State.UNKNOWN;
+            }
+            final State state = checked;
             if (callback != null) {
-                callback.onResult(state);
+                // 回调统一切回主线程，且兜底回调自身异常，避免后台线程被未捕获异常终止
+                mainHandler.post(() -> {
+                    try {
+                        callback.onResult(state);
+                    } catch (Throwable t) {
+                        Log.error(TAG, "APK 校验回调异常: " + t.getMessage());
+                    }
+                });
             }
         }, "verify-github-apk").start();
     }

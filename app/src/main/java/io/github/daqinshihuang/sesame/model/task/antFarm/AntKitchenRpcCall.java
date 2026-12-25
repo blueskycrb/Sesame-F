@@ -4,7 +4,6 @@ import org.json.JSONArray;
 
 import java.util.List;
 
-import io.github.daqinshihuang.sesame.hook.ApplicationHook;
 
 /**
  * 小鸡大厨（AI 厨房）RPC。
@@ -20,15 +19,15 @@ public class AntKitchenRpcCall {
 
     /** 小鸡大厨主页：厨神分/精通分/丰富度、饲料库存与消耗、食材库存、菜品解锁进度 */
     public static String enterAiKitchen() {
-        return ApplicationHook.requestString("com.alipay.antfarm.enterAiKitchen",
-                "[{\"requestType\":\"RPC\",\"sceneCode\":\"ANTFARM\",\"source\":\"aikitchen_daily\"}]");
+        return AntFarmRpcCall.call("com.alipay.antfarm.enterAiKitchen",
+                "[{\"requestType\":\"RPC\",\"sceneCode\":\"ANTFARM\",\"source\":\"aikitchen_daily\"}]", "");
     }
 
     /** 小鸡大厨任务列表：sceneCode 与 taskSceneCode 都取 ANTFARM_AI_KITCHEN_TASK，不能拿庄园列表顶替 */
     public static String listTask() {
-        return ApplicationHook.requestString("com.alipay.antfarm.listFarmTask",
+        return AntFarmRpcCall.call("com.alipay.antfarm.listFarmTask",
                 "[{\"requestType\":\"NORMAL\",\"sceneCode\":\"ANTFARM_AI_KITCHEN_TASK\",\"signSceneCode\":\"\","
-                        + "\"source\":\"H5\",\"taskSceneCode\":\"ANTFARM_AI_KITCHEN_TASK\",\"topTask\":\"\"}]");
+                        + "\"source\":\"H5\",\"taskSceneCode\":\"ANTFARM_AI_KITCHEN_TASK\",\"topTask\":\"\"}]", "");
     }
 
     /**
@@ -40,11 +39,11 @@ public class AntKitchenRpcCall {
      */
     public static String finishTask(String taskId, String userId) {
         String outBizNo = userId + System.currentTimeMillis();
-        return ApplicationHook.requestString("com.alipay.antieptask.finishTaskantfarm",
+        return AntFarmRpcCall.call("com.alipay.antieptask.finishTaskantfarm",
                 "[{\"bizKey\":\"" + taskId + "\",\"outBizNo\":\"" + outBizNo + "\",\"requestType\":\"NORMAL\","
                         + "\"sceneCode\":\"ANTFARM_AI_KITCHEN_TASK\",\"source\":\"aikitchen_daily\","
                         + "\"taskSceneCode\":\"ANTFARM_AI_KITCHEN_TASK\",\"taskType\":\"" + taskId + "\","
-                        + "\"userId\":\"" + userId + "\"}]");
+                        + "\"userId\":\"" + userId + "\"}]", taskId);
     }
 
     /** 做美食：每次固定 3 份食材，烹饪方式与评分由服务端判定，客户端无法指定 */
@@ -53,8 +52,8 @@ public class AntKitchenRpcCall {
         for (String ingredientId : ingredientIds) {
             ids.put(ingredientId);
         }
-        return ApplicationHook.requestString("com.alipay.antfarm.cookAiKitchen",
+        return AntFarmRpcCall.call("com.alipay.antfarm.cookAiKitchen",
                 "[{\"ingredientIds\":" + ids + ",\"requestType\":\"RPC\",\"sceneCode\":\"ANTFARM\","
-                        + "\"seasonId\":\"" + seasonId + "\",\"source\":\"aikitchen_daily\"}]");
+                        + "\"seasonId\":\"" + seasonId + "\",\"source\":\"aikitchen_daily\"}]", seasonId);
     }
 }

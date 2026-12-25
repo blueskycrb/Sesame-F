@@ -25,6 +25,7 @@ import io.github.daqinshihuang.sesame.util.TimeUtil;
 import io.github.daqinshihuang.sesame.util.XHelpers;
 import io.github.daqinshihuang.sesame.util.compat.XC_MethodHook;
 import io.github.daqinshihuang.sesame.util.idMap.UserIdMap;
+import io.github.daqinshihuang.sesame.ui.settings.WriteResultPolicy;
 
 /**
  * 自动加好友执行器：按来源抓取候选 ID，过滤后逐个发送好友申请，并把当日状态落盘。
@@ -112,6 +113,20 @@ public final class FriendAddRunner {
         }
         String n = name.toLowerCase(java.util.Locale.ROOT);
         return n.contains("profile") || n.contains("userinfo") || n.contains("userdetail");
+    }
+
+    /**
+     * 会员任务中心（赚现金 / 天天赚现金 所在的会员塔活动）RPC。
+     *
+     * <p>只在「调试日志」打开时记录，用来先把小区业务（签到、任务列表、领奖）的真实
+     * 方法名和参数结构抓出来，再决定哪些能自动做。
+     */
+    private static boolean isMemberTaskMethod(String name) {
+        if (name == null) {
+            return false;
+        }
+        String n = name.toLowerCase(java.util.Locale.ROOT);
+        return n.contains("newtaskcenter") || n.contains("membertangram");
     }
 
     private static final String[] REQ_FIELDS = {
@@ -231,6 +246,14 @@ public final class FriendAddRunner {
                                     writeSample("profileReq.txt", called.getName(), sb.toString());
                                     return;
                                 }
+                                if (isMemberTaskMethod(called.getName())) {
+                                    String dump = dumpDeep(findReqArg(p.args), 1);
+                                    if (dump != null && dump.length() > 3000) {
+                                        dump = dump.substring(0, 3000) + "...(truncated)";
+                                    }
+                                    Log.detail("[TASK-REQ] method=" + called.getName() + "\n" + dump);
+                                    return;
+                                }
                                 if (!isFriendAddMethod(called.getName())) {
                                     return;
                                 }
@@ -265,6 +288,15 @@ public final class FriendAddRunner {
                                     }
                                     Log.debug("[PROFILE-RESP] method=" + called.getName() + "\n" + dump);
                                     writeProfileSample(called.getName(), dump);
+                                    return;
+                                }
+                                if (isMemberTaskMethod(called.getName())) {
+                                    Object ret = p.getResult();
+                                    String dump = dumpDeep(ret, 0);
+                                    if (dump != null && dump.length() > 4000) {
+                                        dump = dump.substring(0, 4000) + "...(truncated)";
+                                    }
+                                    Log.detail("[TASK-RESP] method=" + called.getName() + "\n" + dump);
                                     return;
                                 }
                                 if (!isFriendAddMethod(called.getName())) {
@@ -508,7 +540,9 @@ public final class FriendAddRunner {
         Log.debug("通讯录服务探测:\n" + text);
         try {
             java.io.File dir = FileUtil.getFriendAddStateFile(selfId).getParentFile();
-            FileUtil.write2File(text, new java.io.File(dir, "contactServiceProbe.txt"));
+            if (!WriteResultPolicy.isSaved(FileUtil.write2File(text, new java.io.File(dir, "contactServiceProbe.txt")))) {
+                Log.err(TAG, WriteResultPolicy.failedText("通讯录服务探测"));
+            }
         } catch (Throwable ignored) {
         }
     }
@@ -546,6 +580,8 @@ public final class FriendAddRunner {
             return;
         }
         ensureCaptureHook();
+        // 每轮重置统一节拍与守卫，并校验业务日预算
+        FriendAddRequestGate.beginRound();
         try {
             String selfId = options.selfId;
             int pauseMin = Math.max(1, Math.min(10, options.failPauseMin));
@@ -558,7 +594,9 @@ public final class FriendAddRunner {
             // 2026-12-10 按用户要求：间隔从「0~N 分钟随机」改成「固定 N 分钟」。
             // 0 表示完全不等待，一直到今日上限/候选耗尽/连续失败为止。
             int intervalMs = Math.max(0, Math.min(1440, options.intervalMaxMin)) * 60_000;
-            String today = TimeUtil.getDateStr();
+            // 日期键统一用 ISO（2026-12-23）：原来取的是本地化格式（如 2026年12月23日），
+            // 而近 7 天去重按 LocalDate.parse 解析，格式不符必抛异常，去重实际一直没生效
+            String today = java.time.LocalDate.now().toString();
 
             JSONObject state = loadState(selfId);
             if (!today.equals(state.optString(STATE_DATE, ""))) {
@@ -696,6 +734,11 @@ public final class FriendAddRunner {
             int filteredThisRun = 0;
 
             for (Candidate c : queue) {
+                // 本轮已熔断（风控/繁忙/连续失败/预算耗尽）：停止后续好友申请
+                if (FriendAddRequestGate.isStopped()) {
+                    Log.record("自动加好友⏹请求闸门已熔断，停止后续申请（" + FriendAddRequestGate.stopDetail() + "）");
+                    break;
+                }
                 // 发送前复查：本轮进行中若好友清理/单删刚执行了真实删除，立即停发后续申请
                 if (FriendOperationBus.hasDeletionSince(roundStartId)) {
                     Log.record("自动加好友⏸本轮检测到好友删除操作，停止后续申请（避免边加边删）");
@@ -760,7 +803,7 @@ public final class FriendAddRunner {
                         break;
                     }
                     Log.record("自动加好友⏳暂停" + pauseMin + "分钟后继续");
-                    TimeUtil.sleep(pauseMin * 60_000L);
+                    FriendAddRequestGate.pause(pauseMin * 60_000L);
                 }
 
                 // 一个申请发完：先看还该不该继续，再原地等「固定间隔」后加下一个人。
@@ -775,7 +818,7 @@ public final class FriendAddRunner {
                     state.put(STATE_NEXT_AT, System.currentTimeMillis() + wait);
                     saveState(state);
                     Log.record("自动加好友⏱等 " + (wait / 60_000) + " 分钟后加下一个");
-                    TimeUtil.sleep(wait);
+                    FriendAddRequestGate.pause(wait);
                     state.put(STATE_NEXT_AT, 0L);
                     saveState(state);
                 }
@@ -942,10 +985,10 @@ public final class FriendAddRunner {
                     Log.debug("probeProfileV2 userId=" + userId
                             + " result=" + (v2Result == null ? "null" : v2Result.getClass().getSimpleName())
                             + " baseInfo=" + (bi == null ? "null" : "ok")
-                            + (bi == null ? "" : (" status=" + str(XHelpers.getObjectField(bi, "realNameStatus"))
-                            + " name=" + str(XHelpers.getObjectField(bi, "realName"))
-                            + " avatar=" + (StringUtil.isEmpty(str(XHelpers.getObjectField(bi, "headImg"))) ? "no" : "yes")
-                            + " stranger=" + str(XHelpers.getObjectField(bi, "stranger")))));
+                            + (bi == null ? "" : (" status=" + StringUtil.str(XHelpers.getObjectField(bi, "realNameStatus"))
+                            + " name=" + StringUtil.str(XHelpers.getObjectField(bi, "realName"))
+                            + " avatar=" + (StringUtil.isEmpty(StringUtil.str(XHelpers.getObjectField(bi, "headImg"))) ? "no" : "yes")
+                            + " stranger=" + StringUtil.str(XHelpers.getObjectField(bi, "stranger")))));
                     if (bi != null) {
                         baseInfo = bi;
                     }
@@ -966,13 +1009,13 @@ public final class FriendAddRunner {
             if (baseInfo != null) {
                 ProfileInfo info = new ProfileInfo();
                 info.realFriend = Boolean.TRUE.equals(XHelpers.getObjectField(baseInfo, "realFriend"));
-                info.hasAvatar = !StringUtil.isEmpty(str(XHelpers.getObjectField(baseInfo, "headImg")));
-                String account = str(XHelpers.getObjectField(baseInfo, "alipayAccount"));
+                info.hasAvatar = !StringUtil.isEmpty(StringUtil.str(XHelpers.getObjectField(baseInfo, "headImg")));
+                String account = StringUtil.str(XHelpers.getObjectField(baseInfo, "alipayAccount"));
                 if (!StringUtil.isEmpty(account)) {
                     info.alipayAccount = account;
                 }
-                info.gender = str(XHelpers.getObjectField(baseInfo, "gender"));
-                info.nickName = str(XHelpers.getObjectField(baseInfo, "nickName"));
+                info.gender = StringUtil.str(XHelpers.getObjectField(baseInfo, "gender"));
+                info.nickName = StringUtil.str(XHelpers.getObjectField(baseInfo, "nickName"));
                 try {
                     Object ageObj = XHelpers.getObjectField(baseInfo, "age");
                     if (ageObj != null) {
@@ -981,8 +1024,8 @@ public final class FriendAddRunner {
                 } catch (Throwable ignored) {
                 }
                 info.realNameVerified = isRealNameVerified(
-                        str(XHelpers.getObjectField(baseInfo, "realNameStatus")),
-                        str(XHelpers.getObjectField(baseInfo, "realName")),
+                        StringUtil.str(XHelpers.getObjectField(baseInfo, "realNameStatus")),
+                        StringUtil.str(XHelpers.getObjectField(baseInfo, "realName")),
                         false);
                 Log.debug("资料页命中 userId=" + userId + " 昵称=" + info.nickName
                         + " 性别=" + (StringUtil.isEmpty(info.gender) ? "未公开" : info.gender)
@@ -1010,14 +1053,14 @@ public final class FriendAddRunner {
             }
             ProfileInfo info = new ProfileInfo();
             info.realFriend = Boolean.TRUE.equals(XHelpers.getObjectField(vo, "realFriend"));
-            info.hasAvatar = !StringUtil.isEmpty(str(XHelpers.getObjectField(vo, "headImg")));
-            String account = str(XHelpers.getObjectField(vo, "alipayAccount"));
+            info.hasAvatar = !StringUtil.isEmpty(StringUtil.str(XHelpers.getObjectField(vo, "headImg")));
+            String account = StringUtil.str(XHelpers.getObjectField(vo, "alipayAccount"));
             if (!StringUtil.isEmpty(account)) {
                 info.alipayAccount = account;
             }
             info.realNameVerified = isRealNameVerified(
-                    str(XHelpers.getObjectField(vo, "realNameStatus")),
-                    str(XHelpers.getObjectField(vo, "realName")),
+                    StringUtil.str(XHelpers.getObjectField(vo, "realNameStatus")),
+                    StringUtil.str(XHelpers.getObjectField(vo, "realName")),
                     false);
             return info;
         } catch (Throwable t) {
@@ -1042,9 +1085,6 @@ public final class FriendAddRunner {
         return visible;
     }
 
-    private static String str(Object v) {
-        return v == null ? "" : String.valueOf(v);
-    }
 
     private static final class ForestInfo {
         boolean protectedBubble;
@@ -1554,7 +1594,7 @@ public final class FriendAddRunner {
                         }
                     }
                 }
-                TimeUtil.sleep(CONTACT_SEARCH_GAP_MS);
+                FriendAddRequestGate.pause(CONTACT_SEARCH_GAP_MS);
             }
             Log.record("自动加好友📇通讯录：号码 " + numbers.size() + " 个（导入 " + importedCount
                     + "、生成 " + genCount + "），本轮搜索 " + searched + "，命中 " + hit + "，未命中 " + miss
@@ -1619,7 +1659,9 @@ public final class FriendAddRunner {
 
     private static void savePool(String accountUid, JSONObject pool) {
         try {
-            FileUtil.write2File(pool.toString(), poolFile(accountUid));
+            if (!WriteResultPolicy.isSaved(FileUtil.write2File(pool.toString(), poolFile(accountUid)))) {
+                Log.err(TAG, WriteResultPolicy.failedText("好友备用池"));
+            }
         } catch (Throwable t) {
             Log.err(TAG, "savePool err:", t);
         }
@@ -1795,7 +1837,9 @@ public final class FriendAddRunner {
             for (String n : all) {
                 sb.append(n).append('\n');
             }
-            FileUtil.write2File(sb.toString(), dest);
+            if (!WriteResultPolicy.isSaved(FileUtil.write2File(sb.toString(), dest))) {
+                Log.err(TAG, WriteResultPolicy.failedText("导入通讯录"));
+            }
             Log.record("自动加好友📇导入通讯录：共 " + all.size() + " 个号码（新增 " + (all.size() - before) + "）");
             return "导入完成：通讯录共 " + all.size() + " 个号码（新增 " + (all.size() - before) + "）";
         } catch (Throwable t) {
@@ -1816,7 +1860,9 @@ public final class FriendAddRunner {
             for (int i = 0; i < 1000; i++) {
                 sb.append(p).append(String.format(java.util.Locale.ROOT, "%03d", i)).append('\n');
             }
-            FileUtil.write2File(sb.toString(), new java.io.File(dir, CONTACTS_GEN_FILE));
+            if (!WriteResultPolicy.isSaved(FileUtil.write2File(sb.toString(), new java.io.File(dir, CONTACTS_GEN_FILE)))) {
+                Log.err(TAG, WriteResultPolicy.failedText("生成通讯录"));
+            }
             Log.record("自动加好友📇生成通讯录：" + p + "000 ~ " + p + "999 共 1000 个号码");
             return "已生成 " + p + "000 ~ " + p + "999 共 1000 个号码";
         } catch (Throwable t) {
@@ -1830,8 +1876,12 @@ public final class FriendAddRunner {
         try {
             java.io.File dir = FileUtil.getFriendAddStateFile().getParentFile();
             int keep = poolSize();
-            FileUtil.write2File("", new java.io.File(dir, CONTACTS_IMPORT_FILE));
-            FileUtil.write2File("", new java.io.File(dir, CONTACTS_GEN_FILE));
+            if (!WriteResultPolicy.isSaved(FileUtil.write2File("", new java.io.File(dir, CONTACTS_IMPORT_FILE)))) {
+                Log.err(TAG, WriteResultPolicy.failedText("清空导入通讯录"));
+            }
+            if (!WriteResultPolicy.isSaved(FileUtil.write2File("", new java.io.File(dir, CONTACTS_GEN_FILE)))) {
+                Log.err(TAG, WriteResultPolicy.failedText("清空生成通讯录"));
+            }
             Log.record("自动加好友📇通讯录已清空（导入 + 生成），备用池保留 " + keep + " 人");
             return "通讯录已清空（导入 + 生成两份号码），备用池保留 " + keep + " 人";
         } catch (Throwable t) {
@@ -1991,9 +2041,13 @@ public final class FriendAddRunner {
     private static void collectDessertRank(Map<String, Candidate> map, String selfId) {
         try {
             int before = map.size();
-            JSONObject jo = new JSONObject(ApplicationHook.requestString(
+            String raw = FriendAddRpcCall.call(
                     "alipay.antforest.forest.h5.queryDessertBattleRankInfo",
-                    "[{\"source\":\"chInfo_ch_appcenter__chsub_9patch\"}]"));
+                    "[{\"source\":\"chInfo_ch_appcenter__chsub_9patch\"}]");
+            if (raw == null || raw.isEmpty()) {
+                return;
+            }
+            JSONObject jo = new JSONObject(raw);
             if (!isOk(jo)) {
                 Log.record("自动加好友⚠️甜品大战排行返回异常: " + jo.optString("resultDesc"));
                 return;
@@ -2178,12 +2232,18 @@ public final class FriendAddRunner {
                     + " message=" + greeting
                     + " extInfo=" + (extInfo != null) + " source=" + SOURCE_ANTFOREST_STRANGER);
 
+            if (!FriendAddRequestGate.allow("friend.add|" + c.userId,
+                    io.github.daqinshihuang.sesame.model.task.antMember.MemberActionBudget.CAT_FRIEND_ADD)) {
+                return AddResult.fail("请求闸门已停");
+            }
             Object result = XHelpers.callMethod(service, "addFriendRequest", req);
             if (result == null) {
+                FriendAddRequestGate.recordFailure();
                 return AddResult.fail("返回为空");
             }
             int code = intField(result, "resultCode", -1);
             String desc = stringField(result, "resultDesc");
+            FriendAddRequestGate.recordCode(code, desc);
             Boolean success = boolField(result, "success");
             // 完整响应转储到模块日志，便于真机核对"请求是否真的发到了服务端"
             Log.debug("addFriendRequest resp: code=" + code + " success=" + success
@@ -2385,8 +2445,10 @@ public final class FriendAddRunner {
 
     private static void saveState(JSONObject state) {
         try {
-            FileUtil.write2File(state.toString(),
-                    FileUtil.getFriendAddStateFile(state.optString(STATE_UID, FileUtil.getCurrentDataUserId())));
+            if (!WriteResultPolicy.isSaved(FileUtil.write2File(state.toString(),
+                    FileUtil.getFriendAddStateFile(state.optString(STATE_UID, FileUtil.getCurrentDataUserId()))))) {
+                Log.err(TAG, WriteResultPolicy.failedText("加好友状态"));
+            }
         } catch (Throwable t) {
             Log.err(TAG, "saveState err:", t);
         }
@@ -2432,7 +2494,9 @@ public final class FriendAddRunner {
             root.put("count", candidates.size());
             root.put(STATE_ADDED, array);
             File file = FileUtil.getFriendAddCandidatesFile(selfId);
-            FileUtil.write2File(root.toString(), file);
+            if (!WriteResultPolicy.isSaved(FileUtil.write2File(root.toString(), file))) {
+                Log.err(TAG, WriteResultPolicy.failedText("加好友候选列表"));
+            }
         } catch (Throwable t) {
             Log.err(TAG, "saveCandidates err:", t);
         }
@@ -2498,15 +2562,39 @@ public final class FriendAddRunner {
     }
 
     private static boolean withinKeepDays(String date, String today) {
-        try {
-            if (StringUtil.isEmpty(date) || StringUtil.isEmpty(today)) {
-                return false;
-            }
-            long d1 = java.time.LocalDate.parse(date.trim()).toEpochDay();
-            long d2 = java.time.LocalDate.parse(today.trim()).toEpochDay();
-            return d2 - d1 >= 0 && d2 - d1 <= TRIED_KEEP_DAYS;
-        } catch (Throwable ignored) {
+        long d1 = toEpochDay(date);
+        long d2 = toEpochDay(today);
+        if (d1 == Long.MIN_VALUE || d2 == Long.MIN_VALUE) {
             return false;
+        }
+        return d2 - d1 >= 0 && d2 - d1 <= TRIED_KEEP_DAYS;
+    }
+
+    /**
+     * 把日期键解析成天序号。
+     * <p>新数据是 ISO 的 {@code 2026-12-23}；旧版本用 {@code DateFormat.getDateInstance()}
+     * 写成 {@code 2026年12月23日} 这类本地化格式，这里一并兼容，避免升级后把历史记录全丢掉。
+     * <p>解析不了返回 {@link Long#MIN_VALUE}，由调用方按「不在保留期内」处理。
+     */
+    private static long toEpochDay(String text) {
+        if (StringUtil.isEmpty(text)) {
+            return Long.MIN_VALUE;
+        }
+        String value = text.trim();
+        try {
+            return java.time.LocalDate.parse(value).toEpochDay();
+        } catch (Throwable ignored) {
+            // 非 ISO，继续按本地化格式尝试
+        }
+        try {
+            java.util.Date parsed = java.text.DateFormat.getDateInstance().parse(value);
+            if (parsed == null) {
+                return Long.MIN_VALUE;
+            }
+            return java.time.Instant.ofEpochMilli(parsed.getTime())
+                    .atZone(java.time.ZoneId.systemDefault()).toLocalDate().toEpochDay();
+        } catch (Throwable ignored) {
+            return Long.MIN_VALUE;
         }
     }
 

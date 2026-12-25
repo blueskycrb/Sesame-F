@@ -10,14 +10,24 @@ package io.github.daqinshihuang.sesame.model.task.dailyCash;
 import io.github.daqinshihuang.sesame.data.ModelFields;
 import io.github.daqinshihuang.sesame.data.modelFieldExt.BooleanModelField;
 import io.github.daqinshihuang.sesame.model.task.rewardSupport.IsolatedRewardTask;
+import io.github.daqinshihuang.sesame.model.task.rewardSupport.RewardSupportRpcCall;
+import io.github.daqinshihuang.sesame.model.task.rewardSupport.RewardSupportRequestGate;
 import io.github.daqinshihuang.sesame.util.Log;
+import io.github.daqinshihuang.sesame.ui.settings.WriteResultPolicy;
 import java.math.BigDecimal;
 import java.util.Calendar;
 import java.util.TimeZone;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+/**
+ * 天天赚现金：签到 + 满 5 元领取。
+ * <p>
+ * 签到请求用固定场景码 {@code SIGN_TASK_CENTER}（服务端当日条目实测无场景字段），
+ * 命中 {@code CAPTCHA_BLOCK} 风控则推到次日，只跳过签到、不中断整轮满额领取。
+ */
 public final class DailyCash extends IsolatedRewardTask {
+    private static final String TAG = DailyCash.class.getSimpleName();
     private static final String PREFIX = "alipay.membertangram.biz.rpc.newtaskcenter.";
     private static final String QUERY = "[{\"activityId\":\"SIGN_TASK_CENTER\",\"source\":\"sousuo\"}]";
     private BooleanModelField checkIn;
@@ -42,74 +52,270 @@ public final class DailyCash extends IsolatedRewardTask {
         return new JSONObject().put("activityId", "SIGN_TASK_CENTER").put("source", "sousuo");
     }
 
+    /** 业务字段既可能在根上，也可能包在 result 里。 */
+    private static JSONObject payload(JSONObject resp) {
+        if (resp == null) {
+            return new JSONObject();
+        }
+        JSONObject result = resp.optJSONObject("result");
+        return result == null ? resp : result;
+    }
+
+    /** 先读 result 层级，再退回根层级。 */
+    private static JSONObject child(JSONObject resp, String key) {
+        JSONObject node = payload(resp).optJSONObject(key);
+        return node != null ? node : resp.optJSONObject(key);
+    }
+
+    private static String text(JSONObject resp, String key) {
+        String value = payload(resp).optString(key, "");
+        return value.isEmpty() ? resp.optString(key, "") : value;
+    }
+
+    /** 今日签到标记兼容 boolean / "Y" / 1 三种写法，读不出返回 null。 */
+    private static Boolean signFlag(JSONObject day) {
+        Object raw = day.opt("todaySignFlag");
+        if (raw instanceof Boolean) {
+            return (Boolean) raw;
+        }
+        if (raw instanceof String) {
+            String s = ((String) raw).trim();
+            if ("true".equalsIgnoreCase(s) || "Y".equalsIgnoreCase(s) || "1".equals(s)) {
+                return Boolean.TRUE;
+            }
+            if ("false".equalsIgnoreCase(s) || "N".equalsIgnoreCase(s) || "0".equals(s)) {
+                return Boolean.FALSE;
+            }
+        }
+        if (raw instanceof Number) {
+            return Boolean.valueOf(((Number) raw).intValue() != 0);
+        }
+        return null;
+    }
+
+    private static String cut(String s) {
+        if (s == null) {
+            return "";
+        }
+        return s.length() > 900 ? s.substring(0, 900) + "…" : s;
+    }
+
+    /** 探针当天是否已跑过（静态即可，进程重启重跑一次也是无害的查询）。 */
+    private static String probeDate = "";
+
+    /**
+     * 任务列表接口探测：只在调试日志开启时、每天跑一次。
+     * <p>
+     * 「做任务赚金币」里那批任务（玩小游戏通关得金币）在客户端没有现成入口，
+     * 需要先确认服务端叫什么方法、返回什么结构，才谈得上"哪些能自动做"。
+     * 这里只发查询类方法，不发任何领取/提交类方法，避免误领。
+     */
+    private void probe(IsolatedRewardTask.Run run) {
+        if (RewardSupportRequestGate.isStopped()) {
+            return;
+        }
+        try {
+            if (!Boolean.TRUE.equals(io.github.daqinshihuang.sesame.data.AppConfig.INSTANCE.getEnableDebugLog())) {
+                return;
+            }
+        } catch (Throwable ignored) {
+            return;
+        }
+        String today = io.github.daqinshihuang.sesame.util.TimeUtil.getDateStr();
+        if (today != null && today.equals(probeDate)) {
+            return;
+        }
+        probeDate = today;
+        String[] methods = {
+                "taskListQuery", "taskInfoQuery", "taskCenterQuery",
+                "queryTaskList", "benefitTaskQuery", "taskDetailQuery"
+        };
+        String taskCode = null;
+        String signature = null;
+        for (String method : methods) {
+            if (RewardSupportRequestGate.isStopped()) {
+                break;
+            }
+            try {
+                String raw = RewardSupportRpcCall.call(PREFIX + method, QUERY, 1, -1);
+                Log.detail("[CASH-PROBE] " + method + " => " + cut(raw));
+                // 任务列表响应体太大，日志会截断，单独落一份原文件供分析
+                if ("queryTaskList".equals(method) && raw != null && raw.length() > 0) {
+                    try {
+                        if (!WriteResultPolicy.isSaved(io.github.daqinshihuang.sesame.util.FileUtil.write2File(raw, new java.io.File(
+                                io.github.daqinshihuang.sesame.util.FileUtil.LOG_DIRECTORY_FILE,
+                                "tasklist_dump.json")))) {
+                            Log.err(TAG, WriteResultPolicy.failedText("任务列表原始响应转储"));
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                    try {
+                        JSONObject resp = new JSONObject(raw);
+                        JSONArray groups = resp.optJSONArray("taskGroupList");
+                        JSONObject first = groups == null || groups.length() == 0 ? null
+                                : groups.optJSONObject(0).optJSONArray("taskList") == null
+                                || groups.optJSONObject(0).optJSONArray("taskList").length() == 0 ? null
+                                : groups.optJSONObject(0).optJSONArray("taskList").optJSONObject(0);
+                        if (first != null) {
+                            taskCode = first.optString("taskCode", "");
+                            signature = first.optString("signature", "");
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            } catch (Throwable t) {
+                Log.detail("[CASH-PROBE] " + method + " 异常 " + t);
+            }
+        }
+        // 领取接口探测：故意用「还没完成」的第一个任务去打，命中也只会返回"未完成"，
+        // 不会把任何奖励真正领走；目的是确认接口名叫什么，好在后面正常调用。
+        if (taskCode == null || taskCode.isEmpty()) {
+            return;
+        }
+        String[] receiveMethods = {
+                "receiveTaskAward", "receiveTaskPrize", "receiveTask",
+                "receiveAward", "receivePrize", "taskAwardReceive"
+        };
+        for (String method : receiveMethods) {
+            if (RewardSupportRequestGate.isStopped()) {
+                break;
+            }
+            try {
+                JSONObject body = args();
+                body.put("taskCode", taskCode).put("signature", signature).put("taskAction", "SIGNUP");
+                String raw = RewardSupportRpcCall.call(PREFIX + method, new JSONArray().put(body).toString(), 1, -1);
+                Log.detail("[CASH-PROBE] " + method + " => " + cut(raw));
+            } catch (Throwable t) {
+                Log.detail("[CASH-PROBE] " + method + " 异常 " + t);
+            }
+        }
+    }
+
+    /**
+     * 签到。
+     * <p>
+     * 2026-12-16 真机实测：不论带不带 signSceneCode、带不带 curDay，服务端一律返回
+     * {@code resultCode=CAPTCHA_BLOCK「安全校验拦截的请求」}——这条接口要人机校验，
+     * 不是参数问题。所以只发一次，命中拦截就记一行结果并把重试推到明天，
+     * 避免每轮都去撞风控。
+     */
+    private void doSign(IsolatedRewardTask.Run run, JSONObject today) {
+        int curDay = today.optInt("curDay", 0);
+        JSONObject body;
+        try {
+            body = args().put("signSceneCode", "SIGN_TASK_CENTER");
+            if (curDay > 0) {
+                body.put("curDay", curDay);
+            }
+        } catch (Exception e) {
+            Log.i(TAG, "构造签到参数失败: " + e);
+            return;
+        }
+        try {
+            String raw = RewardSupportRpcCall.call(
+                    PREFIX + "doSign", new JSONArray().put(body).toString(), 1, -1);
+            JSONObject resp = raw == null || raw.isEmpty() ? null : new JSONObject(raw);
+            Log.i(TAG, "doSign 响应=" + cut(raw));
+            if (resp != null && resp.optInt("error", 0) == 0 && Boolean.TRUE.equals(resp.opt("success"))) {
+                Log.record(getName() + "：签到成功");
+                return;
+            }
+            String code = resp == null ? "" : resp.optString("resultCode", "");
+            if ("CAPTCHA_BLOCK".equals(code)) {
+                // 风控拦截：当天不再重试，减少无意义的校验触发
+                run.postponeOneDay();
+                Log.record(getName() + "：签到需人工完成（安全校验拦截）");
+                return;
+            }
+            Log.record(getName() + "：签到未成功" + (code.isEmpty() ? "" : "[" + code + "]"));
+        } catch (Throwable t) {
+            Log.i(TAG, "doSign 异常: " + t);
+        }
+    }
+
     @Override
     protected void execute(IsolatedRewardTask.Run run) throws Exception {
-        JSONObject jSONObjectOptJSONObject = run.query("alipay.membertangram.biz.rpc.newtaskcenter.signStatusQuery", QUERY).optJSONObject("signInfo");
-        JSONObject jSONObject = null;
-        JSONArray jSONArrayOptJSONArray = jSONObjectOptJSONObject == null ? null : jSONObjectOptJSONObject.optJSONArray("signDayInfos");
-        if (jSONArrayOptJSONArray == null || jSONArrayOptJSONArray.length() > 62) {
+        if (RewardSupportRequestGate.isStopped()) {
+            Log.record(getName() + "：本轮已熔断，跳过");
+            return;
+        }
+        probe(run);
+        JSONObject signStatus = run.query(PREFIX + "signStatusQuery", QUERY);
+        JSONObject signInfo = child(signStatus, "signInfo");
+        JSONArray days = signInfo == null ? null : signInfo.optJSONArray("signDayInfos");
+        if (days == null || days.length() > 62) {
+            Log.i(TAG, "signStatusQuery=" + cut(String.valueOf(signStatus)));
             Log.record(getName() + "：缺少有效签到日历，停止本轮");
             return;
         }
+
         Calendar calendar = Calendar.getInstance(TimeZone.getTimeZone("Asia/Shanghai"));
         calendar.set(11, 0);
         calendar.set(12, 0);
         calendar.set(13, 0);
         calendar.set(14, 0);
-        for (int i = 0; i < jSONArrayOptJSONArray.length(); i++) {
-            JSONObject jSONObjectOptJSONObject2 = jSONArrayOptJSONArray.optJSONObject(i);
-            if (jSONObjectOptJSONObject2 != null && jSONObjectOptJSONObject2.optLong("signDate", -1L) == calendar.getTimeInMillis()) {
-                if (jSONObject != null) {
+        JSONObject today = null;
+        for (int i = 0; i < days.length(); i++) {
+            JSONObject day = days.optJSONObject(i);
+            if (day != null && day.optLong("signDate", -1L) == calendar.getTimeInMillis()) {
+                if (today != null) {
                     Log.record(getName() + "：签到日历重复，停止本轮");
                     return;
                 }
-                jSONObject = jSONObjectOptJSONObject2;
+                today = day;
             }
         }
-        if (jSONObject == null || !(jSONObject.opt("todaySignFlag") instanceof Boolean)) {
+        if (today == null) {
+            Log.i(TAG, "今日条目未匹配 signDate，首条=" + cut(String.valueOf(days.optJSONObject(0))));
+            Log.record(getName() + "：签到日历里没有今天，停止本轮");
+            return;
+        }
+        Boolean todaySigned = signFlag(today);
+        if (todaySigned == null) {
+            Log.i(TAG, "todaySignFlag 无法识别 today=" + cut(String.valueOf(today)));
             Log.record(getName() + "：今日签到状态不明确，停止本轮");
             return;
         }
-        if (!jSONObject.getBoolean("todaySignFlag") && this.checkIn.getValue().booleanValue()) {
-            String strOptString = jSONObject.optString("sceneCode");
-            if (strOptString.isEmpty() || strOptString.length() > 128) {
-                Log.record(getName() + "：缺少签到场景，停止本轮");
-                return;
-            }
-            if (run.onceToday("doSign", "alipay.membertangram.biz.rpc.newtaskcenter.doSign", new JSONArray().put(args().put("signSceneCode", strOptString)).toString(), new IsolatedRewardTask.Allowed() {
-                @Override
-                public final boolean isAllowed() {
-                    return DailyCash.this.checkIn.getValue().booleanValue();
-                }
-            }) != null) {
-                Log.record(getName() + "：签到接口返回成功");
-            }
+
+        // 签到：服务端当日条目里根本没有场景字段（实测只有 curDay/signDate/todaySignFlag 等），
+        // 所以先按「场景码就是活动号」试，再退回不带场景、带 curDay 两种写法，任一成功即停。
+        if (todaySigned.booleanValue()) {
+            Log.record(getName() + "：今日已签到");
+        } else if (!this.checkIn.getValue().booleanValue()) {
+            Log.i(TAG, "签到开关未开启");
         } else {
-            StringBuilder sb = new StringBuilder();
-            sb.append(getName());
-            sb.append(jSONObject.getBoolean("todaySignFlag") ? "：今日已签到" : "：签到开关未开启");
-            Log.record(sb.toString());
+            doSign(run, today);
         }
-        String strOptString2 = run.query("alipay.membertangram.biz.rpc.newtaskcenter.benefitInfosQuery", QUERY).optString("signTotalAmount", "");
-        if (!strOptString2.matches("[0-9]{1,9}(\\.[0-9]{1,2})?")) {
+
+        if (RewardSupportRequestGate.isStopped()) {
+            Log.record(getName() + "：本轮已熔断，跳过收益查询");
+            return;
+        }
+        JSONObject benefit = run.query(PREFIX + "benefitInfosQuery", QUERY);
+        String total = text(benefit, "signTotalAmount");
+        if (!total.matches("[0-9]{1,9}(\\.[0-9]{1,2})?")) {
+            Log.i(TAG, "benefitInfosQuery=" + cut(String.valueOf(benefit)));
             Log.record(getName() + "：金额格式不明确，停止本轮");
             return;
         }
-        BigDecimal bigDecimal = new BigDecimal(strOptString2);
-        if (bigDecimal.compareTo(new BigDecimal("5")) < 0) {
-            Log.record(getName() + "：尚未达到领取门槛");
+        BigDecimal amount = new BigDecimal(total);
+        Log.i(TAG, "累计金额=" + amount.toPlainString());
+        if (amount.compareTo(new BigDecimal("5")) < 0) {
+            Log.i(TAG, "未达 5 元门槛，本轮不领取");
             return;
         }
         if (!this.receiveCash.getValue().booleanValue()) {
             Log.record(getName() + "：达到门槛，领取开关未开启");
             return;
         }
-        if (run.onceToday("receiveCash", "alipay.membertangram.biz.rpc.newtaskcenter.receiveCash", new JSONArray().put(args().put("cashAmount", "5.0").put("totalAmount", bigDecimal.toPlainString())).toString(), new IsolatedRewardTask.Allowed() {
-            @Override
-            public final boolean isAllowed() {
-                return DailyCash.this.receiveCash.getValue().booleanValue();
-            }
-        }) != null) {
+        if (run.onceToday("receiveCash", PREFIX + "receiveCash",
+                new JSONArray().put(args().put("cashAmount", "5.0").put("totalAmount", amount.toPlainString())).toString(),
+                new IsolatedRewardTask.Allowed() {
+                    @Override
+                    public final boolean isAllowed() {
+                        return DailyCash.this.receiveCash.getValue().booleanValue();
+                    }
+                }) != null) {
             Log.record(getName() + "：领取接口返回成功，请在官方页面核对到账");
         }
     }

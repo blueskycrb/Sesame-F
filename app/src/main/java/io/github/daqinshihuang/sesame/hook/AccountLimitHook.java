@@ -28,7 +28,9 @@ import dalvik.system.DexFile;
 import io.github.daqinshihuang.sesame.util.compat.XC_MethodHook;
 import io.github.daqinshihuang.sesame.util.XHelpers;
 import io.github.daqinshihuang.sesame.util.FeatureFlagStore;
+import io.github.daqinshihuang.sesame.util.FileUtil;
 import io.github.daqinshihuang.sesame.util.Log;
+import io.github.daqinshihuang.sesame.ui.settings.WriteResultPolicy;
 
 /**
  * 账号限制 Hook 实现：
@@ -280,7 +282,30 @@ public final class AccountLimitHook {
             }
         }
         int scanned = 0;
+        ArrayList<String> scannedNames = new ArrayList<>();
+        // 版本没变就直接用上次扫到的类名，避免每次宿主启动都全量遍历 dex
+        String cacheKey = scanCacheKey(context, scanPrefixes);
+        List<String> cachedNames = readScanCache(cacheKey);
+        if (cachedNames != null && !cachedNames.isEmpty()) {
+            for (String name : cachedNames) {
+                Class<?> clazz = findClassQuietly(name, classLoader);
+                if (clazz != null && isCountClassCandidate(clazz)) {
+                    result.add(clazz);
+                }
+            }
+            if (!result.isEmpty()) {
+                Log.i(TAG, "账号包类扫描: 命中缓存 " + result.size() + " 个类");
+                return result;
+            }
+            // 缓存里的类已经解析不到（宿主换了实现），回退全量扫描
+            Log.i(TAG, "账号包类缓存失效，重新扫描 dex");
+        }
         for (String path : paths) {
+            // 支付宝有大量 config 分片，里面没有 classes.dex；先看压缩包目录再决定是否打开，
+            // 免得每次启动都抛一批 IOException 并留下整篇堆栈
+            if (!hasDexEntry(path)) {
+                continue;
+            }
             DexFile dexFile = null;
             try {
                 dexFile = new DexFile(new File(path));
@@ -299,6 +324,7 @@ public final class AccountLimitHook {
                     }
                     if (isCountClassCandidate(clazz)) {
                         result.add(clazz);
+                        scannedNames.add(name);
                         Log.i(TAG, "dex 扫描到 getCount 类: " + name);
                     } else if (hasGetCountMethod(clazz)) {
                         Log.i(TAG, "getCount 类(字段未匹配): " + name
@@ -306,7 +332,7 @@ public final class AccountLimitHook {
                     }
                 }
             } catch (Throwable t) {
-                Log.printStackTrace(TAG + "#扫描 dex 失败: " + path, t);
+                Log.i(TAG, "跳过无法打开的 dex: " + path + " (" + t.getMessage() + ")");
             } finally {
                 if (dexFile != null) {
                     try {
@@ -318,7 +344,104 @@ public final class AccountLimitHook {
             }
         }
         Log.i(TAG, "账号包类扫描: " + scanned + "，候选: " + result.size());
+        if (!scannedNames.isEmpty()) {
+            writeScanCache(scanCacheKey(context, scanPrefixes), scannedNames);
+        }
         return result;
+    }
+
+    /** 压缩包里是否真有 dex；判定不了就返回 true，交给 DexFile 自己报错。 */
+    private static boolean hasDexEntry(String path) {
+        java.util.zip.ZipFile zip = null;
+        try {
+            zip = new java.util.zip.ZipFile(path);
+            Enumeration<? extends java.util.zip.ZipEntry> entries = zip.entries();
+            while (entries.hasMoreElements()) {
+                String name = entries.nextElement().getName();
+                if (name.startsWith("classes") && name.endsWith(".dex")) {
+                    return true;
+                }
+            }
+            return false;
+        } catch (Throwable t) {
+            return true;
+        } finally {
+            if (zip != null) {
+                try {
+                    zip.close();
+                } catch (Throwable ignored) {
+                    // 关闭失败无关紧要
+                }
+            }
+        }
+    }
+
+    /**
+     * 扫描缓存键：宿主版本 + 扫描前缀。
+     * <p>宿主每次重启都会重新加载模块，全量扫一遍全部 dex 既慢又占内存；
+     * 只要版本没变，上次扫到的类名可以直接复用，必要时才回退全量扫描。
+     */
+    private static String scanCacheKey(Context context, String[] prefixes) {
+        long versionCode = 0L;
+        try {
+            android.content.pm.PackageInfo info =
+                    context.getPackageManager().getPackageInfo(context.getPackageName(), 0);
+            versionCode = android.os.Build.VERSION.SDK_INT >= 28
+                    ? info.getLongVersionCode() : info.versionCode;
+        } catch (Throwable ignored) {
+            // 取不到版本就不带版本号，缓存仍然可用
+        }
+        StringBuilder builder = new StringBuilder(String.valueOf(versionCode));
+        for (String prefix : prefixes) {
+            builder.append('|').append(prefix);
+        }
+        return builder.toString();
+    }
+
+    private static File scanCacheFile() {
+        return new File(FileUtil.MAIN_DIRECTORY_FILE, "account-count-classes.txt");
+    }
+
+    /** 读缓存；键不匹配或文件损坏时返回 null，调用方回退全量扫描。 */
+    private static List<String> readScanCache(String key) {
+        try {
+            File file = scanCacheFile();
+            if (!file.exists()) {
+                return null;
+            }
+            String raw = FileUtil.readFromFile(file);
+            if (raw == null || raw.isEmpty()) {
+                return null;
+            }
+            String[] lines = raw.split("\n");
+            if (lines.length == 0 || !key.equals(lines[0].trim())) {
+                return null;
+            }
+            List<String> names = new ArrayList<>();
+            for (int i = 1; i < lines.length; i++) {
+                String name = lines[i].trim();
+                if (!name.isEmpty()) {
+                    names.add(name);
+                }
+            }
+            return names;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static void writeScanCache(String key, List<String> names) {
+        try {
+            StringBuilder builder = new StringBuilder(key).append('\n');
+            for (String name : names) {
+                builder.append(name).append('\n');
+            }
+            if (!WriteResultPolicy.isSaved(FileUtil.write2File(builder.toString(), scanCacheFile()))) {
+                Log.err(TAG, WriteResultPolicy.failedText("账号类扫描缓存"));
+            }
+        } catch (Throwable t) {
+            Log.i(TAG, "写账号类扫描缓存失败: " + t.getMessage());
+        }
     }
 
     private static boolean matchesPrefix(String name, String[] prefixes) {

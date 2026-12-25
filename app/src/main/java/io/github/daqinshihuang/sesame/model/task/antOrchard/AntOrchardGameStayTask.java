@@ -39,6 +39,9 @@ public final class AntOrchardGameStayTask {
             int finishedCount = 0;
             int totalManure = 0;
             for (StayTaskInfo taskInfo : taskList) {
+                if (OrchardRequestGate.isStopped()) {
+                    break;
+                }
                 if (Status.hasFlagToday(DONE_FLAG_PREFIX + taskInfo.appId)) {
                     continue;
                 }
@@ -49,7 +52,7 @@ public final class AntOrchardGameStayTask {
                     finishedCount++;
                     totalManure += manure;
                 }
-                TimeUtil.sleep(1000);
+                OrchardRequestGate.pause(1000);
             }
             if (finishedCount > 0) {
                 Log.farm(TAG + "本次共完成" + finishedCount + "个任务共获得肥料" + totalManure + "g");
@@ -70,6 +73,9 @@ public final class AntOrchardGameStayTask {
                 return;
             }
             for (int i = 0; i < feedsList.length(); i++) {
+                if (OrchardRequestGate.isStopped()) {
+                    break;
+                }
                 JSONObject feedJo = feedsList.optJSONObject(i);
                 if (feedJo == null || !"game".equals(feedJo.optString("itemType"))) {
                     continue;
@@ -105,6 +111,9 @@ public final class AntOrchardGameStayTask {
                 return;
             }
             for (int i = 0; i < deliveryList.length(); i++) {
+                if (OrchardRequestGate.isStopped()) {
+                    break;
+                }
                 JSONObject deliveryJo = deliveryList.optJSONObject(i);
                 if (deliveryJo == null) {
                     continue;
@@ -169,15 +178,15 @@ public final class AntOrchardGameStayTask {
         try {
             requestString("com.alipay.antorchard.noticeGame", "[{\"appId\":\"" + taskInfo.appId + "\",\"requestType\":\"NORMAL\",\"sceneCode\":\"ORCHARD\",\"source\":\"ch_appcenter__chsub_9patch\",\"version\":\"20260721.01\"}]");
             submitUserAction(taskInfo.appId, "enterGame");
-            TimeUtil.sleep(500);
+            OrchardRequestGate.pause(500);
             submitEvent(taskInfo.appId, "GAME_FIRST_FRAME", 0, "paladinx_auto");
-            TimeUtil.sleep(500);
+            OrchardRequestGate.pause(500);
             submitEvent(taskInfo.appId, "loading_completed", 0, null);
             int duration = Math.max(taskInfo.duration, 30);
             int waitSeconds = RANDOM.nextInt(2) + 3;
             Log.i(TAG, "[" + taskInfo.name + "]正在极速模拟游玩 (预计等待" + waitSeconds + "s)");
             long waitMillis = waitSeconds * 1000L;
-            TimeUtil.sleep(waitMillis);
+            OrchardRequestGate.pause(waitMillis);
             submitDuration(taskInfo.appId, duration);
             submitEvent(taskInfo.appId, "game_play", waitMillis, null);
             Log.i(TAG, "[" + taskInfo.name + "]极速游玩已完成，正在提交结项");
@@ -271,7 +280,8 @@ public final class AntOrchardGameStayTask {
     }
 
     private static String requestString(String method, String data) {
-        String response = ApplicationHook.requestString(method, data);
+        // 统一走农场 RPC 入口：分类预算 / 节拍 / 同 key 上限 / 熔断
+        String response = AntOrchardRpcCall.call(method, data, "");
         return response == null ? "" : response;
     }
 

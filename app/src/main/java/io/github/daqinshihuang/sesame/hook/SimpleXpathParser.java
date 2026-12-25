@@ -13,12 +13,12 @@ import java.util.regex.Pattern;
  */
 public class SimpleXpathParser {
     private static final Pattern XPATH_PATTERN = Pattern.compile(
-            "//([\\w.]+)\\[contains\\(@(\\w+),'([^']*)'\\)]",
+            "//([\\w.]+)\\[contains\\(@([\\w-]+),'([^']*)'\\)]",
             Pattern.CASE_INSENSITIVE
     );
     
     private static final Pattern XPATH_ATTR_PATTERN = Pattern.compile(
-            "//([\\w.]+)\\[@(\\w+)='([^']*)']",
+            "//([\\w.]+)\\[@([\\w-]+)='([^']*)']",
             Pattern.CASE_INSENSITIVE
     );
     
@@ -39,7 +39,7 @@ public class SimpleXpathParser {
         
         // 匹配 contains 语法
         java.util.regex.Matcher matcher = XPATH_PATTERN.matcher(xpath);
-        if (matcher.find()) {
+        if (matcher.matches()) {
             String className = matcher.group(1);
             String attrName = matcher.group(2);
             String attrValue = matcher.group(3);
@@ -48,7 +48,7 @@ public class SimpleXpathParser {
         
         // 匹配精确属性语法
         java.util.regex.Matcher attrMatcher = XPATH_ATTR_PATTERN.matcher(xpath);
-        if (attrMatcher.find()) {
+        if (attrMatcher.matches()) {
             String className = attrMatcher.group(1);
             String attrName = attrMatcher.group(2);
             String attrValue = attrMatcher.group(3);
@@ -57,7 +57,7 @@ public class SimpleXpathParser {
         
         // 匹配仅标签语法
         java.util.regex.Matcher tagMatcher = TAG_PATTERN.matcher(xpath);
-        if (tagMatcher.find()) {
+        if (tagMatcher.matches()) {
             String className = tagMatcher.group(1);
             return findElementsByTag(root, className);
         }

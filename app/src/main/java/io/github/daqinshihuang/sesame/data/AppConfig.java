@@ -6,6 +6,7 @@ import lombok.Data;
 import io.github.daqinshihuang.sesame.util.FileUtil;
 import io.github.daqinshihuang.sesame.util.JsonUtil;
 import io.github.daqinshihuang.sesame.util.Log;
+import io.github.daqinshihuang.sesame.ui.settings.WriteResultPolicy;
 
 import java.io.File;
 import java.util.Calendar;
@@ -48,9 +49,6 @@ public class AppConfig {
     private Boolean enableOtherLog = true;
     /** 信息记录：模块概况、统计摘要等信息单独成页，默认开启。 */
     private Boolean enableInfoLog = true;
-    /** 钉钉贴贴/浇水流水与运行记录的查看开关；只控制展示，不影响钉钉侧记录。 */
-    private Boolean enableViewTieTieLog = true;
-    private Boolean enableViewDdRuntimeLog = true;
     /**
      * 抓包记录。
      * <p>同时充当 /debugHandler（PC 调用任意 RPC）的门禁：两者都是调试专用、默认关闭，
@@ -93,6 +91,42 @@ public class AppConfig {
      * <p>默认关闭：夜里亮屏比较扰人，只在确实需要时开启。
      */
     private Boolean wakeScreenOnNetworkFail = false;
+
+    // ===== 云备份（WebDAV）=====
+    /** 总开关：关闭后所有云备份设置与操作（自动/定时备份、手动备份、还原）都不可用 */
+    private Boolean cloudBackupEnabled = false;
+    /** WebDAV 目录地址，例：https://dav.jianguoyun.com/dav/ */
+    private String cloudBackupUrl = "";
+    private String cloudBackupUsername = "";
+    /** WebDAV 应用密码；与其它本机配置同存 appConfig.json（不加密，仅本机使用） */
+    private String cloudBackupPassword = "";
+    /** 远端子目录（相对 WebDAV 根）；空表示直接放在根目录 */
+    private String cloudBackupRemoteDir = "sesame-backup";
+    /** 定时备份时间，24 小时制 HH:mm，支持逗号分隔多个（如 8:30,12:30,23:30） */
+    private String cloudBackupDailyTime = "23:30";
+    /** 定时备份开关：总开关开启时是否按每日时间自动上传 */
+    private Boolean cloudBackupScheduledEnabled = true;
+    /** 任务执行完成后是否自动补一次备份（同一天覆盖同一个文件） */
+    private Boolean cloudBackupAfterTask = true;
+    /** 设备名（备注），默认空；写入备份文件名与 manifest，清理时按设备名分组 */
+    private String cloudBackupDeviceName = "";
+    /** 保留备份数量，0 表示不限制；只清理当前设备分组 */
+    private Integer cloudBackupKeepCount = 0;
+    /** 备份内容细分：全局配置 / 账号配置 / 黑名单列表 / WebDAV 设置 / 能量统计 / 趋势历史 */
+    private Boolean cloudBackupGlobalConfig = true;
+    private Boolean cloudBackupAccountConfig = true;
+    /** 账号配置勾选：uid -> 是否选中；缺省视为选中 */
+    private java.util.Map<String, Boolean> cloudBackupAccountSelection = new java.util.HashMap<>();
+    private Boolean cloudBackupBlacklist = true;
+    private Boolean cloudBackupWebdavSettings = false;
+    /** 旧版粗粒度任务配置开关，仅用于旧配置迁移 */
+    private Boolean cloudBackupTaskConfig = true;
+    private Boolean cloudBackupStatistics = true;
+    private Boolean cloudBackupTrend = true;
+    /** 最近一次备份结果，只用于界面展示 */
+    private Long cloudBackupLastAt = 0L;
+    private Boolean cloudBackupLastSuccess = false;
+    private String cloudBackupLastMessage = "";
 
     /**
      * 定时唤醒执行时是否申请 WiFi 锁保持 WiFi 连接。
@@ -226,12 +260,6 @@ public class AppConfig {
     public Boolean getEnableInfoLog() { return enableInfoLog; }
     public void setEnableInfoLog(Boolean value) { enableInfoLog = value; }
 
-    public Boolean getEnableViewTieTieLog() { return enableViewTieTieLog; }
-    public void setEnableViewTieTieLog(Boolean value) { enableViewTieTieLog = value; }
-
-    public Boolean getEnableViewDdRuntimeLog() { return enableViewDdRuntimeLog; }
-    public void setEnableViewDdRuntimeLog(Boolean value) { enableViewDdRuntimeLog = value; }
-
     public Integer getAppOpenIntervalHours() { return appOpenIntervalHours; }
     public void setAppOpenIntervalHours(Integer value) { appOpenIntervalHours = value; }
 
@@ -304,6 +332,72 @@ public class AppConfig {
     public Boolean getWakeScreenOnNetworkFail() { return wakeScreenOnNetworkFail; }
     public void setWakeScreenOnNetworkFail(Boolean value) { wakeScreenOnNetworkFail = value; }
 
+    // 云备份字段的显式访问器：Kotlin 侧看不到 Lombok 生成的方法，界面读写必须走这里
+    public Boolean getCloudBackupEnabled() { return cloudBackupEnabled; }
+    public void setCloudBackupEnabled(Boolean value) { cloudBackupEnabled = value; }
+
+    public Boolean getCloudBackupAfterTask() { return cloudBackupAfterTask; }
+    public void setCloudBackupAfterTask(Boolean value) { cloudBackupAfterTask = value; }
+
+    public String getCloudBackupUrl() { return cloudBackupUrl; }
+    public void setCloudBackupUrl(String value) { cloudBackupUrl = value; }
+
+    public String getCloudBackupUsername() { return cloudBackupUsername; }
+    public void setCloudBackupUsername(String value) { cloudBackupUsername = value; }
+
+    public String getCloudBackupPassword() { return cloudBackupPassword; }
+    public void setCloudBackupPassword(String value) { cloudBackupPassword = value; }
+
+    public String getCloudBackupRemoteDir() { return cloudBackupRemoteDir; }
+    public void setCloudBackupRemoteDir(String value) { cloudBackupRemoteDir = value; }
+
+    public String getCloudBackupDailyTime() { return cloudBackupDailyTime; }
+    public void setCloudBackupDailyTime(String value) { cloudBackupDailyTime = value; }
+
+    public Boolean getCloudBackupScheduledEnabled() { return cloudBackupScheduledEnabled; }
+    public void setCloudBackupScheduledEnabled(Boolean value) { cloudBackupScheduledEnabled = value; }
+
+    public String getCloudBackupDeviceName() { return cloudBackupDeviceName; }
+    public void setCloudBackupDeviceName(String value) { cloudBackupDeviceName = value; }
+
+    public Integer getCloudBackupKeepCount() { return cloudBackupKeepCount; }
+    public void setCloudBackupKeepCount(Integer value) { cloudBackupKeepCount = value; }
+
+    public Boolean getCloudBackupGlobalConfig() { return cloudBackupGlobalConfig; }
+    public void setCloudBackupGlobalConfig(Boolean value) { cloudBackupGlobalConfig = value; }
+
+    public Boolean getCloudBackupAccountConfig() { return cloudBackupAccountConfig; }
+    public void setCloudBackupAccountConfig(Boolean value) { cloudBackupAccountConfig = value; }
+
+    public java.util.Map<String, Boolean> getCloudBackupAccountSelection() { return cloudBackupAccountSelection; }
+    public void setCloudBackupAccountSelection(java.util.Map<String, Boolean> value) {
+        cloudBackupAccountSelection = value == null ? new java.util.HashMap<>() : value;
+    }
+
+    public Boolean getCloudBackupBlacklist() { return cloudBackupBlacklist; }
+    public void setCloudBackupBlacklist(Boolean value) { cloudBackupBlacklist = value; }
+
+    public Boolean getCloudBackupWebdavSettings() { return cloudBackupWebdavSettings; }
+    public void setCloudBackupWebdavSettings(Boolean value) { cloudBackupWebdavSettings = value; }
+
+    public Boolean getCloudBackupTaskConfig() { return cloudBackupTaskConfig; }
+    public void setCloudBackupTaskConfig(Boolean value) { cloudBackupTaskConfig = value; }
+
+    public Boolean getCloudBackupStatistics() { return cloudBackupStatistics; }
+    public void setCloudBackupStatistics(Boolean value) { cloudBackupStatistics = value; }
+
+    public Boolean getCloudBackupTrend() { return cloudBackupTrend; }
+    public void setCloudBackupTrend(Boolean value) { cloudBackupTrend = value; }
+
+    public Long getCloudBackupLastAt() { return cloudBackupLastAt; }
+    public void setCloudBackupLastAt(Long value) { cloudBackupLastAt = value; }
+
+    public Boolean getCloudBackupLastSuccess() { return cloudBackupLastSuccess; }
+    public void setCloudBackupLastSuccess(Boolean value) { cloudBackupLastSuccess = value; }
+
+    public String getCloudBackupLastMessage() { return cloudBackupLastMessage; }
+    public void setCloudBackupLastMessage(String value) { cloudBackupLastMessage = value; }
+
     public static Boolean save() {
         if (loadFailed) {
             // 上次加载失败，内存只是默认值：写盘会把用户配置整份固化，拒绝
@@ -311,6 +405,46 @@ public class AppConfig {
             return false;
         }
         return FileUtil.write2File(toSaveStr(), new File(APP_CONFIG_DIRECTORY_FILE, "appConfig.json"));
+    }
+
+    /**
+     * 各账号的配置模式：值为 "global" 表示该账号使用全局配置（账号配置 + 全局覆盖层）。
+     * <p>没记录的账号沿用账号独立配置，行为与之前一致。
+     */
+    private java.util.Map<String, String> accountConfigModes = new java.util.HashMap<>();
+
+    public java.util.Map<String, String> getAccountConfigModes() { return accountConfigModes; }
+    public void setAccountConfigModes(java.util.Map<String, String> value) { accountConfigModes = value; }
+
+    /** 该账号是否启用全局配置模式；空 userId（默认模板）不参与判定 */
+    public static boolean isGlobalConfigMode(String userId) {
+        try {
+            if (userId == null || userId.isEmpty()) {
+                return false;
+            }
+            java.util.Map<String, String> modes = INSTANCE.getAccountConfigModes();
+            return modes != null && "global".equalsIgnoreCase(modes.get(userId));
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /** 设置某账号是否使用全局配置；返回是否真正写盘成功，调用方据此回滚界面开关 */
+    public static boolean setGlobalConfigMode(String userId, boolean global) {
+        if (userId == null || userId.isEmpty()) {
+            return false;
+        }
+        java.util.Map<String, String> modes = INSTANCE.getAccountConfigModes();
+        if (modes == null) {
+            modes = new java.util.HashMap<>();
+            INSTANCE.setAccountConfigModes(modes);
+        }
+        if (global) {
+            modes.put(userId, "global");
+        } else {
+            modes.remove(userId);
+        }
+        return save();
     }
 
     /** 上次 load 是否解析失败；调用方据此判断能否走 {@link #forceSave()} */
@@ -357,6 +491,7 @@ public class AppConfig {
             if (appConfigFile.exists()) {
                 String json = FileUtil.readFromFile(appConfigFile);
                 JsonUtil.copyMapper().readerForUpdating(INSTANCE).readValue(json);
+                migrateLegacyCloudBackup(json);
                 // 注意：必须先加载文件再打印日志，否则开关判断仍取默认值 true，
                 // 导致「运行日志已关闭」时启动进程仍写入加载日志
                 if (!loadLogged) {
@@ -368,18 +503,19 @@ public class AppConfig {
                     String lastMark = markFile.exists() ? FileUtil.readFromFile(markFile) : null;
                     if (!mark.equals(lastMark)) {
                         Log.i("加载APP配置");
-                        FileUtil.write2File(mark, markFile);
+                        if (!WriteResultPolicy.isSaved(FileUtil.write2File(mark, markFile))) {
+                            Log.err(TAG, WriteResultPolicy.failedText("APP配置加载标记"));
+                        }
                     }
                 }
-                String formatted = toSaveStr();
-                if (formatted != null && !formatted.equals(json)) {
-                    Log.i(TAG, "格式化APP配置");
-                    FileUtil.write2File(formatted, appConfigFile);
-                }
+                // load 只读：写回会触发子进程 FileObserver 的 MOVED_TO/CLOSE_WRITE，
+                // 再次 load 并写回，形成持续 I/O 风暴。迁移结果由后续显式保存落盘。
             } else {
                 unload();
                 Log.i(TAG, "初始APP配置");
-                FileUtil.write2File(toSaveStr(), appConfigFile);
+                if (!WriteResultPolicy.isSaved(FileUtil.write2File(toSaveStr(), appConfigFile))) {
+                    Log.err(TAG, WriteResultPolicy.failedText("初始APP配置"));
+                }
             }
         } catch (Throwable t) {
             Log.printStackTrace(TAG, t);
@@ -390,6 +526,46 @@ public class AppConfig {
         }
         INSTANCE.setInit(true);
         return INSTANCE;
+    }
+
+    /**
+     * 旧配置迁移：早期只有 cloudBackupTaskConfig 一个粗粒度开关，
+     * 新版本拆成全局配置 / 账号配置 / 黑名单列表三项，旧文件里没有新字段时沿用旧值。
+     */
+    private static void migrateLegacyCloudBackup(String json) {
+        try {
+            com.fasterxml.jackson.databind.JsonNode root = JsonUtil.copyMapper().readTree(json);
+            if (root == null || !root.isObject()) {
+                return;
+            }
+            boolean legacyTaskConfig = !Boolean.FALSE.equals(INSTANCE.getCloudBackupTaskConfig());
+            if (!root.has("cloudBackupGlobalConfig")) {
+                INSTANCE.setCloudBackupGlobalConfig(legacyTaskConfig);
+            }
+            if (!root.has("cloudBackupAccountConfig")) {
+                INSTANCE.setCloudBackupAccountConfig(legacyTaskConfig);
+            }
+            if (!root.has("cloudBackupBlacklist")) {
+                INSTANCE.setCloudBackupBlacklist(legacyTaskConfig);
+            }
+            if (!root.has("cloudBackupScheduledEnabled")) {
+                INSTANCE.setCloudBackupScheduledEnabled(true);
+            }
+            if (!root.has("cloudBackupDeviceName")) {
+                INSTANCE.setCloudBackupDeviceName("");
+            }
+            if (!root.has("cloudBackupKeepCount")) {
+                INSTANCE.setCloudBackupKeepCount(0);
+            }
+            if (!root.has("cloudBackupAccountSelection")) {
+                INSTANCE.setCloudBackupAccountSelection(new java.util.HashMap<>());
+            }
+            if (!root.has("cloudBackupWebdavSettings")) {
+                INSTANCE.setCloudBackupWebdavSettings(false);
+            }
+        } catch (Throwable t) {
+            Log.printStackTrace(TAG + " migrateLegacyCloudBackup", t);
+        }
     }
 
     public static synchronized void unload() {

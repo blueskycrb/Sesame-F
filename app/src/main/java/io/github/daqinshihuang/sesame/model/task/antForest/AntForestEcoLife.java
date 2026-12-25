@@ -73,9 +73,15 @@ final class AntForestEcoLife {
         try {
             String source = "source";
             for (int i = 0; i < actionListVO.length(); i++) {
+                if (ForestRequestGate.isStopped()) {
+                    break;
+                }
                 JSONObject actionVO = actionListVO.getJSONObject(i);
                 JSONArray actionItemList = actionVO.getJSONArray("actionItemList");
                 for (int j = 0; j < actionItemList.length(); j++) {
+                    if (ForestRequestGate.isStopped()) {
+                        break;
+                    }
                     JSONObject actionItem = actionItemList.getJSONObject(j);
                     if (!actionItem.has("actionId")) {
                         continue;
@@ -92,7 +98,7 @@ final class AntForestEcoLife {
                     if (MessageUtil.checkResultCode(TAG, jo)) {
                         Log.forest("绿色打卡🍀[" + actionName + "]");
                     }
-                    TimeUtil.sleep(500);
+                    ForestRequestGate.pause(500);
                 }
             }
         } catch (Throwable th) {

@@ -1,8 +1,15 @@
 package io.github.daqinshihuang.sesame.model.common.rpcCall;
 
+import java.util.LinkedHashSet;
+import java.util.Set;
+
 import org.json.JSONArray;
 import org.json.JSONObject;
-import io.github.daqinshihuang.sesame.hook.ApplicationHook;
+import io.github.daqinshihuang.sesame.model.base.TaskCommon;
+import io.github.daqinshihuang.sesame.model.task.TaskRewardPolicy;
+import io.github.daqinshihuang.sesame.model.task.greenFinance.GreenFinanceRequestGate;
+import io.github.daqinshihuang.sesame.model.task.greenFinance.GreenFinanceResultPolicy;
+import io.github.daqinshihuang.sesame.model.task.greenFinance.GreenFinanceRpcCall;
 import io.github.daqinshihuang.sesame.util.JsonUtil;
 import io.github.daqinshihuang.sesame.util.Log;
 
@@ -24,7 +31,7 @@ public class BasePromoTaskRpcCall {
      * @return 结果
      */
     public static String taskQuery(String appletId) {
-        return ApplicationHook.requestString("com.alipay.loanpromoweb.promo.task.taskQuery",
+        return GreenFinanceRpcCall.call("com.alipay.loanpromoweb.promo.task.taskQuery",
                 "[{\"appletId\":\"" + appletId + "\",\"completedBottom\":true}]");
     }
 
@@ -37,80 +44,188 @@ public class BasePromoTaskRpcCall {
      * @return 结果
      */
     public static String taskTrigger(String appletId, String stageCode, String taskCenId) {
-        return ApplicationHook.requestString("com.alipay.loanpromoweb.promo.task.taskTrigger",
+        return GreenFinanceRpcCall.call("com.alipay.loanpromoweb.promo.task.taskTrigger",
                 "[{\"appletId\":\"" + appletId + "\",\"stageCode\":\"" + stageCode + "\",\"taskCenId\":\"" + taskCenId
                         + "\"}]");
     }
 
 
     public static String signInTrigger(String sceneId) {
-        return ApplicationHook.requestString("com.alipay.loanpromoweb.promo.signin.trigger",
+        return GreenFinanceRpcCall.call("com.alipay.loanpromoweb.promo.signin.trigger",
                 "[{\"extInfo\":{},\"sceneId\":\"" + sceneId + "\"}]");
     }
 
     /**
      * 公共做任务
-     * 使用taskQuery查询任务，taskTrigger触发任务（根据taskProcessStatus状态，报名signup->完成send->领奖receive）
+     * 使用taskQuery查询任务，taskTrigger触发任务（根据taskProcessStatus状态，报名signup->完成send->领奖receive）。
+     * <p>状态到动作的映射由 {@link TaskRewardPolicy#promoActions(String)} 统一给出：
+     * <ul>
+     *   <li>{@code NONE_SIGNUP}：先报名再完成，完成后重查列表，确认待领奖再领；</li>
+     *   <li>{@code SIGNUP_COMPLETE}：直接完成，再重查确认是否转待领奖；</li>
+     *   <li>{@code TO_RECEIVE}：直接领奖；</li>
+     *   <li>其他状态（含未知）：不触发任何动作，避免盲发请求。</li>
+     * </ul>
+     * 同一 taskId 在一次列表里只处理一次；失败时按 {@link GreenFinanceResultPolicy}
+     * 分级决定是继续下一条还是停下整列。
      *
      * @param appletId appletId
      * @param tag 类名
      * @param name 中文说明
      */
     public static void doTask(String appletId, String tag, String name) {
+        if (appletId == null || appletId.trim().isEmpty()) {
+            return;
+        }
+        if (GreenFinanceRequestGate.isStopped()) {
+            return;
+        }
         try {
             String s = taskQuery(appletId);
             JSONObject jo = new JSONObject(s);
-            if (!jo.optBoolean("success")) {
-                Log.i(tag + ".doTask.taskQuery", jo.optString("resultDesc"));
+            GreenFinanceResultPolicy.Outcome queryOutcome = GreenFinanceResultPolicy.classify(jo);
+            if (!GreenFinanceResultPolicy.isSuccessLike(queryOutcome)) {
+                if (queryOutcome == GreenFinanceResultPolicy.Outcome.RISK_CONTROL) {
+                    TaskCommon.noteRiskControl(tag);
+                }
+                Log.i(tag + ".doTask.taskQuery", GreenFinanceResultPolicy.descOf(jo));
                 return;
             }
-            JSONObject result = jo.getJSONObject("result");
-            JSONArray taskDetailList = result.getJSONArray("taskDetailList");
+            JSONObject result = jo.optJSONObject("result");
+            JSONArray taskDetailList = result == null ? null : result.optJSONArray("taskDetailList");
+            if (taskDetailList == null) {
+                return;
+            }
+            Set<String> handled = new LinkedHashSet<>();
             for (int i = 0; i < taskDetailList.length(); i++) {
-                JSONObject taskDetail = taskDetailList.getJSONObject(i);
+                if (GreenFinanceRequestGate.isStopped()) {
+                    break;
+                }
+                JSONObject taskDetail = taskDetailList.optJSONObject(i);
+                if (taskDetail == null) {
+                    continue;
+                }
                 //EVENT_TRIGGER、USER_TRIGGER
-                String type = taskDetail.getString("sendCampTriggerType");
+                String type = taskDetail.optString("sendCampTriggerType", "");
                 if (!"USER_TRIGGER".equals(type) && !"EVENT_TRIGGER".equals(type)) {
                     continue;
                 }
-
-                String status = taskDetail.getString("taskProcessStatus");
-                String taskId = taskDetail.getString("taskId");
-                if ("TO_RECEIVE".equals(status)) {
-                    //领取奖品，任务待领奖
-                    s = taskTrigger(taskId, "receive", appletId);
-                    jo = new JSONObject(s);
-                    if (!jo.optBoolean("success")) {
-                        Log.i(tag + ".doTask.receive", jo.optString("resultDesc"));
-                        continue;
-                    }
-                } else if ("NONE_SIGNUP".equals(status)) {
-                    //没有报名的，先报名，再完成
-                    s = taskTrigger(taskId, "signup", appletId);
-                    jo = new JSONObject(s);
-                    if (!jo.optBoolean("success")) {
-                        Log.i(tag + ".doTask.signup", jo.optString("resultDesc"));
-                        continue;
-                    }
-                }
-                if ("SIGNUP_COMPLETE".equals(status) || "NONE_SIGNUP".equals(status)) {
-                    //已报名，待完成，去完成
-                    s = taskTrigger(taskId, "send", appletId);
-                    jo = new JSONObject(s);
-                    if (!jo.optBoolean("success")) {
-                        Log.i(tag + ".doTask.send", jo.optString("resultDesc"));
-                        continue;
-                    }
-                } else if (!"TO_RECEIVE".equals(status)) {
+                String taskId = taskDetail.optString("taskId", "").trim();
+                if (taskId.isEmpty() || !handled.add(taskId)) {
                     continue;
                 }
-                //RECEIVE_SUCCESS一次性已完成的
-                Log.other(name + "[" + JsonUtil.getValueByPath(taskDetail, "taskExtProps.TASK_MORPHO_DETAIL.title") + "]任务完成");
+                String status = taskDetail.optString("taskProcessStatus", "");
+                String[] actions = TaskRewardPolicy.promoActions(status);
+                boolean acted = false;
+                boolean stop = false;
+                for (String action : actions) {
+                    if (GreenFinanceRequestGate.isStopped()) {
+                        return;
+                    }
+                    int resultCode = triggerStage(appletId, taskId, action, tag);
+                    if (resultCode < 0) {
+                        stop = true;
+                        break;
+                    }
+                    if (resultCode == 0) {
+                        break;
+                    }
+                    acted = true;
+                    if (TaskRewardPolicy.isPromoSubmitAction(action)) {
+                        // 报名/完成后状态异步推进：重查一次列表，必要时接管领奖
+                        String latest = queryTaskStatus(appletId, taskId);
+                        if (!latest.isEmpty()) {
+                            status = latest;
+                        }
+                        boolean hasReceive = false;
+                        for (String item : actions) {
+                            if (GreenFinanceRequestGate.isStopped()) {
+                                break;
+                            }
+                            if ("receive".equals(item)) {
+                                hasReceive = true;
+                            }
+                        }
+                        if (!hasReceive && TaskRewardPolicy.isClaimable(status)) {
+                            int receiveCode = triggerStage(appletId, taskId, "receive", tag);
+                            if (receiveCode < 0) {
+                                stop = true;
+                                break;
+                            }
+                            if (receiveCode > 0) {
+                                acted = true;
+                            }
+                        }
+                    }
+                }
+                if (acted) {
+                    String title = TaskRewardPolicy.displayTitle(
+                            JsonUtil.getValueByPath(taskDetail, "taskExtProps.TASK_MORPHO_DETAIL.title"), taskId);
+                    Log.other(name + "[" + title + "]任务完成");
+                }
+                if (stop) {
+                    return;
+                }
             }
         } catch (Throwable th) {
             Log.i(tag, "doTask err:");
             Log.printStackTrace(tag, th);
         }
+    }
+
+    /**
+     * 按动作名触发一次推广任务接口。
+     *
+     * @return 1 成功；0 失败但可继续；-1 结果分级要求停止整列
+     */
+    private static int triggerStage(String appletId, String taskId, String action, String tag) {
+        if (!TaskRewardPolicy.isPromoAction(action)) {
+            return 0;
+        }
+        if (GreenFinanceRequestGate.isStopped()) {
+            return -1;
+        }
+        try {
+            JSONObject jo = new JSONObject(taskTrigger(appletId, action, taskId));
+            GreenFinanceResultPolicy.Outcome outcome = GreenFinanceResultPolicy.classify(jo);
+            if (GreenFinanceResultPolicy.isSuccessLike(outcome)) {
+                return 1;
+            }
+            if (outcome == GreenFinanceResultPolicy.Outcome.RISK_CONTROL) {
+                TaskCommon.noteRiskControl(tag);
+            }
+            Log.i(tag + ".doTask." + action, GreenFinanceResultPolicy.descOf(jo));
+            return GreenFinanceResultPolicy.shouldStopLoop(outcome) ? -1 : 0;
+        } catch (Throwable th) {
+            Log.err(tag, "doTask." + action + " err:", th);
+            return 0;
+        }
+    }
+
+    /** 重查任务列表，返回指定 taskId 的最新 taskProcessStatus；查不到返回空串。 */
+    private static String queryTaskStatus(String appletId, String taskId) {
+        try {
+            JSONObject jo = new JSONObject(taskQuery(appletId));
+            if (!GreenFinanceResultPolicy.isSuccessLike(GreenFinanceResultPolicy.classify(jo))) {
+                return "";
+            }
+            JSONObject result = jo.optJSONObject("result");
+            JSONArray details = result == null ? null : result.optJSONArray("taskDetailList");
+            if (details == null) {
+                return "";
+            }
+            for (int i = 0; i < details.length(); i++) {
+                if (GreenFinanceRequestGate.isStopped()) {
+                    return "";
+                }
+                JSONObject detail = details.optJSONObject(i);
+                if (detail != null && taskId.equals(detail.optString("taskId", "").trim())) {
+                    return detail.optString("taskProcessStatus", "");
+                }
+            }
+        } catch (Throwable th) {
+            Log.err("doTask", "queryTaskStatus err:", th);
+        }
+        return "";
     }
 
 }

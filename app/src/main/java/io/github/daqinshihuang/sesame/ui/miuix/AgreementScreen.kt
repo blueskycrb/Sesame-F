@@ -131,7 +131,7 @@ private fun String.highlight(highlightColor: Color): AnnotatedString {
  * @param onExit 不同意时的退出动作；必须存在，只给"同意"一个按钮不构成有效同意
  */
 @Composable
-fun AgreementScreen(onAgree: () -> Unit, onExit: () -> Unit) {
+fun AgreementScreen(onAgree: () -> Unit, onExit: () -> Unit, readOnly: Boolean = false) {
     val context = LocalContext.current
     val view = LocalView.current
     val scrollState = rememberScrollState()
@@ -152,6 +152,7 @@ fun AgreementScreen(onAgree: () -> Unit, onExit: () -> Unit) {
     }
 
     LaunchedEffect(Unit) {
+        if (readOnly) return@LaunchedEffect
         while (remaining > 0) {
             delay(1_000L)
             remaining -= 1
@@ -165,6 +166,10 @@ fun AgreementScreen(onAgree: () -> Unit, onExit: () -> Unit) {
     // 连按两次才退出，语义与底部「不同意并退出」一致，超时未再按则回到未武装状态
     var exitArmed by remember { mutableStateOf(false) }
     BackHandler {
+        if (readOnly) {
+            onExit()
+            return@BackHandler
+        }
         if (exitArmed) {
             exitArmed = false
             onExit()
@@ -178,6 +183,43 @@ fun AgreementScreen(onAgree: () -> Unit, onExit: () -> Unit) {
             delay(EXIT_CONFIRM_MILLIS)
             exitArmed = false
         }
+    }
+
+    if (readOnly) {
+        // 关于页只读查看：不出现勾选、承诺短语与倒计时，也没有「同意/退出」语义
+        Scaffold(topBar = {}, containerColor = MiuixTheme.colorScheme.surface) { padding ->
+            Column(modifier = Modifier.fillMaxSize().padding(padding).imePadding()) {
+                Header()
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .verticalScroll(scrollState)
+                        .padding(horizontal = 16.dp)
+                ) {
+                    TermsCard()
+                    Spacer(Modifier.height(12.dp))
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(16.dp),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    Button(
+                        onClick = onExit,
+                        modifier = Modifier.height(48.dp),
+                        colors = ButtonDefaults.buttonColorsPrimary()
+                    ) {
+                        Text(
+                            text = "关闭",
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = Color.White
+                        )
+                    }
+                }
+            }
+        }
+        return
     }
 
     Scaffold(topBar = {}, containerColor = MiuixTheme.colorScheme.surface) { padding ->

@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 自适应图标背景：纯色渐变底（不含内圆），配色取自 v3.0.0 新版图标。 -->
+<!-- 自适应图标背景：纯色渐变底（不含图形），配色取样自新版图标。 -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
@@ -13,8 +13,8 @@
                 android:startY="0"
                 android:endX="54"
                 android:endY="108"
-                android:startColor="#016FFD"
-                android:endColor="#005EF8"
+                android:startColor="#0F7BFE"
+                android:endColor="#0041D5"
                 android:type="linear" />
         </aapt:attr>
     </path>

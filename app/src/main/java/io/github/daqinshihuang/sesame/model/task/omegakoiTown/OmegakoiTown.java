@@ -82,13 +82,33 @@ public class OmegakoiTown extends ModelTask {
 
     public void run() {
         try {
+            // 本轮闸门：每日预算 + 单轮请求预算 + 同 key 尝试上限 + 连续失败熔断
+            OmegakoiTownRequestGate.beginRound();
             RuntimeInfo.getInstance().put("omegakoiTown", System.currentTimeMillis());
+            if (checkStopped("任务")) {
+                return;
+            }
             getUserTasks();
+            if (checkStopped("签到")) {
+                return;
+            }
             getSignInStatus();
+            if (checkStopped("收金")) {
+                return;
+            }
             houseProduct();
         } catch (Throwable t) {
             Log.err(TAG, "start.run err:", t);
         }
+    }
+
+    /** 熔断后记录并停止后续步骤，避免风控/繁忙下仍按轮次继续打。 */
+    private static boolean checkStopped(String stage) {
+        if (!OmegakoiTownRequestGate.isStopped()) {
+            return false;
+        }
+        Log.record("小镇⏹️" + stage + "提前结束：" + OmegakoiTownRequestGate.stopDetail());
+        return true;
     }
 
     private void getUserTasks() {
@@ -103,6 +123,9 @@ public class OmegakoiTown extends ModelTask {
                     return;
                 }
                 for (int i = 0; i < tasks.length(); i++) {
+                    if (OmegakoiTownRequestGate.isStopped()) {
+                        break;
+                    }
                     jo = tasks.getJSONObject(i);
                     boolean done = jo.getBoolean("done");
                     boolean hasRewarded = jo.getBoolean("hasRewarded");
@@ -189,6 +212,9 @@ public class OmegakoiTown extends ModelTask {
                     return;
                 }
                 for (int i = 0; i < userHouses.length(); i++) {
+                    if (OmegakoiTownRequestGate.isStopped()) {
+                        break;
+                    }
                     jo = userHouses.getJSONObject(i);
                     JSONObject extraInfo = jo.getJSONObject("extraInfo");
                     if (!extraInfo.has("toBeCollected"))

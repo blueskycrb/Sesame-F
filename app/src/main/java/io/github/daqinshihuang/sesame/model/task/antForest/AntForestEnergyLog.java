@@ -31,8 +31,7 @@ import io.github.daqinshihuang.sesame.util.idMap.UserIdMap;
 /**
  * 支付宝侧能量明细日志：分页拉取能量动态，按天写入 LOG 目录的 energy.yyyy-MM-dd.log。
  *
- * <p>移植自 GR AntForestV2.recordEnergyDynamic。写入文件同时供钉钉侧
- * DdEnergyLogSync/DdEnergySummary 对账读取，因此行格式与 GR 保持一致：
+ * <p>移植自 GR AntForestV2.recordEnergyDynamic。行格式与 GR 保持一致，便于互通：
  * 时间 | 能量g | bizType | 说明 | 昵称 | UID。
  *
  * <p>翻页时一旦翻到已写入的记录即停止（接口按时间倒序），写入按"时间+能量+类型+说明"去重。
@@ -71,6 +70,9 @@ public final class AntForestEnergyLog {
             long nextId = 0;
             // 放宽页数上限，避免长时间未运行时积压记录被截断
             for (int page = 0; page < 300; page++) {
+                if (ForestRequestGate.isStopped()) {
+                    break;
+                }
                 JSONObject jo = new JSONObject(AntForestRpcCall.pagingQueryEnergyRecord(nextId, 15));
                 if (!MessageUtil.checkResultCode(TAG, jo)) {
                     break;
@@ -84,6 +86,9 @@ public final class AntForestEnergyLog {
                 }
                 boolean hasInWindow = false;
                 for (int i = 0; i < records.length(); i++) {
+                    if (ForestRequestGate.isStopped()) {
+                        break;
+                    }
                     JSONObject record = records.optJSONObject(i);
                     if (record == null) {
                         continue;
@@ -116,12 +121,18 @@ public final class AntForestEnergyLog {
             Collections.sort(windowRecords, (a, b) -> Long.compare(a.optLong("bizDate"), b.optLong("bizDate")));
             Map<String, List<String>> linesByDate = new LinkedHashMap<>();
             for (JSONObject record : windowRecords) {
+                if (ForestRequestGate.isStopped()) {
+                    break;
+                }
                 String date = dateFormat.format(new Date(record.optLong("bizDate")));
                 linesByDate.computeIfAbsent(date, k -> new ArrayList<>())
                         .add(buildEnergyRecordLine(record, timeFormat, currentName, currentUid));
             }
             synchronized (AntForestEnergyLog.class) {
                 for (Map.Entry<String, List<String>> entry : linesByDate.entrySet()) {
+                    if (ForestRequestGate.isStopped()) {
+                        break;
+                    }
                     written += appendEnergyRecordLines(entry.getKey(), entry.getValue());
                 }
             }
@@ -174,6 +185,9 @@ public final class AntForestEnergyLog {
         Map<String, Set<String>> result = new HashMap<>();
         Calendar calendar = Calendar.getInstance();
         for (int i = 0; i <= keepDays; i++) {
+            if (ForestRequestGate.isStopped()) {
+                break;
+            }
             calendar.setTimeInMillis(System.currentTimeMillis());
             calendar.add(Calendar.DAY_OF_YEAR, -i);
             String date = dateFormat.format(calendar.getTime());
@@ -185,6 +199,9 @@ public final class AntForestEnergyLog {
             try (BufferedReader reader = new BufferedReader(new InputStreamReader(new FileInputStream(logFile), "UTF-8"))) {
                 String line;
                 while ((line = reader.readLine()) != null) {
+                    if (ForestRequestGate.isStopped()) {
+                        break;
+                    }
                     if (!line.trim().isEmpty()) {
                         keys.add(energyRecordKey(line));
                     }
@@ -225,6 +242,9 @@ public final class AntForestEnergyLog {
             try (BufferedReader reader = new BufferedReader(new InputStreamReader(new FileInputStream(logFile), "UTF-8"))) {
                 String line;
                 while ((line = reader.readLine()) != null) {
+                    if (ForestRequestGate.isStopped()) {
+                        break;
+                    }
                     if (!line.trim().isEmpty()) {
                         existing.add(energyRecordKey(line));
                     }
@@ -236,6 +256,9 @@ public final class AntForestEnergyLog {
         int count = 0;
         try (FileWriter writer = new FileWriter(logFile, true)) {
             for (String line : lines) {
+                if (ForestRequestGate.isStopped()) {
+                    break;
+                }
                 if (existing.add(energyRecordKey(line))) {
                     writer.write(line);
                     writer.write("\n");
@@ -266,6 +289,9 @@ public final class AntForestEnergyLog {
         }
         StringBuilder detail = new StringBuilder();
         for (int i = 3; i < parts.length - 2; i++) {
+            if (ForestRequestGate.isStopped()) {
+                break;
+            }
             if (detail.length() > 0) {
                 detail.append(" | ");
             }

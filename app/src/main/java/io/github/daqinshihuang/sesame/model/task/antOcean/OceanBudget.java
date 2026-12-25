@@ -1,0 +1,87 @@
+package io.github.daqinshihuang.sesame.model.task.antOcean;
+
+import java.io.File;
+
+import io.github.daqinshihuang.sesame.model.task.antMember.MemberActionBudget;
+import io.github.daqinshihuang.sesame.util.FileUtil;
+import io.github.daqinshihuang.sesame.util.Log;
+import io.github.daqinshihuang.sesame.util.Status;
+import io.github.daqinshihuang.sesame.util.idMap.UserIdMap;
+
+/**
+ * 神奇海洋每日请求预算：按「uid + 北京业务日」落盘到 {@code config/<uid>/antocean_daily_budget.json}。
+ *
+ * <p>复用 {@link MemberActionBudget} 的分类限额、业务日滚动与持久化实现；与会员积分预算（member_daily_budget.json）、
+ * 金豆夺宝预算（goldenbeans_daily_budget.json）、蚂蚁新村预算（antstall_daily_budget.json）各存独立文件，
+ * 切号按 uid 重建、跨重启保留当日计数、跨北京 0 点自动清零。
+ *
+ * <p>海洋原先只有「当日开关/当日上限」布尔标记（{@code Ocean::FISH_APPRAISE_LIMIT}、
+ * {@code Ocean::HELP_CLEAN_ALL_FRIEND_LIMIT}、{@code Ocean::ANSWER_QUESTION}、{@code Ocean::ANTAIFISH_TaskAward}），
+ * 没有跨轮/跨重启的请求上限：排行翻页补标记、好友逐个清理、万能拼图翻页、摸鱼循环、任务探针重拉，
+ * 多轮调度/多账号下会把请求量放大。
+ */
+public final class OceanBudget {
+
+    /** 每日预算文件名（落在 config/<uid>/ 下） */
+    private static final String BUDGET_FILE = "antocean_daily_budget.json";
+    /** 预算超限日志的当日去重前缀（按业务日隔离）。 */
+    private static final String BUDGET_FLAG_PREFIX = "antocean::budget::";
+
+    private static volatile MemberActionBudget budget;
+    private static volatile String budgetUid;
+
+    private OceanBudget() {
+    }
+
+    /** 当前 uid 对应的每日预算；切号时按新 uid 重建（落盘目录随 uid 切换）。 */
+    public static MemberActionBudget current() {
+        String uid = UserIdMap.getCurrentUid();
+        String key = uid == null ? "" : uid.trim();
+        MemberActionBudget b = budget;
+        if (b != null && key.equals(budgetUid)) {
+            return b;
+        }
+        synchronized (OceanBudget.class) {
+            if (budget == null || !key.equals(budgetUid)) {
+                budgetUid = key;
+                final File dir = key.isEmpty() ? null : FileUtil.getUserConfigDirectoryFile(key);
+                final File file = dir == null ? null : new File(dir, BUDGET_FILE);
+                budget = new MemberActionBudget(new MemberActionBudget.Store() {
+                    @Override
+                    public String read() {
+                        return file == null ? "" : FileUtil.readFromFile(file);
+                    }
+
+                    @Override
+                    public void write(String content) {
+                        if (file != null) {
+                            FileUtil.write2File(content, file);
+                        }
+                    }
+                }, key, System.currentTimeMillis());
+            }
+            return budget;
+        }
+    }
+
+    /** 占用一次每日额度；超限按分类只记一次日志，避免每轮刷屏。 */
+    public static boolean consume(String category) {
+        MemberActionBudget b = current();
+        long now = System.currentTimeMillis();
+        boolean ok = b.tryConsume(category, now);
+        if (!ok) {
+            String flag = OceanClock.dayScoped(BUDGET_FLAG_PREFIX + category, now);
+            if (!Status.hasFlagToday(flag)) {
+                Status.flagToday(flag);
+                Log.record("神奇海洋⏭️今日请求已达上限[" + MemberActionBudget.label(category) + "/"
+                        + b.limit(category) + "]，跳过");
+            }
+        }
+        return ok;
+    }
+
+    /** 业务日切换时对齐（每轮开头由请求闸门调用）。 */
+    public static void roll() {
+        current().roll(System.currentTimeMillis());
+    }
+}

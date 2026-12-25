@@ -61,19 +61,24 @@ public class FeatureFlagBooleanModelField extends BooleanModelField implements G
     }
 
     @Override
-    public void applyGlobalValue(Object value) {
+    public boolean applyGlobalValue(Object value) {
         boolean enabled = Boolean.TRUE.equals(value)
                 || "true".equalsIgnoreCase(String.valueOf(value));
+        boolean saved = true;
+        boolean current = enabled;
         switch (flag) {
             case AUTO_SLIDE_CAPTCHA:
-                AccountSwitchConfig.setAutoSlideCaptchaEnabled(enabled);
+                saved = AccountSwitchConfig.setAutoSlideCaptchaEnabled(enabled);
+                current = AccountSwitchConfig.isAutoSlideCaptchaEnabled();
                 break;
             case UNLOCK_ACCOUNT_LIMIT:
-                AccountSwitchConfig.setUnlockAccountLimitEnabled(enabled);
+                saved = AccountSwitchConfig.setUnlockAccountLimitEnabled(enabled);
+                current = AccountSwitchConfig.isUnlockAccountLimitEnabled();
                 break;
             default:
                 break;
         }
-        super.setObjectValue(enabled);
+        super.setObjectValue(saved ? enabled : current);
+        return saved;
     }
 }

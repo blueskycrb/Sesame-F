@@ -105,6 +105,8 @@ public final class PuzzleCaptchaSolver {
     private static int maxPolls = MAX_POLLS;
     /** 连续多少次扫描没有发现 WebView，用于尽快退回本地滑动方案。 */
     private static int noWebPolls;
+    /** 被动扫描时宿主连续在后台的轮数：退到桌面后不该继续截图扫描。 */
+    private static int backgroundPolls;
     /** 扫描循环的令牌：每次（重新）开始换一个新值，旧循环下一次触发时发现令牌不符就自己退出，避免同时跑两条循环。 */
     private static int pollToken;
     private static WeakReference<Dialog> hintDialog = new WeakReference<>(null);
@@ -170,6 +172,7 @@ public final class PuzzleCaptchaSolver {
             PuzzleCaptchaSolver.maxPolls = window;
             polls = 0;
             noWebPolls = 0;
+            backgroundPolls = 0;
             /*
              * 兜底只在新的一轮真的带了兜底时才替换。
              * 否则：H5 风险页调 arm(source)（不带兜底）会把被动扫描挂上的页面级兜底
@@ -229,6 +232,7 @@ public final class PuzzleCaptchaSolver {
             maxPolls = PASSIVE_POLLS;
             polls = 0;
             noWebPolls = 0;
+            backgroundPolls = 0;
             // 同 arm()：不带兜底时保留已有的兜底，不把它清成 null
             if (onFallback != null) {
                 fallback = onFallback;
@@ -276,6 +280,21 @@ public final class PuzzleCaptchaSolver {
                 polling = false;
                 Log.i(TAG, "被动扫描结束(" + polls + " 秒)，页面已无 WebView");
                 return;
+            }
+            /*
+             * 宿主退到桌面后仍然每秒钟截一次屏、找一次 WebView，属于纯后台空转：
+             * 既触发系统的后台行为限制，也会把内存和睦邻调度一起拖垮。
+             * 连续两轮不在前台就停掉被动扫描，回到前台后新的页面恢复事件会重新开始。
+             */
+            if (quiet && !SimplePageManager.isAppForeground()) {
+                backgroundPolls++;
+                if (backgroundPolls >= 2) {
+                    polling = false;
+                    Log.i(TAG, "被动扫描结束(" + polls + " 秒)，宿主已退到后台");
+                    return;
+                }
+            } else {
+                backgroundPolls = 0;
             }
             // 连续几次都没有 WebView：当前弹窗/页面不是 H5 拼图，立刻退回项目原有的滑动逻辑，不用等满窗口期
             if (noWebPolls >= NO_WEBVIEW_POLLS && !quiet && fallback != null) {

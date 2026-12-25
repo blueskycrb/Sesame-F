@@ -141,6 +141,9 @@ public class AntKitchen {
                 return;
             }
             for (int i = 0; i < taskList.length(); i++) {
+                if (FarmRequestGate.isStopped()) {
+                    break;
+                }
                 JSONObject task = taskList.optJSONObject(i);
                 if (task == null || !"TODO".equals(task.optString("taskStatus", ""))) {
                     continue;
@@ -171,6 +174,9 @@ public class AntKitchen {
                                 // 伪申报循环：与 handleGameTask 入口处的 hasExecuteQuota 共用同一份配额（原 listTitle），
                                 // 由 maxGameTaskSubmitPerDay 统一限制，不再单独计数
                                 for (int j = 0, n = TaskAlternative.rightsTimesToDo(rightsTimes, rightsTimesLimit); j < n; j++) {
+                                    if (FarmRequestGate.isStopped()) {
+                                        break;
+                                    }
                                     JSONObject pseudoJo;
                                     try {
                                         pseudoJo = new JSONObject(AntFarmRpcCall.doFarmTask(bizKey, TASK_SCENE));
@@ -183,7 +189,7 @@ public class AntKitchen {
                                     }
                                     Log.farm("小鸡大厨🧾申报[" + finalTitle + "]"
                                             + TaskAlternative.rightsProgressText(rightsTimes, rightsTimesLimit, j));
-                                    TimeUtil.sleep(1000);
+                                    FarmRequestGate.pause(1000);
                                     receiveTaskAward(finalTaskId, finalTask.optInt("canReceiveAwardCount", 0),
                                             finalTitle, autoBlackList);
                                 }
@@ -198,7 +204,7 @@ public class AntKitchen {
                         (k) -> probeTaskStatus(taskId));
                 TaskAttemptPolicy.handle("aikitchen::" + taskId, title, null,
                         () -> attemptFinishTask(taskId, title, autoBlackList), Log::farm, site);
-                TimeUtil.sleep(800);
+                FarmRequestGate.pause(800);
             }
         } catch (Throwable t) {
             Log.err(TAG, "finishTodoTasks err:", t);
@@ -250,6 +256,9 @@ public class AntKitchen {
             int receivedCount = 0;
             List<String> todoTitles = new ArrayList<>();
             for (int i = 0; i < taskList.length(); i++) {
+                if (FarmRequestGate.isStopped()) {
+                    break;
+                }
                 JSONObject task = taskList.optJSONObject(i);
                 if (task == null) {
                     continue;
@@ -269,17 +278,17 @@ public class AntKitchen {
                     AntKitchenTaskListMap.add(title, title);
                     changed = true;
                 }
-                if ("TODO".equals(status) && blackList != null && blackList.contains(title)) {
+// 黑名单只挡去做，不挡已达成 FINISHED 领奖；日志按日去重避免刷屏
+                if (blackList != null && blackList.contains(title) && !"FINISHED".equals(status)) {
                     logOncePerDay("blacklist::" + title,
-                            "小鸡大厨任务[" + title + "]在黑名单中，跳过自动执行");
-                    continue;
+                            "小鸡大厨任务[" + title + "]在黑名单中，跳过自动执行");                    continue;
                 }
                 int awardCount = task.optInt("canReceiveAwardCount", 0);
                 if (!"FINISHED".equals(status) || awardCount <= 0 || StringUtil.isEmpty(taskId)) {
                     continue;
                 }
                 receiveTaskAward(taskId, awardCount, title, autoBlackList);
-                TimeUtil.sleep(600);
+                FarmRequestGate.pause(600);
             }
             String summary = "小鸡大厨任务列表 " + taskList.length() + " 个：可领 " + finishedCount
                     + "、已领 " + receivedCount + "、未完成 " + todoTitles.size()
@@ -404,6 +413,9 @@ public class AntKitchen {
         int cooked = 0;
         int notDecreased = 0;
         while (cooked < MAX_COOK_TIMES) {
+            if (FarmRequestGate.isStopped()) {
+                break;
+            }
             if (feedCost > 0 && feedStock < feedCost) {
                 logOncePerDay("feedShort::" + feedCost,
                         "小鸡大厨饲料不足[" + feedStock + "g<" + feedCost + "g]，停止做菜");
@@ -437,7 +449,7 @@ public class AntKitchen {
                 logOncePerDay("stockNotDecreased", "小鸡大厨食材库存未减少，停止做菜");
                 break;
             }
-            TimeUtil.sleep(1200);
+            FarmRequestGate.pause(1200);
         }
         if (cooked > 0) {
             Log.farm("小鸡大厨🍳本轮共做[" + cooked + "]道美食");

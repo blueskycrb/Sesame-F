@@ -6,6 +6,7 @@
  * 说明：保留上游版权与原有能力，仅统一包名、导入与兼容接口。
  */
 package io.github.daqinshihuang.sesame.util;
+import io.github.daqinshihuang.sesame.ui.settings.WriteResultPolicy;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 
@@ -109,7 +110,9 @@ public class IconRegistry {
             merged.putAll(iconMap);
             iconMap.clear();
             iconMap.putAll(merged);
-            FileUtil.write2File(JsonUtil.toJsonString(merged), file());
+            if (!WriteResultPolicy.isSaved(FileUtil.write2File(JsonUtil.toJsonString(merged), file()))) {
+                Log.err("IconRegistry", WriteResultPolicy.failedText("图标注册表"));
+            }
         } catch (Throwable t) {
             Log.printStackTrace(t);
         }

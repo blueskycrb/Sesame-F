@@ -299,7 +299,7 @@ public class GameCenterRpcCall {
             args.put("withdrawalTierType", prize == null ? "" : prize.optString("withdrawalTierType", ""));
         } catch (Throwable ignored) {
         }
-        return request("com.alipay.gamecenteruprod.biz.rpc.p2e.doGoldExchangePrize", args);
+        return ApplicationHook.requestCashExchangeOnce(new JSONArray().put(args).toString());
     }
 
     // ------------------------------------------------------------- 浮动球（浏览 15 秒类任务）

@@ -5,13 +5,19 @@ import org.json.JSONException;
 import org.json.JSONObject;
 import io.github.daqinshihuang.sesame.util.*;
 import io.github.daqinshihuang.sesame.util.idMap.UserIdMap;
+import io.github.daqinshihuang.sesame.ui.settings.WriteResultPolicy;
 
 import java.io.File;
 import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import io.github.daqinshihuang.sesame.util.TimeUtil;
 
 /**
  * @author Constanline
@@ -21,6 +27,21 @@ public class FriendWatch extends IdAndName {
 
     private static final String TAG = FriendWatch.class.getSimpleName();
     private static final String META_LAST_COLLECT_WEEK = "__lastCollectWeek";
+
+    /**
+     * friendWatch.json 的内存缓存（按账号隔离）。
+     * <p>收能量时每个好友都会调用 {@link #friendWatch}，若每次都整份读写文件（主+备两份），
+     * 一轮下来就是几百次创建/rename 的 IO 风暴，会把支付宝主线程读 H5 资源的请求堵在 IO 队列，
+     * 表现为「打开森林卡成一张背景图」。缓存后 {@link #readJo} 只在首次解析一次，
+     * 写盘改为标记脏数据、由 {@link #writerLoop()} 后台线程防抖合并写入，
+     * 任务结束时 {@link #save()} 同步 {@link #flush()} 一次保证落盘。
+     */
+    private static final Map<String, JSONObject> sCache = new HashMap<>();
+    /** 缓存已改动、尚未落盘的账号 */
+    private static final Set<String> sDirty = new HashSet<>();
+    private static volatile boolean sWriterStarted = false;
+    /** 合并写盘的防抖窗口：窗口内连续的多次改动只落一次盘 */
+    private static final long WRITE_DEBOUNCE_MILLIS = 1200L;
 
     private String startTime;
 
@@ -98,6 +119,25 @@ public class FriendWatch extends IdAndName {
      * 文件损坏时自动用同目录的 friendWatch.json.bak 恢复, 避免被当成空统计覆盖清零
      */
     private static JSONObject readJo(String userId) {
+        synchronized (FriendWatch.class) {
+            JSONObject cached = sCache.get(userId);
+            if (cached != null) {
+                return cached;
+            }
+        }
+        JSONObject jo = loadFromDisk(userId);
+        synchronized (FriendWatch.class) {
+            JSONObject existing = sCache.get(userId);
+            if (existing != null) {
+                return existing;
+            }
+            sCache.put(userId, jo);
+            return jo;
+        }
+    }
+
+    /** 从磁盘加载（含迁移/备份恢复），不触碰内存缓存；由 {@link #readJo} 负责缓存。 */
+    private static JSONObject loadFromDisk(String userId) {
         String body = FileUtil.readFromFile(FileUtil.getFriendWatchFile(userId));
         if (StringUtil.isEmpty(body)) {
             JSONObject migrated = migrateLegacyGlobal(userId);
@@ -168,7 +208,7 @@ public class FriendWatch extends IdAndName {
             if (migrated <= 0) {
                 return null;
             }
-            if (!writeJo(userId, jo)) {
+            if (!writeJoSync(userId, jo)) {
                 return null;
             }
             // 改名失败不影响正确性：下次进到这里 target 已存在会直接短路
@@ -196,7 +236,9 @@ public class FriendWatch extends IdAndName {
             }
             JSONObject jo = new JSONObject(body);
             Log.i(TAG, "统计文件损坏, 已用备份恢复: " + userId);
-            FileUtil.write2File(jo.toString(), FileUtil.getFriendWatchFile(userId));
+            if (!WriteResultPolicy.isSaved(FileUtil.write2File(jo.toString(), FileUtil.getFriendWatchFile(userId)))) {
+                Log.err(TAG, WriteResultPolicy.failedText("好友关注统计备份恢复"));
+            }
             return jo;
         } catch (Throwable th) {
             Log.printStackTrace(TAG, th);
@@ -204,12 +246,120 @@ public class FriendWatch extends IdAndName {
         }
     }
 
-    /* 写主文件后同步写备份, 主文件损坏时可回退 */
+    /* 写主文件后同步写备份, 主文件损坏时可回退。
+     * 热路径（收能量每好友一次）只更新内存缓存并标记脏数据，由后台线程合并落盘；
+     * 真正的磁盘写在 {@link #writeJoSync} / {@link #writeBodySync}。 */
     private static boolean writeJo(String userId, JSONObject jo) {
-        String body = jo.toString();
+        synchronized (FriendWatch.class) {
+            sCache.put(userId, jo);
+            markDirty(userId);
+        }
+        return true;
+    }
+
+    /** 同步把缓存内容落到磁盘（主+备）。迁移 / {@link #flush} 走这里，保证改名前已落盘。 */
+    private static boolean writeJoSync(String userId, JSONObject jo) {
+        String body;
+        synchronized (FriendWatch.class) {
+            sCache.put(userId, jo);
+            body = jo.toString();
+        }
+        return writeBodySync(userId, body);
+    }
+
+    private static boolean writeBodySync(String userId, String body) {
         boolean mainWritten = FileUtil.write2File(body, FileUtil.getFriendWatchFile(userId));
         boolean backupWritten = FileUtil.write2File(body, getBakFile(userId));
         return mainWritten && backupWritten;
+    }
+
+    /** 标记某账号的缓存已改动，唤醒后台写线程合并落盘。调用方必须已持有 FriendWatch.class 锁。 */
+    private static void markDirty(String userId) {
+        sDirty.add(userId);
+        ensureWriterStarted();
+        FriendWatch.class.notifyAll();
+    }
+
+    private static void ensureWriterStarted() {
+        if (sWriterStarted) {
+            return;
+        }
+        synchronized (FriendWatch.class) {
+            if (sWriterStarted) {
+                return;
+            }
+            Thread t = new Thread(FriendWatch::writerLoop, "Sesame-FW-Writer");
+            t.setDaemon(true);
+            t.setPriority(Thread.MIN_PRIORITY);
+            t.start();
+            sWriterStarted = true;
+        }
+    }
+
+    private static void writerLoop() {
+        while (true) {
+            try {
+                Set<String> toWrite;
+                synchronized (FriendWatch.class) {
+                    while (sDirty.isEmpty()) {
+                        FriendWatch.class.wait();
+                    }
+                    // 防抖：合并短时间内连续的改动，一轮收能量只落盘一两次
+                    FriendWatch.class.wait(WRITE_DEBOUNCE_MILLIS);
+                    if (sDirty.isEmpty()) {
+                        continue;
+                    }
+                    toWrite = new HashSet<>(sDirty);
+                    sDirty.clear();
+                }
+                for (String uid : toWrite) {
+                    String body;
+                    synchronized (FriendWatch.class) {
+                        JSONObject jo = sCache.get(uid);
+                        body = jo == null ? null : jo.toString();
+                    }
+                    if (body == null) {
+                        continue;
+                    }
+                    if (!writeBodySync(uid, body)) {
+                        synchronized (FriendWatch.class) {
+                            sDirty.add(uid);
+                        }
+                    }
+                }
+            } catch (InterruptedException ie) {
+                return;
+            } catch (Throwable t) {
+                Log.err(TAG, "friendWatch writer err:", t);
+            }
+        }
+    }
+
+    /** 同步把所有脏数据落盘，供 {@link #save()} 在任务结束时调用，避免进程被杀丢数据。 */
+    public static void flush() {
+        Set<String> toWrite;
+        synchronized (FriendWatch.class) {
+            if (sDirty.isEmpty()) {
+                return;
+            }
+            toWrite = new HashSet<>(sDirty);
+            sDirty.clear();
+        }
+        for (String uid : toWrite) {
+            String body;
+            synchronized (FriendWatch.class) {
+                JSONObject jo = sCache.get(uid);
+                body = jo == null ? null : jo.toString();
+            }
+            if (body == null) {
+                continue;
+            }
+            if (!writeBodySync(uid, body)) {
+                synchronized (FriendWatch.class) {
+                    sDirty.add(uid);
+                }
+            }
+        }
     }
 
     /** 旧条目首次读取时认领原文件所属周，避免迁移写盘把上周数据伪装成本周数据。 */
@@ -329,7 +479,8 @@ public class FriendWatch extends IdAndName {
     }
 
     public static synchronized void save() {
-        //数据在friendWatch中已实时落盘, 此处无需再写
+        // 内存缓存里的改动在任务结束时一次性落盘；平时由后台线程合并写入
+        flush();
     }
 
     /* 从能量榜响应全量写入好友ta的总能量: 已有条目更新, 未统计的新建条目并尽量回填用户名, 返回写入条数 */
@@ -387,9 +538,8 @@ public class FriendWatch extends IdAndName {
                     count++;
                 }
             }
-            if (changed && !writeJo(accountUid, joFriendWatch)) {
-                Log.error(TAG, "updateEnergySummation: 统计文件写盘失败");
-                return 0;
+            if (changed) {
+                writeJo(accountUid, joFriendWatch);
             }
         } catch (Throwable t) {
             Log.err(TAG, "updateEnergySummation err:", t);
@@ -450,8 +600,8 @@ public class FriendWatch extends IdAndName {
                     fixed++;
                 }
             }
-            if (fixed > 0 && !writeJo(accountUid, joFriendWatch)) {
-                Log.error(TAG, "backfillNames: 统计文件写盘失败");
+            if (fixed > 0) {
+                writeJo(accountUid, joFriendWatch);
             }
             return fixed;
         } catch (Throwable t) {
@@ -547,7 +697,7 @@ public class FriendWatch extends IdAndName {
         return getList(UserIdMap.getCurrentUid());
     }
 
-    public static List<FriendWatch> getList(String userId) {
+    public synchronized static List<FriendWatch> getList(String userId) {
         ArrayList<FriendWatch> list = new ArrayList<>();
         if (StringUtil.isEmpty(userId)) {
             userId = resolveAvailableUserId();
@@ -697,7 +847,7 @@ public class FriendWatch extends IdAndName {
         return hasWeekData(UserIdMap.getCurrentUid());
     }
 
-    public static boolean hasWeekData(String accountUid) {
+    public synchronized static boolean hasWeekData(String accountUid) {
         if (StringUtil.isEmpty(accountUid)) {
             return false;
         }
@@ -744,14 +894,7 @@ public class FriendWatch extends IdAndName {
     }
 
     private static String getWeekKey(long timeMillis) {
-        if (timeMillis <= 0) {
-            return "";
-        }
-        java.time.LocalDate date = java.time.Instant.ofEpochMilli(timeMillis)
-                .atZone(java.time.ZoneId.systemDefault()).toLocalDate();
-        int weekYear = date.get(java.time.temporal.IsoFields.WEEK_BASED_YEAR);
-        int week = date.get(java.time.temporal.IsoFields.WEEK_OF_WEEK_BASED_YEAR);
-        return weekYear + "-W" + (week < 10 ? "0" + week : String.valueOf(week));
+        return timeMillis <= 0 ? "" : TimeUtil.getWeekKey(timeMillis);
     }
 
     private static long parseStartMillis(String startTime) {

@@ -3,6 +3,9 @@ package io.github.daqinshihuang.sesame;
 import android.app.Application;
 import android.content.Context;
 
+import io.github.daqinshihuang.sesame.util.CloudBackupScheduler;
+import io.github.daqinshihuang.sesame.util.FileUtil;
+import io.github.daqinshihuang.sesame.util.HostLogSync;
 import io.github.daqinshihuang.sesame.util.Log;
 
 import io.github.libxposed.service.XposedService;
@@ -29,9 +32,34 @@ public class SesameApplication extends Application implements XposedServiceHelpe
     public void onCreate() {
         super.onCreate();
         installCrashLogger();
+        cleanRetiredSecKillSilence();
         XposedServiceHelper.registerListener(this);
         // 首次启动先配对：此时宿主多半没在跑，进前台时 MiuixMainActivity 会再试一次
         HostBridge.ensurePaired(this);
+        // 宿主日志改写私有目录后，日志页靠这里把增量拉到本 App
+        HostLogSync.init(this);
+        // 云备份：闹钟不随进程存活，进程每次启动都按当前配置补排一次（开机由接收器补）
+        CloudBackupScheduler.reschedule(this);
+    }
+
+    /**
+     * 清理已下线的「秒杀静默」留下的记录。
+     * <p>该功能已整体移除，但老用户目录里还留着截止时间记录与 SharedPreferences 副本；
+     * 这里在模块首次启动时删干净，之后再启动因为文件不存在，什么都不做。
+     * <p>只删这几个具体文件，不碰目录里其它配置。
+     */
+    private void cleanRetiredSecKillSilence() {
+        try {
+            java.io.File dir = FileUtil.MAIN_DIRECTORY_FILE;
+            if (dir != null) {
+                new java.io.File(dir, "member-seckill-guard.json").delete();
+                // 3.7.4 时代的一次性重置标记，随记录一起作废
+                new java.io.File(dir, "member-exchange-reset.v374").delete();
+            }
+            deleteSharedPreferences("sesame_f_member_guard");
+        } catch (Throwable ignored) {
+            // 清理失败不影响启动，残留记录已没有任何代码读取
+        }
     }
 
     /**

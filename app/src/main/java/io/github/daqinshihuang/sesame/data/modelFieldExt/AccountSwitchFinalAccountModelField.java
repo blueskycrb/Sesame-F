@@ -1,5 +1,6 @@
 package io.github.daqinshihuang.sesame.data.modelFieldExt;
 
+import io.github.daqinshihuang.sesame.ui.settings.AccountSwitchPolicy;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 
 import java.util.ArrayList;
@@ -85,15 +86,15 @@ public class AccountSwitchFinalAccountModelField extends ChoiceModelField implem
     }
 
     @Override
-    public void applyGlobalValue(Object value) {
+    public boolean applyGlobalValue(Object value) {
         if (value == null) {
             super.setObjectValue(selectedIndex());
-            return;
+            return true;
         }
         String raw = String.valueOf(value).trim();
         if (StringUtil.isEmpty(raw)) {
             super.setObjectValue(selectedIndex());
-            return;
+            return true;
         }
         /*
          * 值是账号 uid，直接按 uid 保存 —— 账号列表变化不会让常态保持账号指错人。
@@ -102,31 +103,47 @@ public class AccountSwitchFinalAccountModelField extends ChoiceModelField implem
          */
         List<AccountSwitchConfig.Account> accounts =
                 AccountSwitchConfig.getAccountSwitchAccounts();
-        boolean found = false;
+        String resolvedUid = resolveAccountUid(raw, accounts, optionUids);
+        if (resolvedUid == null) {
+            // 非法 uid（非账号列表中的 uid、也不是旧版合法下标）：不能未写盘却报保存成功
+            Log.err("AccountSwitchFinalAccountModelField",
+                    AccountSwitchPolicy.invalidFinalAccountText(raw));
+            return false;
+        }
+        boolean saved = AccountSwitchConfig.setAccountSwitchFinalAccountUid(resolvedUid);
+        super.setObjectValue(selectedIndex());
+        return saved;
+    }
+
+    /** 旧版界面传下标时必须按打开选项时的 UID 快照还原，不能按可能已重排的新列表选错账号。 */
+    static String resolveAccountUid(String raw, List<AccountSwitchConfig.Account> accounts,
+                                    List<String> optionUids) {
+        if (raw == null || raw.isEmpty() || accounts == null) {
+            return null;
+        }
         for (AccountSwitchConfig.Account account : accounts) {
             if (account != null && raw.equals(account.getUid())) {
-                found = true;
-                break;
+                return raw;
             }
         }
-        if (!found && raw.chars().allMatch(Character::isDigit)) {
-            try {
-                int index = Integer.parseInt(raw);
-                if (index >= 0 && index < accounts.size()
-                        && accounts.get(index) != null) {
-                    AccountSwitchConfig.setAccountSwitchFinalAccountUid(
-                            accounts.get(index).getUid());
-                    super.setObjectValue(selectedIndex());
-                    return;
+        if (!raw.chars().allMatch(Character::isDigit)) {
+            return null;
+        }
+        try {
+            int index = Integer.parseInt(raw);
+            if (optionUids != null && index >= 0 && index < optionUids.size()) {
+                String uid = optionUids.get(index);
+                if (!StringUtil.isEmpty(uid)) {
+                    return uid;
                 }
-            } catch (Exception ignored) {
-                // 不是合法下标，按 uid 处理
             }
+            if (index >= 0 && index < accounts.size() && accounts.get(index) != null) {
+                return accounts.get(index).getUid();
+            }
+        } catch (Exception ignored) {
+            // 完整 UID 不在当前列表时可能超出 int 范围，不应当作下标处理
         }
-        if (found) {
-            AccountSwitchConfig.setAccountSwitchFinalAccountUid(raw);
-        }
-        super.setObjectValue(selectedIndex());
+        return null;
     }
 
     private int selectedIndex() {

@@ -86,11 +86,11 @@ public class ProtectEcology extends ModelTask {
         modelFields.addField(protectReserve = new BooleanModelField("protectReserve", "保护动物 | 保护地", false));
         modelFields.addField(protectReserveList = new SelectAndCountModelField("reserveList", "保护动物 | 保护地列表", new LinkedHashMap<>(), AlipayReserve::getList, "请填写保护次数(每日)", 1, 100).setDependsOn("protectReserve"));
         modelFields.addField(protectReserveMinNum = new BooleanModelField("protectReserveMinNum", "保护地 | 最少保护", false));
-        modelFields.addField(protectReserveNum = new IntegerModelField("protectReserveNum", "保护地 |最少保护下限", 1).setDependsOn("protectReserveMinNum"));
+        modelFields.addField(protectReserveNum = new IntegerModelField("protectReserveNum", "保护地 | 最少保护下限", 1).setDependsOn("protectReserveMinNum"));
         modelFields.addField(protectAnimal = new BooleanModelField("protectAnimal", "保护动物 | 护林员", false));
         modelFields.addField(protectAnimalList = new SelectModelField("protectAnimalList", "保护动物 | 护林员列表", new HashSet<>(), AlipayAnimal::getList, "请选择需要点亮的护林员").setDependsOn("protectAnimal"));
         modelFields.addField(protectBeachMinNum = new BooleanModelField("protectBeachMinNum", "保护海洋 | 单个海滩保护", false));
-        modelFields.addField(protectBeachNum = new IntegerModelField("protectBeachNum", "保护海洋 |海滩保护下限", 1).setDependsOn("protectBeachMinNum"));
+        modelFields.addField(protectBeachNum = new IntegerModelField("protectBeachNum", "保护海洋 | 海滩保护下限", 1).setDependsOn("protectBeachMinNum"));
         modelFields.addField(protectBeach = new BooleanModelField("protectBeach", "保护海洋 | 海滩", false));
         modelFields.addField(protectBeachList = new SelectAndCountModelField("protectOceanList", "保护海洋 | 海滩列表", new LinkedHashMap<>(), AlipayBeach::getList, "请填写保护次数(上限总量)").setDependsOn("protectBeach"));
         modelFields.addField(protectAncientMinNum = new BooleanModelField("protectAncientMinNum", "PK赛 | 保护古树", false));
@@ -108,43 +108,80 @@ public class ProtectEcology extends ModelTask {
     
     @Override
     public void run() {
+        // 本轮统一请求闸门：重置节拍/循环守卫，并校验保护生态每日预算
+        ProtectEcologyRequestGate.beginRound();
+        // 本轮守卫：请求预算 + 单项目尝试上限 + 跨入口去重 + 连续失败熔断
+        roundGuard = new ProtectLoopGuard();
         // 合种条目列表要独立刷新：列表是「合种 | 日浇水量列表」勾选项的唯一来源，
         // 若只在开关打开时才刷新，用户首次开启时列表必为空（先有鸡还是先有蛋的问题），
         // 且开关关闭期间新增的合种也永远进不了列表。故无论开关如何都刷新一次列表。
         String uid = UserIdMap.getCurrentUid();
         refreshCooperateList(uid);
+        if (checkStopped("合种列表")) {
+            return;
+        }
         if (cooperateWater.getValue()) {
             cooperateWater(uid);
+            if (checkStopped("合种浇水")) {
+                return;
+            }
         }
         if (protectMarathonType.getValue() != ProtectType.NONE || protectNewAncientTreeType.getValue() != ProtectType.NONE) {
             protectCarbon();
+            if (checkStopped("碳中和")) {
+                return;
+            }
         }
         if (protectTree.getValue()) {
             protectTree();
+            if (checkStopped("保护森林")) {
+                return;
+            }
         }
         if (protectReserve.getValue()) {
             protectReserve();
+            if (checkStopped("保护地")) {
+                return;
+            }
         }
 
         if (protectReserveMinNum.getValue()) {
             protectReserveMinNum(protectReserveNum.getValue());
+            if (checkStopped("保护地下限")) {
+                return;
+            }
         }
 
         if (protectAnimal.getValue()) {
             protectAnimal();
+            if (checkStopped("护林员")) {
+                return;
+            }
         }
         
         if (protectBeachMinNum.getValue()) {
             protectBeachMinNum(protectBeachNum.getValue());
+            if (checkStopped("保护海洋下限")) {
+                return;
+            }
         }
         
         if (protectBeach.getValue()) {
             protectBeach();
+            if (checkStopped("保护海洋")) {
+                return;
+            }
         }
 
         // 能量PK赛季古树：每级浇水一次领证书（移植自 GR protectAncientMinNum）
         if (protectAncientMinNum.getValue()) {
             protectAncientMinNum();
+            if (checkStopped("PK古树")) {
+                return;
+            }
+        }
+        if (guard().isStopped()) {
+            Log.record("生态保护⏹️本轮提前结束：" + guard().stopReason() + "，请求" + guard().used() + "次");
         }
     }
 
@@ -217,6 +254,9 @@ public class ProtectEcology extends ModelTask {
             }
             // 每级各浇水一次领取证书
             for (int i = 0; i < levelProtectList.length(); i++) {
+                if (ProtectEcologyRequestGate.isStopped()) {
+                    break;
+                }
                 JSONObject levelObj = levelProtectList.optJSONObject(i);
                 if (levelObj == null) {
                     continue;
@@ -249,7 +289,7 @@ public class ProtectEcology extends ModelTask {
                 JSONObject pageProperties = homeJo.optJSONObject("pageProperties");
                 String treeName = pageProperties == null ? levelActivityId : pageProperties.optString("activityName", levelActivityId);
                 String waterRes = ProtectTreeRpcCall.pkSeason2Water(levelActivityId, donateNum);
-                if (waterRes == null) {
+                if (waterRes == null || "{}".equals(waterRes)) {
                     continue;
                 }
                 JSONObject waterJo = new JSONObject(waterRes);
@@ -258,7 +298,7 @@ public class ProtectEcology extends ModelTask {
                     continue;
                 }
                 Log.forest("古树保护🌳PK赛领取证书[LV" + level + "·" + treeName + "]消耗能量" + donateNum + "g");
-                TimeUtil.sleep(500);
+                ProtectEcologyRequestGate.pause(500L);
             }
         } catch (Throwable t) {
             Log.printStackTrace(TAG, t);
@@ -266,6 +306,7 @@ public class ProtectEcology extends ModelTask {
     }
     
     public static void initForest() {
+        ProtectEcologyRequestGate.beginRound();
         try {
             JSONArray treeItems = queryTreeItemsForExchange("AVAILABLE", "project");
             if (treeItems == null) {
@@ -300,6 +341,7 @@ public class ProtectEcology extends ModelTask {
     }
     
     public static void initOcean() {
+        ProtectEcologyRequestGate.beginRound();
         try {
             JSONArray cultivationList = queryCultivationList();
             if (cultivationList == null) {
@@ -337,6 +379,8 @@ public class ProtectEcology extends ModelTask {
         if (userId == null || userId.isEmpty()) {
             return false;
         }
+        // 设置页/启动刷新入口独立于任务轮次：重置节拍与可能残留的熔断状态
+        ProtectEcologyRequestGate.beginRound();
         try {
             // 按账号重载：清掉内存里上一个账号的条目，避免跨账号写串
             CooperationIdMap.load(userId);
@@ -350,6 +394,9 @@ public class ProtectEcology extends ModelTask {
             }
             int count = 0;
             for (int i = 0; i < cooperatePlants.length(); i++) {
+                if (ProtectEcologyRequestGate.isStopped()) {
+                    break;
+                }
                 JSONObject plant = cooperatePlants.optJSONObject(i);
                 if (plant == null) {
                     continue;
@@ -416,6 +463,9 @@ public class ProtectEcology extends ModelTask {
             }
             JSONArray cooperatePlants = jo.getJSONArray("cooperatePlants");
             for (int i = 0; i < cooperatePlants.length(); i++) {
+                if (ProtectEcologyRequestGate.isStopped()) {
+                    break;
+                }
                 jo = cooperatePlants.getJSONObject(i);
                 String cooperationId = jo.getString("cooperationId");
                 queryCooperatePlant(userId, cooperationId);
@@ -453,7 +503,7 @@ public class ProtectEcology extends ModelTask {
                 return;
             }
             if (cooperateWater(userId, cooperationId, energyCount, name)) {
-                TimeUtil.sleep(300);
+                ProtectEcologyRequestGate.pause(300L);
             }
         }
         catch (Throwable t) {
@@ -516,65 +566,152 @@ public class ProtectEcology extends ModelTask {
         return 0;
     }
     
+    /** 本轮循环守卫：run() 开始时重建，同轮各子任务共享，保护地两条入口靠它去重 */
+    private static ProtectLoopGuard roundGuard;
+    /** 当日保护配额：按账号缓存，文件按 uid 独立存放 */
+    private static String quotaUid;
+    private static ProtectDailyQuota dailyQuota;
+
+    private static ProtectLoopGuard guard() {
+        if (roundGuard == null) {
+            roundGuard = new ProtectLoopGuard();
+        }
+        return roundGuard;
+    }
+
+    /** 保护地每日次数：按 uid + 北京时间业务日落盘，protectReserve 与 protectReserveMinNum 共享同一份计数 */
+    private static ProtectDailyQuota quota() {
+        String uid = UserIdMap.getCurrentUid();
+        final String safeUid = (uid == null || uid.isEmpty()) ? "default" : uid;
+        if (dailyQuota != null && safeUid.equals(quotaUid)) {
+            return dailyQuota;
+        }
+        final java.io.File file = new java.io.File(FileUtil.MAIN_DIRECTORY_FILE,
+                "protect_quota_" + safeUid + ".json");
+        ProtectDailyQuota.Persister persister = new ProtectDailyQuota.Persister() {
+            @Override
+            public String read() {
+                return FileUtil.readFromFile(file);
+            }
+
+            @Override
+            public void write(String json) {
+                if (!FileUtil.write2File(json, file)) {
+                    Log.record("生态保护⚠️每日额度缓存写入失败，下次启动按已用满处理");
+                }
+            }
+        };
+        quotaUid = safeUid;
+        dailyQuota = new ProtectDailyQuota(safeUid, System.currentTimeMillis(), persister);
+        return dailyQuota;
+    }
+
+    /** 把现有布尔结果喂给守卫：不引入新的返回码判定，只按原有成功/失败口径驱动连续失败熔断 */
+    private static void recordOutcome(boolean ok) {
+        guard().record(ok ? ProtectResultPolicy.Outcome.SUCCESS : ProtectResultPolicy.Outcome.UNKNOWN);
+    }
+
+    /** 步骤间熔断退出：统一闸门已停（风控/繁忙/终态/连续失败/单轮预算耗尽）时打印原因并收敛本轮 */
+    private static boolean checkStopped(String stage) {
+        if (!ProtectEcologyRequestGate.isStopped()) {
+            return false;
+        }
+        Log.record("生态保护⏹️" + stage + "熔断退出：" + ProtectEcologyRequestGate.stopDetail());
+        return true;
+    }
+
     private static void protectTree() {
         Map<String, Integer> map = protectTreeList.getValue();
         for (Map.Entry<String, Integer> entry : map.entrySet()) {
+            if (ProtectEcologyRequestGate.isStopped()) {
+                break;
+            }
             Integer count = entry.getValue();
             if (count == null || count < 0) {
                 continue;
             }
-            int projectId = Integer.parseInt(entry.getKey());
+            String id = entry.getKey();
+            if (!guard().claim(ProtectDailyQuota.SCOPE_TREE, id)) {
+                continue;
+            }
+            int projectId = Integer.parseInt(id);
             ExchangeableTree exchangeableTree = queryTreeForExchange(projectId);
-            while (exchangeableTree.canExchange && exchangeableTree.certCount < count) {
+            while (exchangeableTree.canExchange && exchangeableTree.certCount < count
+                    && !ProtectEcologyRequestGate.isStopped()
+                    && guard().tryAttempt("TREE:" + id, Math.max(1, count))) {
                 String projectName = exchangeableTree.projectName;
                 int exchangeCount = exchangeableTree.certCount + 1;
                 Log.forest("生态保护🏕️申请[" + projectName + "]#第" + exchangeCount + "次");
-                if (!exchangeTree(projectId, projectName)) {
+                boolean ok = exchangeTree(projectId, projectName);
+                recordOutcome(ok);
+                if (!ok) {
                     break;
                 }
-                TimeUtil.sleep(300);
+                ProtectEcologyRequestGate.pause(300L);
                 exchangeableTree = queryTreeForExchange(projectId);
             }
         }
     }
-    
+
     private static void protectReserve() {
         Map<String, Integer> map = protectReserveList.getValue();
         for (Map.Entry<String, Integer> entry : map.entrySet()) {
+            if (ProtectEcologyRequestGate.isStopped()) {
+                break;
+            }
             Integer count = entry.getValue();
             if (count == null || count < 0) {
                 continue;
             }
-            int projectId = Integer.parseInt(entry.getKey());
-            while (Status.canExchangeReserveToday(projectId, count)) {
+            String id = entry.getKey();
+            if (!guard().claim(ProtectDailyQuota.SCOPE_RESERVE, id)) {
+                continue;
+            }
+            int projectId = Integer.parseInt(id);
+            while (quota().canDo(ProtectDailyQuota.SCOPE_RESERVE, id, count, System.currentTimeMillis())
+                    && !ProtectEcologyRequestGate.isStopped()
+                    && guard().tryAttempt("RESERVE:" + id, Math.max(1, count))) {
                 ExchangeableTree exchangeableTree = queryTreeForExchange(projectId);
                 if (!exchangeableTree.canExchange) {
                     break;
                 }
                 String projectName = exchangeableTree.projectName;
-                int exchangeCount = Status.getExchangeReserveCountToday(projectId) + 1;
+                int exchangeCount = quota().count(ProtectDailyQuota.SCOPE_RESERVE, id,
+                        System.currentTimeMillis()) + 1;
                 Log.forest("生态保护🏕️申请[" + projectName + "]#第" + exchangeCount + "次");
-                if (!exchangeTree(projectId, projectName)) {
+                boolean ok = exchangeTree(projectId, projectName);
+                recordOutcome(ok);
+                if (!ok) {
                     break;
                 }
-                Status.exchangeReserveToday(projectId);
-                TimeUtil.sleep(300);
+                quota().record(ProtectDailyQuota.SCOPE_RESERVE, id, System.currentTimeMillis());
+                ProtectEcologyRequestGate.pause(300L);
             }
         }
     }
-    
+
     private static void protectAnimal() {
         Set<String> set = protectAnimalList.getValue();
         for (String s : set) {
+            if (ProtectEcologyRequestGate.isStopped()) {
+                break;
+            }
+            if (!guard().claim(ProtectDailyQuota.SCOPE_ANIMAL, s)) {
+                continue;
+            }
             int projectId = Integer.parseInt(s);
             ExchangeableTree exchangeableTree = queryTreeForExchange(projectId);
-            while (exchangeableTree.canExchange) {
+            // 单项目 30 次硬上限：canExchange 长期为 true 时不再每 300ms 无限循环
+            while (exchangeableTree.canExchange && !ProtectEcologyRequestGate.isStopped()
+                    && guard().tryAttempt("ANIMAL:" + s, 30)) {
                 String projectName = exchangeableTree.projectName;
-                if (!exchangeTree(projectId, projectName)) {
+                boolean ok = exchangeTree(projectId, projectName);
+                recordOutcome(ok);
+                if (!ok) {
                     break;
                 }
                 exchangeableTree = queryTreeForExchange(projectId);
-                TimeUtil.sleep(300);
+                ProtectEcologyRequestGate.pause(300L);
             }
         }
     }
@@ -683,6 +820,9 @@ public class ProtectEcology extends ModelTask {
                 return;
             }
             for (int i = 0; i < treeItems.length(); i++) {
+                if (ProtectEcologyRequestGate.isStopped()) {
+                    break;
+                }
                 JSONObject jo = treeItems.getJSONObject(i);
                 jo = jo.getJSONObject("extendInfo");
                 String activityName = jo.optString("activityName");
@@ -828,6 +968,9 @@ public class ProtectEcology extends ModelTask {
                     return;
                 }
                 for (int i = 0; i < treeItems.length(); i++) {
+                    if (ProtectEcologyRequestGate.isStopped()) {
+                        break;
+                    }
                     JSONObject jo = treeItems.getJSONObject(i);
                     String itemId = jo.getString("itemId");
                     String itemName = jo.getString("itemName");
@@ -837,7 +980,14 @@ public class ProtectEcology extends ModelTask {
 
                         if(certCountForAlias>=protectReserveNum)
                         {continue;}
-                        while (certCountForAlias<protectReserveNum) {
+                        String id = String.valueOf(projectId);
+                        // 与 protectReserve 同轮去重：同一 projectId 只推进一次
+                        if (!guard().claim(ProtectDailyQuota.SCOPE_RESERVE, id)) {
+                            continue;
+                        }
+                        while (certCountForAlias<protectReserveNum
+                                && !ProtectEcologyRequestGate.isStopped()
+                                && guard().tryAttempt("RESERVE:" + id, Math.max(1, protectReserveNum))) {
                             ExchangeableTree exchangeableTree = queryTreeForExchange(projectId);
                             if (!exchangeableTree.canExchange) {
                                 break;
@@ -845,11 +995,13 @@ public class ProtectEcology extends ModelTask {
                             String projectName = exchangeableTree.projectName;
                             certCountForAlias = certCountForAlias + 1;
                             Log.forest("生态保护🏕️申请[" + projectName + "]#第" + certCountForAlias + "次");
-                            if (!exchangeTree(projectId, projectName)) {
+                            boolean ok = exchangeTree(projectId, projectName);
+                            recordOutcome(ok);
+                            if (!ok) {
                                 break;
                             }
-                            Status.exchangeReserveToday(projectId);
-                            TimeUtil.sleep(300);
+                            quota().record(ProtectDailyQuota.SCOPE_RESERVE, id, System.currentTimeMillis());
+                            ProtectEcologyRequestGate.pause(300L);
                         }
                     }
                 }
@@ -870,6 +1022,9 @@ public class ProtectEcology extends ModelTask {
                     return;
                 }
                 for (int i = 0; i < cultivationList.length(); i++) {
+                    if (ProtectEcologyRequestGate.isStopped()) {
+                        break;
+                    }
                     JSONObject jo = cultivationList.getJSONObject(i);
                     if (!Objects.equals("AVAILABLE", jo.getString("applyAction"))) {
                         continue;
@@ -881,9 +1036,18 @@ public class ProtectEcology extends ModelTask {
                     if (energy > 1000) {
                         continue;
                     }
-                    while (protectBeachNum > certNum && queryCultivationDetail(cultivationCode, projectCode)) {
+                    if (!guard().claim(ProtectDailyQuota.SCOPE_BEACH, cultivationCode)) {
+                        continue;
+                    }
+                    while (protectBeachNum > certNum && !ProtectEcologyRequestGate.isStopped()
+                            && guard().tryAttempt("BEACH:" + cultivationCode, Math.max(1, protectBeachNum))) {
+                        boolean ok = queryCultivationDetail(cultivationCode, projectCode);
+                        recordOutcome(ok);
+                        if (!ok) {
+                            break;
+                        }
                         certNum++;
-                        TimeUtil.sleep(300);
+                        ProtectEcologyRequestGate.pause(300L);
                     }
                 }
             }
@@ -902,6 +1066,9 @@ public class ProtectEcology extends ModelTask {
                 return;
             }
             for (int i = 0; i < cultivationList.length(); i++) {
+                if (ProtectEcologyRequestGate.isStopped()) {
+                    break;
+                }
                 JSONObject jo = cultivationList.getJSONObject(i);
                 if (!Objects.equals("AVAILABLE", jo.getString("applyAction"))) {
                     continue;
@@ -913,9 +1080,18 @@ public class ProtectEcology extends ModelTask {
                 if (count == null) {
                     continue;
                 }
-                while (count > certNum && queryCultivationDetail(cultivationCode, projectCode)) {
+                if (!guard().claim(ProtectDailyQuota.SCOPE_BEACH, cultivationCode)) {
+                    continue;
+                }
+                while (count > certNum && !ProtectEcologyRequestGate.isStopped()
+                        && guard().tryAttempt("BEACH:" + cultivationCode, Math.max(1, count))) {
+                    boolean ok = queryCultivationDetail(cultivationCode, projectCode);
+                    recordOutcome(ok);
+                    if (!ok) {
+                        break;
+                    }
                     certNum++;
-                    TimeUtil.sleep(300);
+                    ProtectEcologyRequestGate.pause(300L);
                 }
             }
         }

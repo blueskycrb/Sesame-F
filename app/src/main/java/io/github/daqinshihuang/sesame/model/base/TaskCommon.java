@@ -203,18 +203,13 @@ public class TaskCommon {
         }
         forestRestricted = true;
         forestRestrictTip = resultDesc;
-        StringBuilder msg = new StringBuilder("蚂蚁森林已被封禁🚫");
+        // 记录页只留一句结论：模块名 + 状态图标 + 剩余天数；
+        // 服务器原文、跳过范围与重测说明都属于过程信息，不再往记录里堆。
+        StringBuilder msg = new StringBuilder("蚂蚁森林⛔已被封禁");
         Matcher days = FOREST_RESTRICT_DAYS.matcher(resultDesc);
         if (days.find()) {
-            msg.append("，还剩约").append(days.group(1)).append("天");
+            msg.append("（还剩约").append(days.group(1)).append("天）");
         }
-        Matcher unban = FOREST_RESTRICT_UNBAN.matcher(resultDesc);
-        if (unban.find()) {
-            msg.append("，预计").append(unban.group(1)).append("前后解封");
-        }
-        msg.append("（服务器提示：").append(resultDesc).append("）");
-        msg.append("；仅本轮跳过收能量、偷能量、蹲点收取、好友浇水、返水，其余森林任务照常执行");
-        msg.append("；每轮都会重新检测，解封后当轮即恢复收能量");
         Log.forest(msg.toString());
     }
 

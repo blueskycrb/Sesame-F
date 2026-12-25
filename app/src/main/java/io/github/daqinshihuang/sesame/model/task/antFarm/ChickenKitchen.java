@@ -20,7 +20,6 @@ import java.util.Map;
 import java.util.Set;
 
 import io.github.daqinshihuang.sesame.data.modelFieldExt.SelectModelField;
-import io.github.daqinshihuang.sesame.hook.ApplicationHook;
 import io.github.daqinshihuang.sesame.model.task.antGame.TaskAlternative;
 import io.github.daqinshihuang.sesame.model.normal.base.BaseModel;
 import io.github.daqinshihuang.sesame.util.Log;
@@ -106,7 +105,7 @@ public class ChickenKitchen {
                 return false;
             }
             Log.farm("小鸡厨房👨🏻‍🍳制作面包[" + res.optInt("snackCount", breadCount) + "]片#消耗饲料[" + (breadCount * costFood) + "g]");
-            TimeUtil.sleep(RandomUtil.delay());
+            FarmRequestGate.pause(RandomUtil.delay());
             return true;
         } catch (Throwable t) {
             Log.i(TAG, "makeSnackByFeed err:" + t.getMessage());
@@ -215,12 +214,15 @@ public class ChickenKitchen {
             int cookTimesAllowed = jo.getInt("cookTimesAllowed");
             if (cookTimesAllowed > 0) {
                 for (int i = 0; i < cookTimesAllowed; i++) {
+                    if (FarmRequestGate.isStopped()) {
+                        break;
+                    }
                     jo = new JSONObject(AntFarmRpcCall.cook(userId));
                     if (MessageUtil.checkMemo(TAG, jo)) {
                         JSONObject cuisineVO = jo.getJSONObject("cuisineVO");
                         Log.farm("小鸡厨房👨🏻‍🍳制作[" + cuisineVO.getString("name") + "]");
                     }
-                    TimeUtil.sleep(RandomUtil.delay());
+                    FarmRequestGate.pause(RandomUtil.delay());
                 }
             }
         } catch (Throwable t) {
@@ -269,6 +271,9 @@ public class ChickenKitchen {
             String name = cuisine.getString("name");
             int count = cuisine.getInt("count");
             for (int j = 0; j < count; j++) {
+                if (FarmRequestGate.isStopped()) {
+                    break;
+                }
                 JSONObject jo = new JSONObject(AntFarmRpcCall.useFarmFood(cookbookId, cuisineId));
                 if (!MessageUtil.checkMemo(TAG, jo)) {
                     return false;
@@ -300,6 +305,9 @@ public class ChickenKitchen {
             Set<String> usedCombos = null;
             // 循环到服务端 canCook=false，手动做过的次数会自动跳过
             for (int cooked = 0; cooked < AI_KITCHEN_MAX_COOK_TIMES; cooked++) {
+                if (FarmRequestGate.isStopped()) {
+                    break;
+                }
                 JSONObject jo = new JSONObject(AntFarmRpcCall.enterAiKitchen());
                 if (!MessageUtil.checkMemo(TAG, jo)) {
                     return;
@@ -453,7 +461,7 @@ public class ChickenKitchen {
                 }
                 String unlockTip = firstUnlock ? "#首次解锁新菜" : "";
                 Log.farm("小鸡大厨👨🏻‍🍳制作[" + jo.optString("dishName") + "]#厨神分+" + jo.optInt("chefScoreDelta") + unlockTip);
-                TimeUtil.sleep(RandomUtil.delay());
+                FarmRequestGate.pause(RandomUtil.delay());
             }
         } catch (Throwable t) {
             Log.i(TAG, "chickenChefCook err:");
@@ -473,6 +481,9 @@ public class ChickenKitchen {
                 return dishes;
             }
             for (int i = 0; i < dishList.length(); i++) {
+                if (FarmRequestGate.isStopped()) {
+                    break;
+                }
                 JSONObject dish = dishList.optJSONObject(i);
                 if (dish == null || dish.optInt("cookCount") <= 0) {
                     continue;
@@ -499,7 +510,7 @@ public class ChickenKitchen {
                 if (ids.size() == AI_KITCHEN_INGREDIENT_COUNT) {
                     dishes.add(new AiKitchenDish(ids, dish.optInt("highestScore")));
                 }
-                TimeUtil.sleep(RandomUtil.delay());
+                FarmRequestGate.pause(RandomUtil.delay());
             }
             Log.record("小鸡大厨👨🏻‍🍳风味手帐菜品" + dishes.size() + "道");
             return dishes;
@@ -799,6 +810,9 @@ public class ChickenKitchen {
             }
             JSONArray ja = jo.getJSONArray("farmTaskList");
             for (int i = 0; i < ja.length(); i++) {
+                if (FarmRequestGate.isStopped()) {
+                    break;
+                }
                 jo = ja.getJSONObject(i);
                 String title = jo.optString("title");
                 String taskId = jo.optString("taskId");
@@ -838,6 +852,9 @@ public class ChickenKitchen {
                                         // 伪申报循环：与 handleGameTask 入口处的 hasExecuteQuota 共用同一份配额（原 listTitle），
                                         // 由 maxGameTaskSubmitPerDay 统一限制，不再单独计数
                                         for (int j = 0, n = TaskAlternative.rightsTimesToDo(finalRightsTimes, finalRightsTimesLimit); j < n; j++) {
+                                            if (FarmRequestGate.isStopped()) {
+                                                break;
+                                            }
                                             JSONObject pseudoJo;
                                             try {
                                                 pseudoJo = new JSONObject(doFarmTaskPseudo(bizKey, AntFarmRpcCall.AI_KITCHEN_TASK_SCENE));
@@ -852,7 +869,7 @@ public class ChickenKitchen {
                                                 break;
                                             }
                                             Log.farm("小鸡大厨🧾申报[" + title + "]");
-                                            TimeUtil.sleep(1000);
+                                            FarmRequestGate.pause(1000);
                                             chickenChefTaskAward(finalJo, title, taskType);
                                         }
                                     }
@@ -870,6 +887,9 @@ public class ChickenKitchen {
                     int rightsTimes = jo.optInt("rightsTimes");
                     int remaining = TaskAlternative.rightsTimesToDo(rightsTimes, rightsTimesLimit);
                     for (int j = 0; j < remaining; j++) {
+                        if (FarmRequestGate.isStopped()) {
+                            break;
+                        }
                         String outBizNo = userId + System.currentTimeMillis();
                         JSONObject finishJo = new JSONObject(AntFarmRpcCall.finishTaskantfarm(bizKey, outBizNo, taskType, userId));
                         MessageUtil.checkResultCodeAndMarkTaskBlackList("AntFarmChickenChefTaskList", title, finishJo);
@@ -878,7 +898,7 @@ public class ChickenKitchen {
                         }
                         Log.farm("小鸡大厨🧾完成[" + title + "]"
                                 + TaskAlternative.rightsProgressText(rightsTimes, rightsTimesLimit, j));
-                        TimeUtil.sleep(1000);
+                        FarmRequestGate.pause(1000);
                         chickenChefTaskAward(jo, title, taskType);
                     }
                 }
@@ -896,7 +916,7 @@ public class ChickenKitchen {
             if (MessageUtil.checkResultCode(TAG, jo)) {
                 Log.farm("小鸡大厨🎖️领取[" + title + "]奖励");
             }
-            TimeUtil.sleep(1000);
+            FarmRequestGate.pause(1000);
         } catch (Throwable t) {
             Log.i(TAG, "chickenChefTaskAward err:");
             Log.printStackTrace(TAG, t);
@@ -948,6 +968,9 @@ public class ChickenKitchen {
                 return;
             }
             for (int i = 0; i < giftList.size(); i++) {
+                if (FarmRequestGate.isStopped()) {
+                    break;
+                }
                 String receiverId = friendList.get(i % friendList.size());
                 JSONObject ingredient = giftList.get(i);
                 JSONObject jo = new JSONObject(AntFarmRpcCall.shareAiKitchenIngredient(ingredient.optString("ingredientId"), receiverId, seasonId));
@@ -955,7 +978,7 @@ public class ChickenKitchen {
                     break;
                 }
                 Log.farm("小鸡大厨👨🏻‍🍳赠送[" + UserIdMap.getMaskName(receiverId) + "]食材[" + ingredient.optString("ingredientName") + "]");
-                TimeUtil.sleep(1000);
+                FarmRequestGate.pause(1000);
             }
         } catch (Throwable t) {
             Log.i(TAG, "chickenChefShareIngredient err:");
@@ -968,7 +991,7 @@ public class ChickenKitchen {
      */
     private static String doFarmTaskPseudo(String bizKey, String taskSceneCode) {
         String args = "[{\"bizKey\":\"" + bizKey + "\",\"requestType\":\"RPC\",\"sceneCode\":\"ANTFARM\",\"source\":\"H5\",\"taskSceneCode\":\"" + taskSceneCode + "\",\"version\":\"" + AntFarmRpcCall.VERSION + "\"}]";
-        return ApplicationHook.requestString("com.alipay.antfarm.doFarmTask", args);
+        return AntFarmRpcCall.call("com.alipay.antfarm.doFarmTask", args, bizKey);
     }
 
     /* ===== 任务列表初始化 ===== */

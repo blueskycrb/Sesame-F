@@ -47,9 +47,12 @@ public class AccountSwitchTimesModelField extends ListModelField.ListJoinCommaTo
     }
 
     @Override
-    public void applyGlobalValue(Object value) {
-        AccountSwitchConfig.setAccountSwitchScheduleTimes(splitTimes(value));
-        this.value = new ArrayList<>(AccountSwitchConfig.getAccountSwitchScheduleTimes());
+    public boolean applyGlobalValue(Object value) {
+        boolean saved = AccountSwitchConfig.setAccountSwitchScheduleTimes(splitTimes(value));
+        if (saved) {
+            this.value = new ArrayList<>(AccountSwitchConfig.getAccountSwitchScheduleTimes());
+        }
+        return saved;
     }
 
     /** 把逗号分隔的时间文本或列表拆成时间点数组 */

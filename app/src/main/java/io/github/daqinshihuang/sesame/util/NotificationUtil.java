@@ -4,11 +4,12 @@ import android.annotation.SuppressLint;
 import android.app.*;
 import android.content.Context;
 import android.content.Intent;
-import android.graphics.BitmapFactory;
+import android.media.AudioAttributes;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.Settings;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -23,6 +24,9 @@ public class NotificationUtil {
     private static final int NOTIFICATION_ID = 9901;
     private static final String NOTIFICATION_TAG = "io.github.daqinshihuang.sesame.f";
     private static final String CHANNEL_ID = "io.github.daqinshihuang.sesame.ANTFOREST_NOTIFY_CHANNEL";
+    /** 秒杀成功使用独立渠道，铃声、震动与常驻通知互不影响 */
+    private static final String SEC_KILL_CHANNEL_ID = "io.github.daqinshihuang.sesame.MEMBER_SECKILL_SUCCESS_CHANNEL";
+    private static final int SEC_KILL_NOTIFICATION_ID = 9902;
     /**
      * 独立通知分组：同源模块（芝麻粒-Xu/GR/M 等）都挂在「支付宝」这个宿主 package 下，
      * 部分 ROM（澎湃/MIUI）会把同一应用的多条无分组通知自动折叠成一个带角标的堆叠卡片。
@@ -109,6 +113,8 @@ public class NotificationUtil {
             it.setData(Uri.parse("alipays://platformapi/startapp?appId="));
             PendingIntent pi = PendingIntent.getActivity(context, 0, it,
                     PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+            // 提前创建渠道，用户在第一次抢到前就能到系统设置里调整铃声和震动
+            createMemberSecKillSuccessChannel(mNotifyManager);
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 NotificationChannel notificationChannel = new NotificationChannel(CHANNEL_ID, "芝麻粒-F 常驻通知",
                         NotificationManager.IMPORTANCE_LOW);
@@ -124,8 +130,7 @@ public class NotificationUtil {
                 builder.setCategory(Notification.CATEGORY_NAVIGATION);
             }
             builder
-                    .setSmallIcon(android.R.drawable.sym_def_app_icon)
-                    .setLargeIcon(BitmapFactory.decodeResource(context.getResources(), android.R.drawable.sym_def_app_icon))
+                    .setSmallIcon(android.R.drawable.stat_notify_sync)
                     .setAutoCancel(false)
                     .setContentIntent(pi)
                     // 独立分组 + 非摘要：避免被 ROM 与其它同源模块的通知自动折叠成一条堆叠卡片
@@ -195,6 +200,25 @@ public class NotificationUtil {
             watchdogHandler.removeCallbacks(startupWatchdog);
         } catch (Throwable ignored) {
         }
+    }
+
+    /**
+     * 创建会员秒杀成功渠道。系统只在首次创建时采用这些默认值，
+     * 之后重复调用不会覆盖用户自行修改的铃声、震动等设置。
+     */
+    private static void createMemberSecKillSuccessChannel(NotificationManager manager) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || manager == null) {
+            return;
+        }
+        NotificationChannel channel = new NotificationChannel(SEC_KILL_CHANNEL_ID,
+                "芝麻粒-F 秒杀成功", NotificationManager.IMPORTANCE_HIGH);
+        channel.setDescription("会员积分秒杀成功与待支付提醒");
+        channel.enableLights(true);
+        channel.enableVibration(true);
+        channel.setShowBadge(true);
+        channel.setSound(Settings.System.DEFAULT_NOTIFICATION_URI,
+                new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_NOTIFICATION).build());
+        manager.createNotificationChannel(channel);
     }
 
     public static void stop() {
@@ -433,6 +457,60 @@ public class NotificationUtil {
             } else {
                 manager.notify(NOTIFICATION_TAG, NOTIFICATION_ID, builder.build());
             }
+        } catch (Exception e) {
+            Log.printStackTrace(e);
+        }
+    }
+
+    /**
+     * 发送会员秒杀成功通知。通知挂在支付宝宿主下，但使用独立高优先级渠道，
+     * 不复用常驻通知的低重要性渠道，也不改变常驻通知正文。
+     */
+    @SuppressLint("NotificationPermission")
+    public static void notifyMemberSecKillSuccess(String content) {
+        try {
+            Context notifyContext = context;
+            if (notifyContext == null) {
+                notifyContext = io.github.daqinshihuang.sesame.hook.ApplicationHook.getContext();
+            }
+            if (notifyContext == null) {
+                Log.i("NotificationUtil", "秒杀成功通知缺少宿主上下文，已跳过");
+                return;
+            }
+            NotificationManager manager = mNotifyManager;
+            if (manager == null) {
+                manager = (NotificationManager) notifyContext.getSystemService(Context.NOTIFICATION_SERVICE);
+            }
+            if (manager == null) {
+                Log.i("NotificationUtil", "取不到通知服务，秒杀成功通知已跳过");
+                return;
+            }
+            createMemberSecKillSuccessChannel(manager);
+            Intent it = new Intent(Intent.ACTION_VIEW);
+            it.setData(Uri.parse("alipays://platformapi/startapp?appId="));
+            PendingIntent pi = PendingIntent.getActivity(notifyContext, SEC_KILL_NOTIFICATION_ID, it,
+                    PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+            Notification.Builder alertBuilder;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                alertBuilder = new Notification.Builder(notifyContext, SEC_KILL_CHANNEL_ID);
+            } else {
+                alertBuilder = new Notification.Builder(notifyContext)
+                        .setPriority(Notification.PRIORITY_HIGH)
+                        .setDefaults(Notification.DEFAULT_ALL);
+            }
+            alertBuilder.setSmallIcon(android.R.drawable.stat_notify_sync)
+                    .setContentTitle("会员秒杀成功")
+                    .setContentText(content)
+                    .setStyle(new Notification.BigTextStyle().bigText(content))
+                    .setContentIntent(pi)
+                    .setAutoCancel(true)
+                    .setCategory(Notification.CATEGORY_REMINDER)
+                    .setWhen(System.currentTimeMillis())
+                    .setShowWhen(true)
+                    .setGroup(NOTIFICATION_GROUP + ".MEMBER_SECKILL")
+                    .setGroupSummary(false);
+            manager.notify(NOTIFICATION_TAG + ".member.seckill", SEC_KILL_NOTIFICATION_ID,
+                    alertBuilder.build());
         } catch (Exception e) {
             Log.printStackTrace(e);
         }

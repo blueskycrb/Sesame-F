@@ -3,6 +3,8 @@ package io.github.daqinshihuang.sesame.util;
 import org.json.JSONObject;
 import org.json.JSONArray;
 
+import android.os.Looper;
+
 import java.text.SimpleDateFormat;
 import java.util.ArrayDeque;
 import java.util.Arrays;
@@ -16,6 +18,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 import io.github.daqinshihuang.sesame.data.RuntimeInfo;
+import io.github.daqinshihuang.sesame.util.idMap.UserIdMap;
 
 /**
  * 服务端限制闸：把「1009 限流/验证、系统繁忙、400000040 不支持 rpc」从逐次重试改成按类别降频。
@@ -28,11 +31,12 @@ import io.github.daqinshihuang.sesame.data.RuntimeInfo;
  *   <li>验证类（请进行验证 / 风险 / 访问被拒绝）：全局限停 30 分钟，下一个 RPC 入口直接结束本轮；
  *       验证弹窗留给用户手动完成，冷却期间不再自动过验证。</li>
  *   <li>限流类（人气太旺 / 请稍后再试）：单次只停止重试；5 分钟内累计 3 次即全局限停 10 分钟。</li>
- *   <li>繁忙类（系统繁忙 / 102 / 服务器正在开小差）：接口级 30 分钟内只记一条日志，不做内部重试。</li>
+ *   <li>繁忙类（系统繁忙 / 102 / 服务器正在开小差）：按账号与 requestType 冷却 10 分钟，不做内部重试。</li>
  *   <li>不支持 rpc（400000040）：接口级 12 小时内只记一条日志，不做内部重试。</li>
  * </ul>
  *
- * <p>限停状态写入 runtimeInfo.json，进程重启后仍然有效。
+ * <p>验证、限流与不支持 RPC 状态写入 runtimeInfo.json，进程重启后仍然有效；
+ * 102 只是按账号隔离的短时内存冷却，重启即清除。</p>
  */
 public final class ServerGuard {
 
@@ -60,8 +64,14 @@ public final class ServerGuard {
     /** 接口级冷却：命中一次就停这个接口，其他接口照常，避免整轮任务被一个接口拖停 */
     private static final long THROTTLE_COOLDOWN_MS = 5 * 60_000L;
     private static final long THROTTLE_COOLDOWN_MAX_MS = 120 * 60_000L;
-    private static final long BUSY_COOLDOWN_MS = 30 * 60_000L;
+    private static final long BUSY_COOLDOWN_MS = 10 * 60_000L;
     private static final long UNSUPPORTED_COOLDOWN_MS = 12 * 3600_000L;
+    /**
+     * 请求里没有 source 时（无法按「接口 + 调用方」细分）的 400000040 冷却。
+     * <p>日志里 AntOrchard 的切场景就是这种形态：以前 scope 为 null 时只做分类、不冷却，
+     * 同一接口被反复重试（两分钟内二十多次），既浪费请求也在抬高风控概率。
+     */
+    private static final long UNSUPPORTED_UNSCOPED_COOLDOWN_MS = 2 * 3600_000L;
     /** 验证态连续命中逐级翻倍，封顶 4 小时（验证只能人工过，重试只会继续被拦） */
     private static final long VERIFY_COOLDOWN_MAX_MS = 4 * 3600_000L;
     /** error 48 / 当前网络不可用：只停该接口 1 分钟，不参与升级，避免真断网被当成风控 */
@@ -74,6 +84,10 @@ public final class ServerGuard {
     private static final int BODY_MAX_LEN = 4096;
     /** 400000040 冷却键里的「接口与调用方」分隔符；只用于拼接，不参与接口名 */
     private static final String SCOPE_MARK = "#scope#";
+    /** 102 按账号隔离，避免一个账号的偶发繁忙连坐全部账号 */
+    private static final String USER_MARK = "#uid#";
+    /** 仅加入返回给调用方的回放副本，不写入缓存原应答 */
+    private static final String REPLAY_FIELD = "serverGuardReplay";
 
     /**
      * 收取主链路：全局限停期间照样放行。
@@ -89,7 +103,7 @@ public final class ServerGuard {
 
     private static final long VERIFY_LOG_GAP_MS = 30 * 60_000L;
     private static final long THROTTLE_LOG_GAP_MS = 10 * 60_000L;
-    private static final long BUSY_LOG_GAP_MS = 30 * 60_000L;
+    private static final long BUSY_LOG_GAP_MS = 10 * 60_000L;
     private static final long UNSUPPORTED_LOG_GAP_MS = 12 * 3600_000L;
     private static final long NETWORK_LOG_GAP_MS = 10 * 60_000L;
     private static final long BLOCK_LOG_GAP_MS = 10 * 60_000L;
@@ -129,6 +143,13 @@ public final class ServerGuard {
         if ("400000040".equals(code)) {
             return Kind.UNSUPPORTED;
         }
+        // 可预期业务结果先出队：这类应答的文案常带「服务器开小差…请稍后再试」（如保护地节点错位、
+        // 农场小队未激活 TEAM_NOT_ACTIVATED），语义是「当前状态做不了」而非限流；不排除的话连发 3 次
+        // 就会命中 THROTTLE 成串判定、把整轮任务暂停 10 分钟（实机日志 23:27:34 即由此触发）。
+        // 直接复用 MessageUtil 的常态判定，避免两处各维护一份码表、新增码时漏改一边
+        if (MessageUtil.isExpectedBusinessResult(jo)) {
+            return Kind.NONE;
+        }
         // 成功应答里也可能出现「风险测评」「验证码」等字样，只有失败应答才参与风控分类
         boolean failed = !jo.optBoolean("success", false) && !jo.optBoolean("isSuccess", false)
                 && !"SUCCESS".equals(jo.optString("memo")) && !"SUCCESS".equals(jo.optString("resultCode"));
@@ -155,7 +176,8 @@ public final class ServerGuard {
             return Kind.NETWORK;
         }
         if (jo.optInt("error", 0) == 1009 || "1009".equals(code) || "1009".equals(resultCode)
-                || text.contains("人气太旺") || text.contains("请稍后再试")) {
+                || text.contains("人气太旺") || text.contains("请稍后再试")
+                || text.contains("操作存在异常") || text.contains("近期操作异常")) {
             return Kind.THROTTLE;
         }
         return Kind.NONE;
@@ -196,6 +218,8 @@ public final class ServerGuard {
      */
     public static void onResponse(String method, String requestData, JSONObject jo) {
         Kind kind = classify(jo);
+        // 把分类结果同步给公共节流器：限流/繁忙等失败翻倍退避，恢复正常即复位
+        ThrottleFeedback.onRiskControl(method, kind);
         if (kind == Kind.NONE) {
             if (isSuccess(jo)) {
                 // 探测请求成功：验证已解除，立刻恢复任务，不用等人
@@ -205,7 +229,7 @@ public final class ServerGuard {
                     NotificationUtil.updateStatusText("验证已解除，任务继续");
                 }
                 // 接口恢复：清掉它的冷却与连击，下次再失败从基础时长重新算
-                clearInterface(method);
+                clearInterface(method, requestData);
             }
             return;
         }
@@ -254,21 +278,28 @@ public final class ServerGuard {
                 }
                 break;
             }
-            case BUSY:
-                coolInterface(name, now + BUSY_COOLDOWN_MS, body);
-                if (shouldLog("busy:" + name, BUSY_LOG_GAP_MS)) {
-                    Log.record("🌧️系统繁忙：" + name + "（接口冷却 " + BUSY_COOLDOWN_MS / 60_000
-                            + " 分钟，期间不再请求）");
+            case BUSY: {
+                String key = busyKey(name, requestData);
+                coolInterface(key, now + BUSY_COOLDOWN_MS, body);
+                if (shouldLog("busy:" + key, BUSY_LOG_GAP_MS)) {
+                    Log.record("🌧️系统繁忙：" + pretty(key) + "（接口冷却 "
+                            + BUSY_COOLDOWN_MS / 60_000 + " 分钟，仅当前账号与调用类型）");
                 }
                 break;
+            }
             case UNSUPPORTED: {
                 String scope = unsupportedScope(name, requestData);
                 if (scope != null) {
                     coolInterface(scope, now + UNSUPPORTED_COOLDOWN_MS, body);
+                } else {
+                    // 没有 source 就无法细分调用方，退化成接口级 2 小时冷却；
+                    // 不冷却的话同一接口会在同一轮里被反复重试，日志与请求量都会爆掉。
+                    coolInterface(name, now + UNSUPPORTED_UNSCOPED_COOLDOWN_MS, body);
                 }
                 if (shouldLog("unsupported:" + name, UNSUPPORTED_LOG_GAP_MS)) {
                     Log.record("🚫不支持 rpc 调用：" + name
-                            + (scope == null ? "（未识别调用方，仅跳过重试）"
+                            + (scope == null
+                            ? "（调用方未标识，2 小时内不再请求）"
                             : "（" + scopeLabel(scope) + " 调用方，12 小时内不再请求）"));
                 }
                 break;
@@ -320,6 +351,15 @@ public final class ServerGuard {
         if (suspendKind == Kind.VERIFY && allowVerifyProbe()) {
             return;
         }
+        // 限停的调用方本应是任务线程：任务线程不接这个异常最多死一条线程，
+        // 而主线程一旦抛出会直接把宿主进程带走，用户看到的就是「支付宝闪退」。
+        // 主线程只记录并放行，避免把限停变成崩溃。
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            if (shouldLogRisk("suspendMainThread")) {
+                Log.record("⏸限停期间主线程发起 RPC，已放行以避免宿主崩溃：" + name);
+            }
+            return;
+        }
         throw new TaskCancelledException(suspendTip() + "，跳过 " + name);
     }
 
@@ -360,13 +400,80 @@ public final class ServerGuard {
                     + ((until - now) / 60_000L + 1) + " 分钟，本次不发请求）");
         }
         String body = INTERFACE_BODY.get(key);
-        return body == null || body.isEmpty() ? defaultBody(until - now) : body;
+        return replayBody(body == null || body.isEmpty()
+                ? defaultBody(classify(INTERFACE_BODY.get(key))) : body);
+    }
+
+    /**
+     * 当前仍在冷却的接口快照，供「今日概览」展示。
+     * <p>只读：不改冷却状态、不再写盘；按剩余时间升序，最多返回 20 条。
+     */
+    public static java.util.List<Cooldown> cooldownSnapshot() {
+        loadPersistedInterfaces();
+        long now = System.currentTimeMillis();
+        java.util.List<Cooldown> list = new java.util.ArrayList<>();
+        for (Map.Entry<String, Long> entry : INTERFACE_UNTIL.entrySet()) {
+            Long until = entry.getValue();
+            if (until == null || until <= now) {
+                continue;
+            }
+            // 旧版全局 102 已不再参与拦截，也不在概览里伪装成仍生效的冷却。
+            if (!entry.getKey().contains(USER_MARK)
+                    && classify(INTERFACE_BODY.get(entry.getKey())) == Kind.BUSY) {
+                continue;
+            }
+            list.add(new Cooldown(pretty(entry.getKey()), until));
+        }
+        list.sort((a, b) -> Long.compare(a.until, b.until));
+        if (list.size() > 20) {
+            return new java.util.ArrayList<>(list.subList(0, 20));
+        }
+        return list;
+    }
+
+    /** 一条接口冷却记录：展示名 + 到期时间戳 */
+    public static final class Cooldown {
+        public final String name;
+        public final long until;
+
+        Cooldown(String name, long until) {
+            this.name = name;
+            this.until = until;
+        }
+    }
+
+    /**
+     * 102 冷却键：接口 + 当前账号 + requestType。
+     * 庄园饲料领奖是 NORMAL，抽抽乐领次数是 RPC，两者互不阻塞。
+     */
+    static String busyKey(String method, String requestData) {
+        String uid = UserIdMap.getCurrentUid();
+        if (uid == null || uid.trim().isEmpty()) {
+            uid = "unknown";
+        }
+        String requestType = "default";
+        try {
+            JSONObject first = requestData == null ? null : new JSONArray(requestData).optJSONObject(0);
+            if (first != null && !first.optString("requestType", "").trim().isEmpty()) {
+                requestType = first.optString("requestType").trim().toUpperCase(Locale.ROOT);
+            }
+        } catch (Throwable ignored) {
+        }
+        return method + USER_MARK + uid + SCOPE_MARK + requestType;
     }
 
     private static String activeKey(String name, String requestData, long now) {
-        Long until = INTERFACE_UNTIL.get(name);
+        String busyKey = busyKey(name, requestData);
+        Long until = INTERFACE_UNTIL.get(busyKey);
         if (until != null && until > now) {
-            return name;
+            return busyKey;
+        }
+        until = INTERFACE_UNTIL.get(name);
+        if (until != null && until > now) {
+            // 旧版 102 是不带账号的全局键；升级后不再让它连坐其它账号。
+            if (classify(INTERFACE_BODY.get(name)) != Kind.BUSY) {
+                return name;
+            }
         }
         String scope = unsupportedScope(name, requestData);
         if (scope != null) {
@@ -379,17 +486,30 @@ public final class ServerGuard {
     }
 
     /** 没缓存到原应答时的同类最小应答，保证调用方仍走既有的失败分支。 */
-    private static String defaultBody(long remainMs) {
-        if (remainMs <= 2 * 60_000L) {
-            return "{\"success\":false,\"error\":48,\"errorMessage\":\"当前网络不可用，请稍后重试\"}";
+    private static String defaultBody(Kind kind) {
+        switch (kind) {
+            case BUSY:
+                return "{\"success\":false,\"resultCode\":\"102\",\"memo\":\"系统繁忙，请稍后再试\"}";
+            case UNSUPPORTED:
+                return "{\"success\":false,\"code\":\"400000040\",\"desc\":\"不支持rpc调用\"}";
+            case NETWORK:
+                return "{\"success\":false,\"error\":48,\"errorMessage\":\"当前网络不可用，请稍后重试\"}";
+            default:
+                return "{\"success\":false,\"error\":1009,\"errorMessage\":\"人气太旺啦，请稍后再试\"}";
         }
-        if (remainMs > 6 * 3600_000L) {
-            return "{\"success\":false,\"code\":\"400000040\",\"desc\":\"不支持rpc调用\"}";
+    }
+
+    /** 调用方可用此标记识别“本地冷却回放”，不得把它当成一次新的服务端失败。 */
+    public static boolean isReplay(JSONObject response) {
+        return response != null && response.optBoolean(REPLAY_FIELD, false);
+    }
+
+    static String replayBody(String body) {
+        try {
+            return new JSONObject(body).put(REPLAY_FIELD, true).toString();
+        } catch (Throwable t) {
+            return body;
         }
-        if (remainMs > 20 * 60_000L) {
-            return "{\"success\":false,\"resultCode\":\"102\",\"memo\":\"系统繁忙，请稍后再试\"}";
-        }
-        return "{\"success\":false,\"error\":1009,\"errorMessage\":\"人气太旺啦，请稍后再试\"}";
     }
 
     /** 把回放应答解析成对象；解析失败返回 null，不影响回放字符串本身。 */
@@ -427,7 +547,20 @@ public final class ServerGuard {
     }
 
     private static String pretty(String key) {
-        return key.replace(SCOPE_MARK, " / ");
+        String display = key;
+        int userAt = key.indexOf(USER_MARK);
+        if (userAt >= 0) {
+            int uidStart = userAt + USER_MARK.length();
+            int scopeAt = key.indexOf(SCOPE_MARK, uidStart);
+            String uid = key.substring(uidStart, scopeAt >= 0 ? scopeAt : key.length());
+            String label = UserIdMap.getMaskName(uid);
+            if (label == null || label.isEmpty()) {
+                label = uid.length() > 4 ? "账号" + uid.substring(uid.length() - 4) : uid;
+            }
+            display = key.substring(0, userAt) + USER_MARK + label
+                    + (scopeAt >= 0 ? key.substring(scopeAt) : "");
+        }
+        return display.replace(USER_MARK, " / ").replace(SCOPE_MARK, " / ");
     }
 
     /** 设置接口冷却；只延长、不缩短。 */
@@ -440,7 +573,7 @@ public final class ServerGuard {
             }
             INTERFACE_UNTIL.put(name, until);
             INTERFACE_BODY.put(name, body == null || body.length() > BODY_MAX_LEN
-                    ? defaultBody(until - System.currentTimeMillis()) : body);
+                    ? defaultBody(classify(body)) : body);
             pruneInterfaces();
             persistInterfaces();
         }
@@ -479,11 +612,57 @@ public final class ServerGuard {
         return Math.min(value, max);
     }
 
-    /** 接口恢复：清掉冷却、缓存应答与连击计数。 */
-    private static void clearInterface(String method) {
+    /** 手动清空所有接口级冷却；不动全局风控限停，也不清除任务黑名单。 */
+    public static int clearAllInterfaceCooldowns() {
+        loadPersistedInterfaces();
+        int count;
+        synchronized (ServerGuard.class) {
+            long now = System.currentTimeMillis();
+            count = 0;
+            for (Long until : INTERFACE_UNTIL.values()) {
+                if (until != null && until > now) {
+                    count++;
+                }
+            }
+            INTERFACE_UNTIL.clear();
+            INTERFACE_BODY.clear();
+            INTERFACE_STREAK.clear();
+            VERIFY_KEYS.clear();
+            synchronized (LAST_LOG) {
+                LAST_LOG.clear();
+            }
+            persistInterfaces();
+        }
+        Log.record("🧹已手动清除接口冷却，共 " + count + " 条；全局风控限停保持不变");
+        return count;
+    }
+
+    /** 网络恢复后解除该接口的短冷却，确保紧接着的重试真正发到宿主，而不是回放 error 48。 */
+    public static void clearNetworkCooldown(String method) {
+        loadPersistedInterfaces();
         String name = normalize(method);
         synchronized (ServerGuard.class) {
+            if (classify(INTERFACE_BODY.get(name)) != Kind.NETWORK) {
+                return;
+            }
             boolean changed = INTERFACE_UNTIL.remove(name) != null;
+            changed = INTERFACE_BODY.remove(name) != null || changed;
+            changed = INTERFACE_STREAK.remove(name) != null || changed;
+            if (changed) {
+                persistInterfaces();
+            }
+        }
+    }
+
+    /** 接口恢复：清掉当前账号/调用类型的 102，以及该接口其它冷却与连击计数。 */
+    private static void clearInterface(String method, String requestData) {
+        String name = normalize(method);
+        synchronized (ServerGuard.class) {
+            String accountBusyKey = busyKey(name, requestData);
+            boolean changed = INTERFACE_UNTIL.remove(accountBusyKey) != null;
+            changed = INTERFACE_BODY.remove(accountBusyKey) != null || changed;
+            changed = INTERFACE_STREAK.remove(accountBusyKey) != null || changed;
+            changed = INTERFACE_UNTIL.remove(name) != null || changed;
             changed = INTERFACE_BODY.remove(name) != null || changed;
             changed = INTERFACE_STREAK.remove(name) != null || changed;
             for (Iterator<Map.Entry<String, Long>> it = INTERFACE_UNTIL.entrySet().iterator(); it.hasNext(); ) {
@@ -588,11 +767,16 @@ public final class ServerGuard {
             JSONObject jo = new JSONObject();
             JSONObject bodies = new JSONObject();
             for (Map.Entry<String, Long> entry : INTERFACE_UNTIL.entrySet()) {
+                String key = entry.getKey();
+                String body = INTERFACE_BODY.get(key);
+                // 102 是短时抖动，只留内存；同时不再把旧版全局 102 写回持久化文件。
+                if (classify(body) == Kind.BUSY) {
+                    continue;
+                }
                 if (entry.getValue() != null && entry.getValue() > now) {
-                    jo.put(entry.getKey(), entry.getValue());
-                    String body = INTERFACE_BODY.get(entry.getKey());
+                    jo.put(key, entry.getValue());
                     if (body != null && !body.isEmpty()) {
-                        bodies.put(entry.getKey(), body);
+                        bodies.put(key, body);
                     }
                 }
             }
@@ -678,6 +862,12 @@ public final class ServerGuard {
         return suspendKind;
     }
 
+    /** 限停到期时间戳；未限停时可能已过期，展示前先用 {@link #isSuspended()} 判断 */
+    public static long suspendUntil() {
+        loadPersisted();
+        return suspendUntil;
+    }
+
     public static String suspendTip() {
         loadPersisted();
         long now = System.currentTimeMillis();
@@ -693,6 +883,32 @@ public final class ServerGuard {
     /** 风控提示去重：同一模块 30 分钟内只提示一次。 */
     public static boolean shouldLogRisk(String module) {
         return shouldLog("risk:" + (module == null ? "" : module), VERIFY_LOG_GAP_MS);
+    }
+
+    /** 账号级「访问被拒绝」的默认限停时长：这类拦截只能等风控冷却或换干净网络，继续请求只会加重风险 */
+    private static final long ACCOUNT_RESTRICT_SUSPEND_MS = 30 * 60_000L;
+
+    /**
+     * 账号级拒绝访问：「访问被拒绝」「设备可能存在风险」。
+     * <p>与滑块/拼图验证不同，这类提示是服务端直接拒绝，手动验证与自动验证都没有可通过的路径；
+     * 原先只靠接口级冷却，任务还会继续请求两分钟以上，这里改为全局限停一段时间。
+     * <p>按 {@link Kind#VERIFY} 记录：每 5 分钟放行一次探测，接口恢复后自动解除；
+     * 进程重启会清掉该状态，下次再遇到会重新判停。
+     */
+    public static void suspendForAccountRestriction(String tip) {
+        long until = System.currentTimeMillis() + ACCOUNT_RESTRICT_SUSPEND_MS;
+        if (!suspend(until, Kind.VERIFY)) {
+            // 已有更长的限停（或本次判定不更晚）就不重复提示
+            return;
+        }
+        if (shouldLogRisk("accountRestrict")) {
+            String text = "⛔账号级限制：支付宝提示[" + (tip == null || tip.isEmpty() ? "访问被拒绝" : tip)
+                    + "]，已暂停全部任务至 " + time(until)
+                    + "；请关闭代理/VPN 或切换网络后重试";
+            Log.record(text);
+            Log.other(text);
+        }
+        NotificationUtil.updateStatusText("支付宝拒绝访问，任务暂停至 " + time(until));
     }
 
     /** 设置限停窗口；只延长、不缩短。返回是否真的延长了。 */

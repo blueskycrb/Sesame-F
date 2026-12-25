@@ -6,6 +6,7 @@ import org.json.JSONObject;
 import io.github.daqinshihuang.sesame.util.FileUtil;
 import io.github.daqinshihuang.sesame.util.Log;
 import io.github.daqinshihuang.sesame.util.idMap.UserIdMap;
+import io.github.daqinshihuang.sesame.ui.settings.WriteResultPolicy;
 
 import java.util.Objects;
 
@@ -70,7 +71,9 @@ public class RuntimeInfo {
     }
 
     public synchronized void save() {
-        FileUtil.write2File(joAll.toString(), FileUtil.runtimeInfoFile(userId));
+        if (!WriteResultPolicy.isSaved(FileUtil.write2File(joAll.toString(), FileUtil.runtimeInfoFile(userId)))) {
+            Log.err(TAG, WriteResultPolicy.failedText("运行时信息"));
+        }
     }
 
     public synchronized Object get(RuntimeInfoKey key) throws JSONException {

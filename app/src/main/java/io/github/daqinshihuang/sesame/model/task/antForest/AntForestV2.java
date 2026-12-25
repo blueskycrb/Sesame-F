@@ -21,8 +21,10 @@ import io.github.daqinshihuang.sesame.data.ModelGroup;
 import io.github.daqinshihuang.sesame.data.RuntimeInfo;
 import io.github.daqinshihuang.sesame.data.modelFieldExt.BooleanModelField;
 import io.github.daqinshihuang.sesame.data.modelFieldExt.ChoiceModelField;
+import io.github.daqinshihuang.sesame.data.modelFieldExt.EmptyModelField;
 import io.github.daqinshihuang.sesame.data.modelFieldExt.IntegerModelField;
 import io.github.daqinshihuang.sesame.data.modelFieldExt.ListModelField;
+import io.github.daqinshihuang.sesame.data.modelFieldExt.RiskThrottleModelField;
 import io.github.daqinshihuang.sesame.data.modelFieldExt.SelectAndCountModelField;
 import io.github.daqinshihuang.sesame.data.modelFieldExt.SelectModelField;
 import io.github.daqinshihuang.sesame.data.modelFieldExt.StringModelField;
@@ -50,6 +52,7 @@ import io.github.daqinshihuang.sesame.util.Statistics;
 import io.github.daqinshihuang.sesame.util.Status;
 import io.github.daqinshihuang.sesame.util.StringUtil;
 import io.github.daqinshihuang.sesame.util.TimeUtil;
+import io.github.daqinshihuang.sesame.util.TodayLedger;
 import io.github.daqinshihuang.sesame.util.idMap.UserIdMap;
 import lombok.Getter;
 
@@ -166,7 +169,6 @@ public class AntForestV2 extends ModelTask {
     private BooleanModelField youthPrivilegeTask;
     private BooleanModelField youthPrivilegeDraw;
     SelectModelField ecoLifeOptions;
-    private BooleanModelField readForest;
 
     static int totalCollected = 0;
     static int totalHelpCollected = 0;
@@ -218,23 +220,41 @@ public class AntForestV2 extends ModelTask {
     ChoiceModelField robExpandCardPlanMode;      // 翻倍卡 | 使用方案
     IntegerModelField robExpandCardMaxRouteDays; // 翻倍卡 | 路线最多天数
     SelectAndCountModelField robExpandCardLimits; // 翻倍卡 | 每日次数与各倍率天数上限
-    BooleanModelField fetchEnergyDynamic;        // 获取能量动态(写 energy 明细日志)
+    private BooleanModelField forestThrottleManual;    // 风控降速 | 手动结束风控
+    private BooleanModelField fetchEnergyDynamic;        // 获取能量动态(写 energy 明细日志)
     private BooleanModelField NORMALForestHuntHelp;
     private BooleanModelField ACTIVITYForestHuntHelp;
 
     private BooleanModelField energyPvp;
+    private BooleanModelField pvpQuiz;
 
     @Override
     public ModelFields getFields() {
         ModelFields modelFields = new ModelFields();
         modelFields.addField(collectEnergy = new BooleanModelField("collectEnergy", "收集能量", false));
+        // 风控降速按账号落盘：命中自动升档、无命中自然衰减，这是默认的自动状态。
+        // 只有打开「手动结束风控」后，下面才会展开降档面板，避免误点把保护机制关掉。
+        modelFields.addField(forestThrottleManual = new BooleanModelField("forestThrottleManual",
+                "风控降速", false)
+                .setDescription("关闭即默认自动状态：命中风控自动升档，10 分钟无命中降一级，30 分钟干净回满速；打开后才能手动结束风控。"));
+        modelFields.addField(new RiskThrottleModelField("forestThrottleEnd", "结束风控",
+                () -> ForestCollectThrottle.level(UserIdMap.getCurrentUid()),
+                target -> ForestCollectThrottle.setLevel(UserIdMap.getCurrentUid(), target),
+                UserIdMap::getCurrentUid)
+                .setDependsOn("forestThrottleManual")
+                .setDescription("使用说明：展开后选择要降到的档位，只能往下降——当前 L3 可填 0、1、2，当前 L2 可填 0、1，当前 L1 只能填 0；L0 表示满速、无需操作。"
+                        + "档位含义：L0 满速；L1 间隔×1.5、批量上限 3、重试 1 次；L2 间隔×2.5、批量 2、不再重试并跳过剩余好友；L3 停止本轮收能量并冷却 12 分钟。"
+                        + "降到 L0 即恢复满速；调整后若再次命中风控，仍会自动升档。"));
         modelFields.addField(teamPriority = new BooleanModelField("teamPriority", "组队收集能量优先", false));
         modelFields.addField(dontCollectList = new SelectModelField("dontCollectList", "不收取能量列表", new LinkedHashSet<>(), AlipayUser::getList));
         modelFields.addField(batchRobEnergy = new BooleanModelField("batchRobEnergy", "一键收取", false));
-        modelFields.addField(CollectSelfEnergyType = new ChoiceModelField("CollectSelfEnergyType", "收单个能量球 | " + "方式", CollectSelfType.ALL, CollectSelfType.nickNames));
-        modelFields.addField(CollectSelfEnergyThreshold = new IntegerModelField("CollectSelfEnergyThreshold", "收单个能量球阈值(0不限制)", 0, 0, 10000));
-        modelFields.addField(pkEnergy = new BooleanModelField("pkEnergy", "Pk榜收取 | 开关", false));
-        modelFields.addField(energyPvp = new BooleanModelField("energyPvp", "1V1能量挑战 | 开关", false));
+        modelFields.addField(CollectSelfEnergyType = new ChoiceModelField("CollectSelfEnergyType", "收能量球 | 方式", CollectSelfType.ALL, CollectSelfType.nickNames));
+        modelFields.addField(CollectSelfEnergyThreshold = new IntegerModelField("CollectSelfEnergyThreshold", "收能量球 | 阈值(0不限)", 0, 0, 10000));
+        modelFields.addField(pkEnergy = new BooleanModelField("pkEnergy", "Pk榜收取", false));
+        modelFields.addField(energyPvp = new BooleanModelField("energyPvp", "1V1能量挑战", false));
+        modelFields.addField(pvpQuiz = new BooleanModelField("pvpQuiz", "1V1能量补给站 | 每日竞猜", true)
+                .setDependsOn("energyPvp")
+                .setDescription("在1V1能量补给站浇水若干克能量答一题换奖品；题目优先由「AI答」自定义AI作答，未配置接口地址/令牌等时自动改用百度搜索答案"));
         modelFields.addField(collectWateringBubble = new BooleanModelField("collectWateringBubble", "收取金球", false));
         modelFields.addField(wateredFriendList = new SelectAndCountModelField("wateredFriendList", "统计 | 应被好友浇水", new LinkedHashMap<>(), AlipayUser::getList, "请填写被浇水次数(用于核对金球)", 1, 3));
         modelFields.addField(collectRobExpandEnergyEnable = new BooleanModelField("collectRobExpandEnergyEnable", "倍卡额外能量", true));
@@ -249,14 +269,14 @@ public class AntForestV2 extends ModelTask {
         modelFields.addField(retryInterval = new IntegerModelField("retryInterval", "重试间隔(毫秒)", 1000, 0, 10000));
         AntForestGame.addGameCenterFields(modelFields);
         modelFields.addField(CollectBombEnergyLimit = new IntegerModelField("CollectBombEnergyLimit", "单个炸弹能量大于该值收取", 0, 0, 100000));
-        modelFields.addField(continuousUseCardOptions = new SelectAndCountModelField("continuousUseCardOptions", "连续兑换使用道具卡片", new LinkedHashMap<>(), CustomOption::getContinuousUseCardOptions, "请填写使用次数(每日,0不限)"));
-        modelFields.addField(autoUseShieldCard = new BooleanModelField("autoUseShieldCard", "自动续用保护罩", false));
-        modelFields.addField(continuousUseShieldHour = new IntegerModelField("continuousUseShieldHour", "自动续用保护罩(小时)", 24, 1, 168).setDependsOn("autoUseShieldCard"));
-        modelFields.addField(smartUseRobExpandCard = new BooleanModelField("smartUseRobExpandCard", "翻倍卡 | 智能使用(新规则)", false));
+        modelFields.addField(continuousUseCardOptions = new SelectAndCountModelField("continuousUseCardOptions", "连续兑换道具卡", new LinkedHashMap<>(), CustomOption::getContinuousUseCardOptions, "请填写使用次数(每日,0不限)"));
+        modelFields.addField(autoUseShieldCard = new BooleanModelField("autoUseShieldCard", "保护罩 | 自动续用", false));
+        modelFields.addField(continuousUseShieldHour = new IntegerModelField("continuousUseShieldHour", "保护罩 | 续用时长(小时)", 24, 1, 168).setDependsOn("autoUseShieldCard"));
+        modelFields.addField(smartUseRobExpandCard = new BooleanModelField("smartUseRobExpandCard", "翻倍卡 | 智能使用", false));
         modelFields.addField(robExpandCardPlanMode = new ChoiceModelField("robExpandCardPlanMode", "翻倍卡 | 使用方案", MultiplierCardPlanner.MODE_LONGEST, new String[]{"仅最后一张2倍", "每天2倍收尾", "最长时长"}).setDependsOn("smartUseRobExpandCard"));
         modelFields.addField(robExpandCardMaxRouteDays = new IntegerModelField("robExpandCardMaxRouteDays", "翻倍卡 | 路线最多天数(0=不限)", 0, 0, 9999).setDependsOn("smartUseRobExpandCard"));
         modelFields.addField(robExpandCardLimits = new SelectAndCountModelField("robExpandCardLimits", "翻倍卡 | 限制", AntForestProp.defaultRobExpandCardLimits(), CustomOption::getRobExpandCardLimitOptions, "每日次数或天数上限，0=使用默认值", 0, 9999).setDependsOn("smartUseRobExpandCard"));
-        // 能量动态：按天写 energy.yyyy-MM-dd.log 明细，供首页统计与钉钉侧对账读取
+        // 能量动态：按天写 energy.yyyy-MM-dd.log 明细，供首页统计读取
         modelFields.addField(fetchEnergyDynamic = new BooleanModelField("fetchEnergyDynamic", "获取能量动态(写明细日志)", true));
         //modelFields.addField(doubleClickType = new ChoiceModelField("doubleClickType", "双击卡 | " + "自动使用", UsePropType.CLOSE, UsePropType.nickNames));
         //modelFields.addField(doubleCountLimit = new IntegerModelField("doubleCountLimit", "双击卡 | " + "使用次数", 6));
@@ -287,23 +307,25 @@ public class AntForestV2 extends ModelTask {
         modelFields.addField(greenLife = new BooleanModelField("greenLife", "森林集市", false));
         modelFields.addField(marketBrowseTask = new BooleanModelField("marketBrowseTask", "绿植浏览", false));
         modelFields.addField(greenRent = new BooleanModelField("greenRent", "绿色租赁", false));
-        modelFields.addField(readForest = new BooleanModelField("readForest", "无纸阅读", false));
         modelFields.addField(youthPrivilegeGroup = new BooleanModelField("youthPrivilegeGroup", "青春特权", false));
         modelFields.addField(youthPrivilege = new BooleanModelField("youthPrivilege", "青春特权 | 森林道具", false).setDependsOn("youthPrivilegeGroup"));
-        modelFields.addField(youthPrivilegeSignIn = new BooleanModelField("youthPrivilegeSignIn", "青春特权 | 签到青春豆", false).setDependsOn("youthPrivilegeGroup"));
-        modelFields.addField(youthPrivilegeTask = new BooleanModelField("youthPrivilegeTask", "青春特权 | 青春任务", false).setDependsOn("youthPrivilegeGroup"));
-        modelFields.addField(youthPrivilegeDraw = new BooleanModelField("youthPrivilegeDraw", "青春特权 | 青春豆十连抽", false).setDependsOn("youthPrivilegeGroup"));
+        modelFields.addField(youthPrivilegeSignIn = new BooleanModelField("youthPrivilegeSignIn", "青春特权 | 签到", false).setDependsOn("youthPrivilegeGroup"));
+        modelFields.addField(youthPrivilegeTask = new BooleanModelField("youthPrivilegeTask", "青春特权 | 任务", false).setDependsOn("youthPrivilegeGroup"));
+        modelFields.addField(youthPrivilegeDraw = new BooleanModelField("youthPrivilegeDraw", "青春特权 | 十连抽", false).setDependsOn("youthPrivilegeGroup"));
         modelFields.addField(ecoLife = new BooleanModelField("ecoLife", "绿色行动 | 开启", false));
         modelFields.addField(ecoLifeOptions = new SelectModelField("ecoLifeOptions", "绿色行动 | 选项", new LinkedHashSet<>(), CustomOption::getEcoLifeOptions, "光盘行动需要先手动完成一次").setDependsOn("ecoLife"));
         AntForestTeam.addFields(modelFields);
         modelFields.addField(ForestHunt = new BooleanModelField("ForestHunt", "森林寻宝", false));
-        modelFields.addField(AutoAntForestHuntTaskList = new BooleanModelField("AutoAntForestHuntTaskList", "抽抽乐任务 | 自动黑名单", true).setDependsOn("ForestHunt"));
-        modelFields.addField(AntForestHuntTaskList = new SelectModelField("AntForestHuntTaskList", "抽抽乐任务 | 黑名单列表", new LinkedHashSet<>(), AlipayAntForestHuntTaskList::getList).setDependsOn("AutoAntForestHuntTaskList"));
-        modelFields.addField(ForestHuntDraw = new BooleanModelField("ForestHuntDraw", "森林寻宝抽奖", false).setDependsOn("ForestHunt"));
-        modelFields.addField(ForestHuntHelp = new BooleanModelField("ForestHuntHelp", "森林寻宝助力", false).setDependsOn("ForestHunt"));
-        modelFields.addField(NORMALForestHuntHelp = new BooleanModelField("NORMALForestHuntHelp", "普通场景强制助力" + "(助力任务不在列表中时使用，如果日志显示失效请关闭)", false).setDependsOn("ForestHunt"));
-        modelFields.addField(ACTIVITYForestHuntHelp = new BooleanModelField("ACTIVITYForestHuntHelp", "活动场景强制助力" + "(同上)", false).setDependsOn("ForestHunt"));
-        modelFields.addField(ForestHuntHelpList = new SelectModelField("ForestHuntHelpList", "点击配置寻宝助力列表" + "(填写shareId中开头的22-24位字符在\"4O7FEYDgn\"前的)", new LinkedHashSet<>(), AlipayForestHunt::getList).setDependsOn("ForestHunt"));
+        modelFields.addField(AutoAntForestHuntTaskList = new BooleanModelField("AutoAntForestHuntTaskList", "森林寻宝 | 自动拉黑", true).setDependsOn("ForestHunt"));
+        modelFields.addField(AntForestHuntTaskList = new SelectModelField("AntForestHuntTaskList", "森林寻宝 | 黑名单列表", new LinkedHashSet<>(), AlipayAntForestHuntTaskList::getList).setDependsOn("AutoAntForestHuntTaskList"));
+        modelFields.addField(ForestHuntDraw = new BooleanModelField("ForestHuntDraw", "森林寻宝 | 抽奖", false).setDependsOn("ForestHunt"));
+        modelFields.addField(ForestHuntHelp = new BooleanModelField("ForestHuntHelp", "森林寻宝 | 助力好友", false).setDependsOn("ForestHunt"));
+        modelFields.addField(NORMALForestHuntHelp = new BooleanModelField("NORMALForestHuntHelp", "森林寻宝 | 普通场景强制助力", false)
+                .setDescription("助力任务不在列表时使用；日志显示失效请关闭").setDependsOn("ForestHunt"));
+        modelFields.addField(ACTIVITYForestHuntHelp = new BooleanModelField("ACTIVITYForestHuntHelp", "森林寻宝 | 活动场景强制助力", false)
+                .setDescription("助力任务不在列表时使用；日志显示失效请关闭").setDependsOn("ForestHunt"));
+        modelFields.addField(ForestHuntHelpList = new SelectModelField("ForestHuntHelpList", "森林寻宝 | 助力好友列表", new LinkedHashSet<>(), AlipayForestHunt::getList,
+                "填 shareId 中 4O7FEYDgn 之前的 22-24 位字符").setDependsOn("ForestHunt"));
         AntForestDress.addFields(modelFields);
         return modelFields;
     }
@@ -345,11 +367,22 @@ public class AntForestV2 extends ModelTask {
         AntForestRpcCall.init();
     }
 
+    /** 步骤入口检查闸门是否已熔断；已熔断记录阶段并让本轮提前收尾（finally 仍执行收尾）。 */
+    private static boolean checkStopped(String stage) {
+        if (!ForestRequestGate.isStopped()) {
+            return false;
+        }
+        Log.record("蚂蚁森林⏹️[" + stage + "]请求已熔断提前结束：" + ForestRequestGate.stopDetail());
+        return true;
+    }
+
     @Override
     public void run() {
         // 组队优先：本次运行是否由本方法切到组队模式（结束时需切回个人）
         boolean prioritySwitchedToTeam = false;
         try {
+            // 每轮重置请求闸门（节拍/同 key 计数/熔断）并对齐当日预算
+            ForestRequestGate.beginRound();
             taskCount.set(0);
             selfId = UserIdMap.getCurrentUid();
             hasErrorWait = false;
@@ -372,10 +405,16 @@ public class AntForestV2 extends ModelTask {
             // 只收能量时段：森林只做收能量（自己+好友）与能量雨，其余森林任务全部跳过；
             // 组队切换、倍卡/校准等收能量必需的前置与收尾仍然执行。
             // 庄园/农场等其它模组此时整体暂停（各模块 check() 里由 IS_ENERGY_TIME 拦截）。
+            if (checkStopped("组队模式切换")) {
+                return;
+            }
             boolean energyOnly = TaskCommon.IS_ENERGY_TIME;
 
             if (!energyOnly && waterFriendEnergyFirst.getValue()) {
                 water.waterFriendEnergy();
+            }
+            if (checkStopped("先浇水")) {
+                return;
             }
 
             // 能量雨卡（前置额度，开关在模块内部判断；兑换能力由本类提供）
@@ -383,10 +422,16 @@ public class AntForestV2 extends ModelTask {
 
             // 收集能量雨（开关在模块内部判断）
             AntForestGame.runEnergyRain();
+            if (checkStopped("能量雨")) {
+                return;
+            }
 
             if (!energyOnly) {
                 if (ecoLife.getValue()) {
                     eco.ecoLife();
+                }
+                if (checkStopped("绿色行动")) {
+                    return;
                 }
 
                 if (youthPrivilegeGroup.getValue()) {
@@ -395,21 +440,30 @@ public class AntForestV2 extends ModelTask {
                         // 由 queryTaskList 内部按 vitalityTask::<firstTaskType> 逐任务标记
                         AntForestTask.queryVitalityYouthTaskList();
                     }
-                    // 青春特权其余能力按子开关分别执行（签到青春豆 / 青春任务 / 青春豆十连抽）
+                    // 青春特权其余能力按子开关分别执行（签到 / 任务 / 十连抽）
                     YouthPrivilege.runFromExtension(
                             Boolean.TRUE.equals(youthPrivilegeSignIn.getValue()),
                             Boolean.TRUE.equals(youthPrivilegeTask.getValue()),
                             Boolean.TRUE.equals(youthPrivilegeDraw.getValue()));
                 }
-                //连续兑换使用道具卡片
+                if (checkStopped("青春特权")) {
+                    return;
+                }
+                //连续兑换道具卡
                 prop.continuousUseCardOptions();
 
                 if (AntForestTask.isForestSignEnabled()) {
                     AntForestTask.vantiepSign();
                 }
+                if (checkStopped("道具连续使用")) {
+                    return;
+                }
             }
 
             JSONObject selfHomeObject = energy.collectSelfEnergy();
+            if (checkStopped("收取自己能量")) {
+                return;
+            }
             try {
                 // 封禁期间收能量已被拦截，不必再拉好友榜，省下一次无效请求
                 if (!TaskCommon.isForestRestricted()) {
@@ -423,6 +477,9 @@ public class AntForestV2 extends ModelTask {
                         List<String> idList = new ArrayList<>();
                         JSONArray totalDatas = friendsObject.getJSONArray("totalDatas");
                         while (pos < totalDatas.length()) {
+                            if (ForestRequestGate.isStopped()) {
+                                break;
+                            }
                             JSONObject friend = totalDatas.getJSONObject(pos);
                             idList.add(friend.getString("userId"));
                             pos++;
@@ -449,6 +506,9 @@ public class AntForestV2 extends ModelTask {
                 selfHomeObject = new JSONObject();
             }
 
+            if (checkStopped("收取好友能量")) {
+                return;
+            }
             if (!TaskCommon.IS_ENERGY_TIME) {
                 String whackMoleStatus = selfHomeObject.optString("whackMoleStatus");
                 if (Objects.equals("CAN_PLAY", whackMoleStatus) || Objects.equals("CAN_INITIATIVE_PLAY", whackMoleStatus) || Objects.equals("NEED_MORE_FRIENDS", whackMoleStatus)) {
@@ -456,6 +516,9 @@ public class AntForestV2 extends ModelTask {
                 }
                 boolean hasMore = false;
                 do {
+                    if (ForestRequestGate.isStopped()) {
+                        break;
+                    }
                     if (hasMore) {
                         hasMore = false;
                         // 主页查询失败(网络错误包)时 querySelfHome 返回 null:终止分页,
@@ -470,6 +533,9 @@ public class AntForestV2 extends ModelTask {
                         JSONArray wateringBubbles = selfHomeObject.has("wateringBubbles") ? selfHomeObject.getJSONArray("wateringBubbles") : new JSONArray();
                         if (wateringBubbles.length() > 0) {
                             for (int i = 0; i < wateringBubbles.length(); i++) {
+                                if (ForestRequestGate.isStopped()) {
+                                    break;
+                                }
                                 // 每颗金球单独计数：声明在循环外会复用上一次的值重复计入
                                 int collected = 0;
                                 JSONObject wateringBubble = wateringBubbles.getJSONObject(i);
@@ -481,6 +547,9 @@ public class AntForestV2 extends ModelTask {
                                         if (MessageUtil.checkResultCode("收取[我]的浇水金球", joEnergy)) {
                                             JSONArray bubbles = joEnergy.getJSONArray("bubbles");
                                             for (int j = 0; j < bubbles.length(); j++) {
+                                                if (ForestRequestGate.isStopped()) {
+                                                    break;
+                                                }
                                                 collected += bubbles.getJSONObject(j).getInt("collectedEnergy");
                                             }
 
@@ -488,6 +557,9 @@ public class AntForestV2 extends ModelTask {
                                                 //记录被浇水次数
                                                 Status.wateredFriendToday(wateringBubble.getString("userId"));
                                                 Statistics.addData(Statistics.DataType.WATEREDCOUNT, 1);
+                                                TodayLedger.actual("收取能量", collected, "g", "[" + friendShowName
+                                                        + "]浇水金球实收" + collected + "g，1个气泡");
+                                                TodayLedger.actual("收取气泡", 1, "个", null);
                                                 String msg = "收取金球🍯[" + friendShowName + "]的浇水[" + collected + "g]";
                                                 Log.forest(msg + "");
                                                 Toast.show(msg);
@@ -503,6 +575,11 @@ public class AntForestV2 extends ModelTask {
                                         JSONObject joEnergy = new JSONObject(AntForestRpcCall.collectRebornEnergy());
                                         if (MessageUtil.checkResultCode("收取[我]的复活金球", joEnergy)) {
                                             collected = joEnergy.getInt("energy");
+                                            if (collected > 0) {
+                                                TodayLedger.actual("收取能量", collected, "g", "复活金球实收"
+                                                        + collected + "g，1个气泡");
+                                                TodayLedger.actual("收取气泡", 1, "个", null);
+                                            }
                                             String msg = "收取金球🍯复活[" + collected + "g]";
                                             Log.forest(msg + "");
                                             Toast.show(msg);
@@ -516,9 +593,15 @@ public class AntForestV2 extends ModelTask {
                                         if (MessageUtil.checkResultCodeString("收取[" + friendShowName + "]的复活回赠金球", joEnergy)) {
                                             JSONArray bubbles = joEnergy.getJSONArray("bubbles");
                                             for (int j = 0; j < bubbles.length(); j++) {
+                                                if (ForestRequestGate.isStopped()) {
+                                                    break;
+                                                }
                                                 collected += bubbles.getJSONObject(j).getInt("collectedEnergy");
                                             }
                                             if (collected > 0) {
+                                                TodayLedger.actual("收取能量", collected, "g", "[" + friendShowName
+                                                        + "]复活回赠实收" + collected + "g，1个气泡");
+                                                TodayLedger.actual("收取气泡", 1, "个", null);
                                                 String msg = "收取金球🍯[" + friendShowName + "]复活回赠[" + collected + "g]";
                                                 Log.forest(msg + "");
                                                 Toast.show(msg);
@@ -531,7 +614,7 @@ public class AntForestV2 extends ModelTask {
                                         break;
                                     }
                                 }
-                                TimeUtil.sleep(1000L);
+                                ForestRequestGate.pause(1000L);
                             }
                             if (wateringBubbles.length() >= 20) {
                                 hasMore = true;
@@ -542,6 +625,9 @@ public class AntForestV2 extends ModelTask {
                         JSONArray givenProps = selfHomeObject.has("givenProps") ? selfHomeObject.getJSONArray("givenProps") : new JSONArray();
                         if (givenProps.length() > 0) {
                             for (int i = 0; i < givenProps.length(); i++) {
+                                if (ForestRequestGate.isStopped()) {
+                                    break;
+                                }
                                 JSONObject jo = givenProps.getJSONObject(i);
                                 String giveConfigId = jo.getString("giveConfigId");
                                 String giveId = jo.getString("giveId");
@@ -550,7 +636,7 @@ public class AntForestV2 extends ModelTask {
                                 if (MessageUtil.checkSuccess(TAG, jo)) {
                                     Log.forest("领取道具🎭[" + propName + "]");
                                 }
-                                TimeUtil.sleep(1000L);
+                                ForestRequestGate.pause(1000L);
                             }
                             if (givenProps.length() >= 20) {
                                 hasMore = true;
@@ -558,6 +644,9 @@ public class AntForestV2 extends ModelTask {
                         }
                     }
                 } while (hasMore);
+                if (checkStopped("首页金球与道具")) {
+                    return;
+                }
                 JSONArray usingUserProps;
                 if (selfHomeObject.has("usingUserPropsNew")) {
                     usingUserProps = selfHomeObject.getJSONArray("usingUserPropsNew");
@@ -567,6 +656,9 @@ public class AntForestV2 extends ModelTask {
                 boolean canConsumeAnimalProp = true;
                 if (usingUserProps.length() > 0) {
                     for (int i = 0; i < usingUserProps.length(); i++) {
+                        if (ForestRequestGate.isStopped()) {
+                            break;
+                        }
                         JSONObject jo = usingUserProps.getJSONObject(i);
                         if (!Objects.equals("animal", jo.optString("propGroup"))) {
                             continue;
@@ -585,7 +677,7 @@ public class AntForestV2 extends ModelTask {
                                 Log.forest("动物能量🦩派遣" + animalName + "收取能量[" + energy + "g]");
                                 Statistics.addData(Statistics.DataType.COLLECTED, energy);
                             }
-                            TimeUtil.sleep(500);
+                            ForestRequestGate.pause(500);
                             break;
                         }
                     }
@@ -598,9 +690,15 @@ public class AntForestV2 extends ModelTask {
                 }
 
                 water.waterFriendEnergy();
+                if (checkStopped("好友浇水")) {
+                    return;
+                }
 
                 if (pkEnergy.getValue()) {
                     energy.collectPkEnergy();
+                }
+                if (checkStopped("PK能量")) {
+                    return;
                 }
 
                 //初始任务列表
@@ -612,18 +710,30 @@ public class AntForestV2 extends ModelTask {
                 if (AntForestPatrol.isTaskListEnabled()) {
                     AntForestPatrol.syncTaskList();
                 }
+                if (checkStopped("任务黑名单与保护地任务")) {
+                    return;
+                }
 
                 // 组队合种浇水 + 真爱合种浇水
                 AntForestTeam.run(teamPriority.getValue());
+                if (checkStopped("合种浇水")) {
+                    return;
+                }
 
                 // 森林寻宝
                 if (ForestHunt.getValue()) {
                     ForestChouChouLe forestChouChouLe = new ForestChouChouLe();
                     forestChouChouLe.chouChouLe(ForestHuntDraw.getValue(), ForestHuntHelp.getValue(), ForestHuntHelpList.getValue(), NORMALForestHuntHelp.getValue(), ACTIVITYForestHuntHelp.getValue(), AntForestHuntTaskList.getValue());
                 }
+                if (checkStopped("森林寻宝")) {
+                    return;
+                }
 
                 // 巡护 / 新版保护地 / 动物伙伴
                 AntForestPatrol.run(canConsumeAnimalProp);
+                if (checkStopped("巡护与保护地")) {
+                    return;
+                }
                 if (expiredEnergy.getValue()) {
                     popupTask();
                 }
@@ -634,19 +744,31 @@ public class AntForestV2 extends ModelTask {
                 if (AntForestTask.isVitalityTaskEnabled()) {
                     AntForestTask.queryTaskList(water::canWaterFriend, water::waterFriendEnergy);
                 }
+                if (checkStopped("任务列表与领奖")) {
+                    return;
+                }
 
                 prop.giveProp();
                 if (vitalityExchangeBenefit.getValue()) {
                     vitalityExchangeBenefit();
                 }
+                if (checkStopped("道具领取与兑换")) {
+                    return;
+                }
                 /* 森林集市 */
                 if (greenLife.getValue()) {
                     AntForestGreenLife.greenLife();
+                }
+                if (checkStopped("森林集市")) {
+                    return;
                 }
 
                 // 绿植浏览（独立任务，与森林集市无关）
                 if (marketBrowseTask.getValue()) {
                     GreenPlantBrowse.run();
+                }
+                if (checkStopped("绿植浏览")) {
+                    return;
                 }
 
                 // 绿色租赁
@@ -656,6 +778,9 @@ public class AntForestV2 extends ModelTask {
                         Status.flagToday("Forest::greenRent");
                     }
                 }
+                if (checkStopped("绿色租赁")) {
+                    return;
+                }
 
                 if (medicalHealth.getValue()) {
                     // 医疗健康 绿色医疗 16g*6能量
@@ -663,28 +788,39 @@ public class AntForestV2 extends ModelTask {
                     // 医疗健康 电子小票 4g*10能量
                     energy.queryForestEnergy("BILL");
                 }
-
-                // 无纸阅读: 读免费书攒绿色能量
-                if (readForest.getValue()) {
-                    ReadForestTask.execute();
+                if (checkStopped("绿色医疗")) {
+                    return;
                 }
 
                 if (AntForestDress.isEnabled()) {
                     AntForestDress.run();
+                }
+                if (checkStopped("装扮保护")) {
+                    return;
                 }
 
                 AntForestGame.checkAndHandleWhackMole();
 
                 //森林乐园（开关在模块内部判断）
                 AntForestGame.runGameCenter(AntForestTask.getVitalityTaskBlackList());
+                if (checkStopped("打地鼠与乐园")) {
+                    return;
+                }
 
                 //1V1能量挑战
                 if (energyPvp.getValue()) {
                     if (AntForestPvp.updateUserConfigEnergyPvp()) {
                         AntForestPvp.queryPvpHomeInfo();
                         AntForestPvp.receivePvpRewards();
+                        AntForestPvp.matchPvpIfIdle();
+                        if (Boolean.TRUE.equals(pvpQuiz.getValue())) {
+                            AntForestPvp.pvpQuiz();
+                        }
                     }
 
+                }
+                if (checkStopped("1V1能量挑战")) {
+                    return;
                 }
                 energy.forestEnergyInfo();
             }
@@ -733,6 +869,7 @@ public class AntForestV2 extends ModelTask {
     /** 手动执行一次 6 秒拼手速；模式关闭时按上游语义回落到兼容模式。 */
     public void manualWhackMole(int games) {
         try {
+            ForestRequestGate.beginRound();
             AntForestGame.manualWhackMole(games);
             Log.record("手动任务🎮已触发森林打地鼠");
         } catch (Throwable t) {
@@ -743,6 +880,7 @@ public class AntForestV2 extends ModelTask {
     /** 手动执行一次能量雨，不强制兑换能量雨卡。 */
     public void manualEnergyRain() {
         try {
+            ForestRequestGate.beginRound();
             AntForestGame.manualEnergyRain();
             Log.record("手动任务🌧️已触发能量雨");
         } catch (Throwable t) {
@@ -776,6 +914,9 @@ public class AntForestV2 extends ModelTask {
             int scanned = 0;
             boolean reachedOlder = false;
             for (int page = 0; page < ENERGY_RECORD_MAX_PAGES; page++) {
+                if (ForestRequestGate.isStopped()) {
+                    break;
+                }
                 JSONObject jo = new JSONObject(AntForestRpcCall.pagingQueryEnergyRecord(nextId, ENERGY_RECORD_PAGE_SIZE));
                 // 响应层级随调用通道而异：内置抓包里明细挂在 resData 下，而模块 requestString
                 // 拿到的是解析后的业务体（recordVOList 直接平铺在顶层）。两处都取，避免漏解析。
@@ -793,6 +934,9 @@ public class AntForestV2 extends ModelTask {
                     break;
                 }
                 for (int i = 0; i < records.length(); i++) {
+                    if (ForestRequestGate.isStopped()) {
+                        break;
+                    }
                     JSONObject record = records.optJSONObject(i);
                     if (record == null) {
                         continue;
@@ -821,7 +965,7 @@ public class AntForestV2 extends ModelTask {
                     break;
                 }
                 nextId = next;
-                TimeUtil.sleep(300);
+                ForestRequestGate.pause(300);
             }
 
             // 一条都没扫到（接口改版/字段变动）时不能覆盖：否则会把已有统计冲成 0
@@ -849,11 +993,17 @@ public class AntForestV2 extends ModelTask {
             JSONArray forestSignVOList = resData.optJSONArray("forestSignVOList");
             if (forestSignVOList != null) {
                 for (int i = 0; i < forestSignVOList.length(); i++) {
+                    if (ForestRequestGate.isStopped()) {
+                        break;
+                    }
                     JSONObject forestSignVO = forestSignVOList.getJSONObject(i);
                     String signId = forestSignVO.getString("signId");
                     String currentSignKey = forestSignVO.getString("currentSignKey");
                     JSONArray signRecords = forestSignVO.getJSONArray("signRecords");
                     for (int j = 0; j < signRecords.length(); j++) {
+                        if (ForestRequestGate.isStopped()) {
+                            break;
+                        }
                         JSONObject signRecord = signRecords.getJSONObject(j);
                         String signKey = signRecord.getString("signKey");
                         if (signKey.equals(currentSignKey)) {
@@ -891,6 +1041,9 @@ public class AntForestV2 extends ModelTask {
             AntForestMall.getAllSkuInfo();
             Map<String, Integer> exchangeList = vitality_ExchangeBenefitList.getValue();
             for (Map.Entry<String, Integer> entry : exchangeList.entrySet()) {
+                if (ForestRequestGate.isStopped()) {
+                    break;
+                }
                 String skuId = entry.getKey();
                 Integer count = entry.getValue();
                 if (count == null || count < 0) {
@@ -905,7 +1058,10 @@ public class AntForestV2 extends ModelTask {
                 while (loopCount++ < count
                         && Status.canVitalityExchangeBenefitToday(skuId, count)
                         && AntForestMall.exchangeBenefit(skuId)) {
-                    TimeUtil.sleep(3000);
+                            if (ForestRequestGate.isStopped()) {
+                                break;
+                            }
+                    ForestRequestGate.pause(3000);
                 }
             }
         } catch (Throwable t) {

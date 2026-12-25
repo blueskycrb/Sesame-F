@@ -8,6 +8,7 @@ import io.github.daqinshihuang.sesame.data.modelFieldExt.AccountSwitchBooleanMod
 import io.github.daqinshihuang.sesame.data.modelFieldExt.AccountSwitchFinalAccountModelField;
 import io.github.daqinshihuang.sesame.data.modelFieldExt.AccountSwitchIntervalModelField;
 import io.github.daqinshihuang.sesame.data.modelFieldExt.AccountSwitchListModelField;
+import io.github.daqinshihuang.sesame.data.modelFieldExt.AccountSwitchLockWindowModelField;
 import io.github.daqinshihuang.sesame.data.modelFieldExt.AccountSwitchTimesModelField;
 import io.github.daqinshihuang.sesame.data.modelFieldExt.FeatureFlagBooleanModelField;
 
@@ -26,7 +27,7 @@ public final class AccountSwitchFields {
 
     @Getter
     private static final AccountSwitchBooleanModelField accountSwitchEnabled =
-            new AccountSwitchBooleanModelField("accountSwitchEnabled", "自动切换登录账号", false)
+            new AccountSwitchBooleanModelField("accountSwitchEnabled", "自动切号登录", false)
                     .setDescription("开启后按下面的顺序循环切换支付宝登录账号；账号列表在模块启动时自动读取");
 
     @Getter
@@ -39,14 +40,14 @@ public final class AccountSwitchFields {
     @Getter
     private static final AccountSwitchIntervalModelField accountSwitchRoundIntervalMinutes =
             new AccountSwitchIntervalModelField("accountSwitchRoundIntervalMinutes",
-                    "切号轮次间隔(分钟,0按执行间隔)", 0, 0, 24 * 60,
+                    "切号轮次间隔(分钟,0立即开始下一轮)", 0, 0, 24 * 60,
                     AccountSwitchIntervalModelField.KIND_ROUND)
-                    .setDescription("所有账号轮流执行完一整轮后，等待这么久才开始下一轮；0 表示按「执行间隔」计算（默认 50 分钟）");
+                    .setDescription("所有账号轮流执行完一整轮后，等待这么久才开始下一轮；0 表示上一轮完成后立即开始下一轮");
 
     @Getter
     private static final AccountSwitchListModelField accountSwitchAccounts =
-            new AccountSwitchListModelField("accountSwitchAccounts", "账号切换顺序列表", new ArrayList<>())
-                    .setDescription("点击进入可上下移动调整切号顺序");
+            new AccountSwitchListModelField("accountSwitchAccounts", "切号顺序列表", new ArrayList<>())
+                    .setDescription("点击进入后可长按拖动排序、左滑删除账号");
 
     @Getter
     private static final AccountSwitchFinalAccountModelField accountSwitchFinalAccountUid =
@@ -54,8 +55,14 @@ public final class AccountSwitchFields {
                     .setDescription("每一轮所有账号轮流执行完后切到该账号作为收尾，等待「切号轮次间隔」再开始下一轮；不选则按列表顺序循环");
 
     @Getter
+    private static final AccountSwitchLockWindowModelField accountSwitchLockWindow =
+            new AccountSwitchLockWindowModelField("accountSwitchLockWindow", "切号锁定时段(如2200-0600)", "")
+                    .setDescription("只在设定时段内切换账号，其余时间常态保持当前账号不动；"
+                            + "支持跨零点（如 2200-0600），留空表示全天都可切号");
+
+    @Getter
     private static final AccountSwitchTimesModelField accountSwitchScheduleTimes =
-            new AccountSwitchTimesModelField("accountSwitchScheduleTimes", "切换账号定时执行(如0800,2000)", new ArrayList<>())
+            new AccountSwitchTimesModelField("accountSwitchScheduleTimes", "切号定时执行(如0800,2000)", new ArrayList<>())
                     .setDescription("到点后立即终止当前账号任务，20 秒后切到常态保持账号，并把这一轮的所有账号依次执行完；支持 HH、HHmm、HHmmss，逗号分隔");
 
     @Getter
@@ -84,6 +91,7 @@ public final class AccountSwitchFields {
         modelFields.addField(accountSwitchRoundIntervalMinutes);
         modelFields.addField(accountSwitchAccounts);
         modelFields.addField(accountSwitchFinalAccountUid);
+        modelFields.addField(accountSwitchLockWindow);
         modelFields.addField(accountSwitchScheduleTimes);
         modelFields.addField(autoSlideCaptchaEnabled);
         modelFields.addField(unlockAccountLimitEnabled);

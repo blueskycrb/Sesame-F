@@ -13,17 +13,21 @@ import org.json.JSONObject;
 import io.github.daqinshihuang.sesame.data.Model;
 import io.github.daqinshihuang.sesame.data.task.ModelTask;
 import io.github.daqinshihuang.sesame.hook.ApplicationHook;
+import io.github.daqinshihuang.sesame.util.FileUtil;
 import io.github.daqinshihuang.sesame.util.Log;
 import io.github.daqinshihuang.sesame.util.MessageUtil;
+import io.github.daqinshihuang.sesame.util.NotificationUtil;
 import io.github.daqinshihuang.sesame.util.Status;
-import io.github.daqinshihuang.sesame.util.TimeUtil;
+import io.github.daqinshihuang.sesame.util.TodayLedger;
 import io.github.daqinshihuang.sesame.util.idMap.MemberBenefitIdMap;
 import io.github.daqinshihuang.sesame.util.idMap.UserIdMap;
+import io.github.daqinshihuang.sesame.ui.settings.WriteResultPolicy;
 
 import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
 
+import java.io.File;
 import java.net.URLEncoder;
 import java.util.ArrayList;
 import java.util.Calendar;
@@ -32,20 +36,271 @@ import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.function.Supplier;
 
 public class AntMemberExchange {
 
     private static final String TAG = AntMemberExchange.class.getSimpleName();
 
+    /** 单个秒杀商品每整点最多打几次（初始 + 瞬时重试 + 策略回退，按 15 档 offset 估算留余量）。 */
+    private static final int SECKILL_MAX_ATTEMPTS_PER_TARGET = 50;
+
+    /**
+     * 普通路径闸门：动态拉库、搜索、详情补全、积分查询与普通兑换共用，注入会员每日预算。
+     * <p>静态工具类被任务主轮 / 手动按钮 / 整点预热等多个入口调用，按「每次顶层调用一轮」重置，
+     * 跨入口不共享残留的熔断状态。
+     */
+    private static final MemberRequestGate GATE = new MemberRequestGate("memberExchange",
+            new MemberActionPacer(240, 350L, 250L, 5), new MemberLoopGuard(240, 12, 6, 5, 5),
+            BaseAntMember::consumeBudget);
+
+    /**
+     * 库存刷新线程闸门：每轮（约 10 秒一次）刷候选详情，独立于普通路径与秒杀枪，
+     * 避免刷新把普通拉库/兑换的轮内计数与熔断带偏。
+     */
+    private static final MemberRequestGate STOCK_GATE = new MemberRequestGate("memberExchangeStock",
+            new MemberActionPacer(40, 400L, 250L, 3), new MemberLoopGuard(40, 4, 4, 3, 3),
+            BaseAntMember::consumeBudget);
+
+    /**
+     * 整点秒杀枪闸门：毫秒级时序路径专用——节拍间隔/抖动为 0（{@code sleep()} 不等待），
+     * 仍受每日预算（exchange.seckill）、单品尝试上限与熔断约束；以整点为轮重置。
+     */
+    private static final MemberRequestGate SECKILL_GATE = new MemberRequestGate("memberExchangeSecKill",
+            new MemberActionPacer(400, 0L, 0L, 6), new MemberLoopGuard(400, 2, SECKILL_MAX_ATTEMPTS_PER_TARGET, 6, 5),
+            BaseAntMember::consumeBudget);
+    /** 秒杀闸门当前轮对应的「业务日#整点」；换 N 点或跨天才重置，同一整点的 15 档补枪共用一轮。 */
+    private static volatile String secKillRoundKey = "";
+    private static final Object SEC_KILL_ROUND_LOCK = new Object();
+
     private static final int LOWER_POINT = 0;
     private static final int UPPER_POINT = 99999999;
 
-    /** 整点首次尝试后，在 5 分钟窗口内补抢；每日成功标记会阻止重复兑换。 */
-    private static final long[] SEC_KILL_ATTEMPT_OFFSETS_MS = {
-            0L, 30_000L, 60_000L, 120_000L, 180_000L, 300_000L
+    /** 整点前预热提前量：把权益库、候选详情、积分余额都提前备好，到点只发兑换 RPC */
+    private static final long SEC_KILL_PREWARM_MS = 15_000L;
+    /**
+     * 到点后的密集连打：库存是「抢」出来的，不是等出来的。
+     * 首次尝试必须踩在整点上，随后按毫秒级补枪，而不是原来 30 秒一枪。
+     */
+    private static final long[] SEC_KILL_BURST_OFFSETS_MS = {
+            0L, 150L, 300L, 500L, 800L, 1_200L, 1_800L, 2_500L, 4_000L, 7_000L
     };
-    private static final long SEC_KILL_RETRY_WINDOW_MS =
-            SEC_KILL_ATTEMPT_OFFSETS_MS[SEC_KILL_ATTEMPT_OFFSETS_MS.length - 1];
+    /** 首枪并发件数：勾选靠前的几件同时发，省掉串行排队的那几百毫秒 */
+    private static final int SEC_KILL_FIRST_SHOT_PARALLEL = 5;
+    /** 密集连打之后再进入稀疏补抢，直到 5 分钟窗口结束 */
+    private static final long[] SEC_KILL_LATE_OFFSETS_MS = {
+            30_000L, 60_000L, 120_000L, 180_000L, 300_000L
+    };
+    private static final long SEC_KILL_RETRY_WINDOW_MS = 300_000L;
+
+    /** 预热产出的秒杀候选（按命中小时缓存在进程内，避免每次尝试重复查详情） */
+    private static final List<SecKillCandidate> secKillCandidates =
+            new java.util.concurrent.CopyOnWriteArrayList<>();
+    /** 当前正在刷新的目标整点；换整点或刷新线程退出后由下一次调度接手 */
+    private static volatile long stockRefreshTarget = 0L;
+    private static volatile boolean stockRefreshRunning = false;
+    private static int secKillCacheHour = -1;
+    /** 预热时读到的可用积分；-1 表示未知 */
+    private static int secKillPointBalance = -1;
+    /** 命中风控的目标小时：本轮不再发请求，避免越撞越死 */
+    private static int secKillRiskHour = -1;
+    /** 候选为空只提示一次，避免每 200 毫秒刷一行 */
+    private static boolean secKillEmptyLogged = false;
+    /**
+     * 混合支付商品最近一次调起收银台的时间：调起过就不再重复拉页面，
+     * 但也不当成「已兑换」，订单是否生成以支付宝兑换记录为准。
+     */
+    private static final java.util.Map<String, Long> mixedCheckoutOpened = new java.util.concurrent.ConcurrentHashMap<>();
+    /** 同一次收银台调起的静默窗口：30 分钟内不再重复拉起 */
+    private static final long MIXED_CHECKOUT_REOPEN_MS = 30 * 60_000L;
+    /**
+     * 本轮已确认「抢不到且重试无意义」的商品（已抢光 / 已下架 / 超出限购）。
+     * <p>整点后的十来次补枪如果还去撞这些商品，只会把 RPC 通道和首枪名额浪费掉，
+     * 所以命中这类结果后把 benefitId 记下来，本整点剩余尝试直接跳过。
+     */
+    private static final Set<String> secKillDeadIds =
+            java.util.Collections.synchronizedSet(new java.util.HashSet<String>());
+    /** 已确认无货商品对应的整点；换整点时清空，避免把上一轮的结论带到下一轮 */
+    private static volatile int secKillDeadHour = -1;
+    /**
+     * 本机时钟与服务端时钟的偏差（服务端 - 本机，毫秒）。
+     * <p>抢购是按服务端开抢时刻放库存的，手机时间快/慢 1 秒就整轮打空，所以到点前必须校准。
+     */
+    private static volatile long serverOffsetMs = 0L;
+    /** 校准是否拿到过服务端时间：没拿到时不做偏移，避免拿错字段乱移 */
+    private static volatile boolean serverOffsetKnown = false;
+    /** 校时结果的采样时刻：超过 TTL 视为过期，整点前重新采样，避免手机被 NTP 校正后仍用旧偏差 */
+    private static volatile long serverOffsetSyncedAt = 0L;
+    /**
+     * 秒杀状态落盘文件：只存「本整点无货商品」与校时结果。
+     * <p>宿主在整点前被杀、进程重建后，这两样原本都会丢，导致重复空打已下架商品与「未校时」整轮。
+     * <p>单独一个文件，不写进配置文件：配置会随云备份走，也不该被配置同步覆盖。
+     */
+    private static final String SEC_KILL_STATE_FILE = "member-seckill-state.txt";
+    /** 落盘状态是否已尝试读取（每次进程只读一次） */
+    private static volatile boolean secKillStateLoaded = false;
+
+    /* ==================== 请求闸门公共封装 ==================== */
+
+    /**
+     * 普通请求统一门控：先检查熔断 → 轮内尝试上限 → 每日预算，再发 RPC，解析后按结果分级登记，
+     * 最后按节拍等待。被任一门控拒绝返回 {@code null}，调用方按空响应处理。
+     *
+     * @param category    每日预算分类（{@link MemberActionBudget}）
+     * @param key         轮内尝试上限的 key；{@code null} 表示只计轮内总预算不设单品上限
+     * @param maxAttempts 本轮该 key 最大尝试次数（key 为 null 时忽略）
+     */
+    private static String rpc(String category, String key, int maxAttempts, Supplier<String> call) {
+        return rpc(category, key, maxAttempts, true, false, call);
+    }
+
+    /** 兑换类动作：单品无货 / 下架 / 超限只代表这一件商品，不能熔断整个模块，按动作结果映射登记。 */
+    private static String rpcItem(String category, String key, int maxAttempts, Supplier<String> call) {
+        return rpc(category, key, maxAttempts, true, true, call);
+    }
+
+    /** 时间敏感查询（整点补枪时补查积分等）：仍受预算与熔断约束，但请求后不等待节拍。 */
+    private static String rpcUrgent(String category, Supplier<String> call) {
+        return rpc(category, null, 0, false, false, call);
+    }
+
+    /** 库存刷新线程专用门控：每次刷新是一轮，刷候选详情（exchange.detail）。 */
+    private static String stockRpc(String key, int maxAttempts, Supplier<String> call) {
+        if (STOCK_GATE.isStopped()
+                || !STOCK_GATE.tryRequest(key, maxAttempts)
+                || !STOCK_GATE.consumeBudget(MemberActionBudget.CAT_EXCHANGE_DETAIL)) {
+            return null;
+        }
+        String raw = null;
+        try {
+            raw = call.get();
+        } catch (Throwable t) {
+            Log.err(TAG, "rpc[" + key + "] err:", t);
+            STOCK_GATE.record(MemberResultPolicy.Outcome.RETRYABLE);
+            STOCK_GATE.sleep();
+            return null;
+        }
+        STOCK_GATE.record(parse(raw));
+        STOCK_GATE.sleep();
+        return raw;
+    }
+
+    /**
+     * 秒杀枪专用门控：不等待节拍（0 间隔），只做熔断检查 / 单品尝试上限 / 每日预算；
+     * 发完按单品结果映射登记（无货/下架不熔断整轮，风控立即熔断本整点）。
+     */
+    private static JSONObject secKillRpc(SecKillCandidate candidate, String strategyType) {
+        if (SECKILL_GATE.isStopped()
+                || !SECKILL_GATE.tryRequest("shot:" + candidate.benefitId, SECKILL_MAX_ATTEMPTS_PER_TARGET)
+                || !SECKILL_GATE.consumeBudget(MemberActionBudget.CAT_EXCHANGE_SECKILL)) {
+            return null;
+        }
+        JSONObject jo = null;
+        try {
+            jo = parse(AntMemberRpcCall.exchangeMemberBenefit(
+                    candidate.benefitId, candidate.itemId, strategyType, candidate.yuan));
+        } catch (Throwable t) {
+            Log.err(TAG, "secKillExchange err:", t);
+        }
+        recordItemOutcome(SECKILL_GATE, jo);
+        return jo;
+    }
+
+    private static String rpc(String category, String key, int maxAttempts,
+                              boolean pace, boolean itemAction, Supplier<String> call) {
+        if (GATE.isStopped()) {
+            return null;
+        }
+        if (key == null) {
+            if (!GATE.tryRequest()) {
+                return null;
+            }
+        } else if (!GATE.tryRequest(key, maxAttempts)) {
+            return null;
+        }
+        if (!GATE.consumeBudget(category)) {
+            return null;
+        }
+        String raw = null;
+        try {
+            raw = call.get();
+        } catch (Throwable t) {
+            Log.err(TAG, "rpc[" + key + "] err:", t);
+            GATE.record(MemberResultPolicy.Outcome.RETRYABLE);
+            if (pace) {
+                GATE.sleep();
+            }
+            return null;
+        }
+        JSONObject jo = parse(raw);
+        if (itemAction) {
+            recordItemOutcome(GATE, jo);
+        } else {
+            GATE.record(jo);
+        }
+        if (pace) {
+            GATE.sleep();
+        }
+        return raw;
+    }
+
+    /**
+     * 兑换/秒杀类单品动作的结果登记：无货 / 下架 / 上限按「该商品已结束」处理（不记失败、
+     * 不熔断整轮），风控与繁忙照常熔断，瞬时失败计连续失败。
+     */
+    private static void recordItemOutcome(MemberRequestGate gate, JSONObject jo) {
+        if (jo == null) {
+            gate.record(MemberResultPolicy.Outcome.RETRYABLE);
+            return;
+        }
+        switch (MemberResultPolicy.classify(jo)) {
+            case SUCCESS:
+            case ALREADY_DONE:
+                gate.record(MemberResultPolicy.Outcome.SUCCESS);
+                break;
+            case RISK_CONTROL:
+                gate.record(MemberResultPolicy.Outcome.RISK_CONTROL);
+                break;
+            case SERVER_BUSY:
+                gate.record(MemberResultPolicy.Outcome.SERVER_BUSY);
+                break;
+            case QUOTA_LIMIT:
+            case TERMINAL:
+            case UNSUPPORTED:
+                gate.record(MemberResultPolicy.Outcome.ALREADY_DONE);
+                break;
+            default:
+                gate.record(MemberResultPolicy.Outcome.RETRYABLE);
+                break;
+        }
+    }
+
+    /** 解析 RPC 文本；空 / 非 JSON 返回 null（调用方按无回包处理，不能抛到外层中断整轮）。 */
+    private static JSONObject parse(String raw) {
+        if (raw == null) {
+            return null;
+        }
+        String text = raw.trim();
+        if (text.isEmpty()) {
+            return null;
+        }
+        try {
+            return new JSONObject(text);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /** 整点秒杀每整点生成一个新轮：同一整点的 15 档补枪与并发首枪共用轮内计数，换点/跨天重置。 */
+    private static void beginSecKillRound(int hour) {
+        String key = MemberClock.todayKey(System.currentTimeMillis()) + "#" + hour;
+        synchronized (SEC_KILL_ROUND_LOCK) {
+            if (!key.equals(secKillRoundKey)) {
+                secKillRoundKey = key;
+                SECKILL_GATE.beginRound();
+            }
+        }
+    }
 
     /* ==================== 动态全量拉库 ==================== */
 
@@ -85,60 +340,81 @@ public class AntMemberExchange {
      */
     public static void fetchDynamicBenefits() {
         try {
+            GATE.beginRound();
             String userId = UserIdMap.getCurrentUid();
             Set<String> crawled = new LinkedHashSet<>();
+            crawlSeen.clear();
 
             // 1) 导航分类：逐个爬取专区与闪蝶（deliveryIdList 是数组，非单值）
-            String naviStr = AntMemberRpcCall.queryNavigationWithFilter();
+            String naviStr = rpc(MemberActionBudget.CAT_EXCHANGE_BROWSE, "naviFlow", 4,
+                    AntMemberRpcCall::queryNavigationWithFilter);
             if (naviStr == null || naviStr.isEmpty()) {
                 // 服务端偶发空响应（夜间/风控），直接跳过本轮，避免 new JSONObject("") 抛解析异常
                 return;
             }
-            JSONObject naviJo = new JSONObject(naviStr);
+            JSONObject naviJo = parse(naviStr);
+            if (naviJo == null) {
+                return;
+            }
             JSONArray naviInfoList = naviJo.optJSONObject("data") != null
                     ? naviJo.getJSONObject("data").optJSONArray("naviInfoList")
                     : naviJo.optJSONArray("naviInfoList");
             if (naviInfoList != null && naviInfoList.length() > 0) {
                 for (int i = 0; i < naviInfoList.length(); i++) {
-                    JSONObject navi = naviInfoList.getJSONObject(i);
+                    if (GATE.isStopped()) {
+                        break;
+                    }
+                    JSONObject navi = naviInfoList.optJSONObject(i);
                     if (navi == null) {
                         continue;
                     }
                     String naviCode = navi.optString("naviCode", "");
                     JSONArray deliveryIdList = navi.optJSONArray("deliveryIdList");
                     JSONArray customFilters = navi.optJSONObject("filterConfig") != null
-                            ? navi.getJSONObject("filterConfig").optJSONArray("customFilters") : null;
+                            ? navi.optJSONObject("filterConfig").optJSONArray("customFilters") : null;
 
                     // 1.1 专区 + 闪蝶
                     if (deliveryIdList != null) {
                         for (int d = 0; d < deliveryIdList.length(); d++) {
-                            String deliveryId = deliveryIdList.optString(d);
+                            if (GATE.isStopped()) {
+                                break;
+                            }
+                            final String deliveryId = deliveryIdList.optString(d);
                             if (deliveryId.isEmpty() || !crawled.add(deliveryId)) {
                                 continue;
                             }
                             int zoneAdded = 0;
                             try {
-                                JSONObject zoneJo = new JSONObject(AntMemberRpcCall.queryDeliveryZoneDetail(deliveryId));
-                                JSONArray briefs = zoneJo.optJSONArray("briefConfigInfos");
-                                if (briefs != null) {
-                                    int before = MemberBenefitIdMap.getMap().size();
-                                    for (int b = 0; b < briefs.length(); b++) {
-                                        parseAndAddBenefitObject(briefs.getJSONObject(b));
+                                JSONObject zoneJo = parse(rpc(MemberActionBudget.CAT_EXCHANGE_BROWSE,
+                                        "zone:" + deliveryId, 4,
+                                        () -> AntMemberRpcCall.queryDeliveryZoneDetail(deliveryId)));
+                                if (zoneJo != null) {
+                                    JSONArray briefs = zoneJo.optJSONArray("briefConfigInfos");
+                                    if (briefs != null) {
+                                        int before = MemberBenefitIdMap.getMap().size();
+                                        for (int b = 0; b < briefs.length(); b++) {
+                                            parseAndAddBenefitObject(briefs.optJSONObject(b));
+                                        }
+                                        zoneAdded = MemberBenefitIdMap.getMap().size() - before;
                                     }
-                                    zoneAdded = MemberBenefitIdMap.getMap().size() - before;
                                 }
                             } catch (Throwable t) {
                                 Log.err(TAG, "专区详情 err deliveryId=" + deliveryId, t);
                             }
+                            if (GATE.isStopped()) {
+                                break;
+                            }
                             int shandieAdded = crawlShandieZoneByDeliveryId(deliveryId, 5);
                             Log.i(TAG, "专区 deliveryId=" + deliveryId + " 收录 " + (zoneAdded + shandieAdded) + " 件");
-                            TimeUtil.sleep(150L);
                         }
                     }
 
                     // 1.2 积分区间流（customFilters）
                     if (customFilters != null) {
                         for (int c = 0; c < customFilters.length(); c++) {
+                            if (GATE.isStopped()) {
+                                break;
+                            }
                             JSONObject filter = customFilters.optJSONObject(c);
                             if (filter == null) {
                                 continue;
@@ -148,30 +424,46 @@ public class AntMemberExchange {
                             if (pointMax <= 0) {
                                 pointMax = 99999999;
                             }
+                            final String naviCodeValue = naviCode;
+                            final int minPoint = pointMin;
+                            final int maxPoint = pointMax;
                             try {
-                                JSONObject jo = new JSONObject(AntMemberRpcCall.queryIndexNaviBenefitFlowV2(
-                                        naviCode, true, pointMin, pointMax, 1, 30));
-                                JSONArray list = jo.optJSONArray("entityInfoList");
-                                if (list != null) {
-                                    for (int e = 0; e < list.length(); e++) {
-                                        JSONObject entity = list.optJSONObject(e);
-                                        if (entity != null) {
-                                            parseAndAddBenefitObject(entity);
+                                JSONObject jo = parse(rpc(MemberActionBudget.CAT_EXCHANGE_BROWSE,
+                                        "filter:" + naviCodeValue + ":" + minPoint + ":" + maxPoint, 4,
+                                        () -> AntMemberRpcCall.queryIndexNaviBenefitFlowV2(
+                                                naviCodeValue, true, minPoint, maxPoint, 1, 30)));
+                                if (jo != null) {
+                                    JSONArray list = jo.optJSONArray("entityInfoList");
+                                    if (list != null) {
+                                        for (int e = 0; e < list.length(); e++) {
+                                            JSONObject entity = list.optJSONObject(e);
+                                            if (entity != null) {
+                                                parseAndAddBenefitObject(entity);
+                                            }
                                         }
                                     }
                                 }
                             } catch (Throwable t) {
                                 Log.err(TAG, "积分区间流 err", t);
                             }
-                            TimeUtil.sleep(150L);
                         }
                     }
 
                     // 1.3 各分类全积分流（前 2 页）
                     for (int page = 1; page <= 2; page++) {
+                        if (GATE.isStopped()) {
+                            break;
+                        }
                         try {
-                            JSONObject jo = new JSONObject(AntMemberRpcCall.queryIndexNaviBenefitFlowV2(
-                                    naviCode, false, 0, 99999999, page, 30));
+                            final String naviCodeValue = naviCode;
+                            final int pageNum = page;
+                            JSONObject jo = parse(rpc(MemberActionBudget.CAT_EXCHANGE_BROWSE,
+                                    "flow:" + naviCodeValue + ":" + pageNum, 6,
+                                    () -> AntMemberRpcCall.queryIndexNaviBenefitFlowV2(
+                                            naviCodeValue, false, 0, 99999999, pageNum, 30)));
+                            if (jo == null) {
+                                break;
+                            }
                             JSONArray list = jo.optJSONArray("entityInfoList");
                             if (list != null) {
                                 for (int e = 0; e < list.length(); e++) {
@@ -187,16 +479,22 @@ public class AntMemberExchange {
                         } catch (Throwable t) {
                             Log.err(TAG, "分类全积分流 err page=" + page, t);
                         }
-                        TimeUtil.sleep(150L);
                     }
                 }
             } else {
                 // 1') 兜底流（无导航时，翻页至无下一页，上限 5 页）
                 int pageNum = 1;
                 while (pageNum > 0 && pageNum <= 5) {
-                    JSONObject jo = new JSONObject(AntMemberRpcCall.queryIndexNaviBenefitFlowV2(pageNum, 30));
-                    if (!MessageUtil.checkResultCode(TAG, jo)) {
-                        Log.i(TAG, "兜底流 page=" + pageNum + " 失败 " + jo.optString("desc"));
+                    if (GATE.isStopped()) {
+                        break;
+                    }
+                    final int p = pageNum;
+                    JSONObject jo = parse(rpc(MemberActionBudget.CAT_EXCHANGE_BROWSE,
+                            "fallback:" + p, 4,
+                            () -> AntMemberRpcCall.queryIndexNaviBenefitFlowV2(p, 30)));
+                    if (jo == null || !MessageUtil.checkResultCode(TAG, jo)) {
+                        Log.i(TAG, "兜底流 page=" + pageNum + " 失败 "
+                                + (jo == null ? "空响应" : jo.optString("desc")));
                         break;
                     }
                     parseAndAddBenefit(jo.toString());
@@ -214,6 +512,9 @@ public class AntMemberExchange {
 
             // 2) 天天兑宝贝专区（硬编码 deliveryId）
             for (String deliveryId : TTZ_DELIVERY_IDS) {
+                if (GATE.isStopped()) {
+                    break;
+                }
                 try {
                     int added = crawlShandieZoneByDeliveryId(deliveryId, 5);
                     if (added > 0) {
@@ -222,19 +523,23 @@ public class AntMemberExchange {
                 } catch (Throwable t) {
                     Log.err(TAG, "天天兑专区 err " + deliveryId, t);
                 }
-                TimeUtil.sleep(120L);
             }
 
             // 3) 热门商品（硬编码 entityId）
             try {
-                List<String> entityIds = new ArrayList<>(HOT_ENTITY_IDS.length);
-                Collections.addAll(entityIds, HOT_ENTITY_IDS);
-                JSONObject jo = new JSONObject(AntMemberRpcCall.queryShandieEntityList(null, entityIds, null, 1, 50));
-                if (jo.optBoolean("success", false)) {
-                    JSONArray benefits = jo.optJSONArray("benefits");
-                    if (benefits != null) {
-                        for (int i = 0; i < benefits.length(); i++) {
-                            parseAndAddBenefitObject(benefits.getJSONObject(i));
+                if (GATE.isStopped()) {
+                    Log.i(TAG, "拉库中途熔断，跳过热门商品与后续补全");
+                } else {
+                    List<String> entityIds = new ArrayList<>(HOT_ENTITY_IDS.length);
+                    Collections.addAll(entityIds, HOT_ENTITY_IDS);
+                    JSONObject jo = parse(rpc(MemberActionBudget.CAT_EXCHANGE_BROWSE, "hotEntity", 4,
+                            () -> AntMemberRpcCall.queryShandieEntityList(null, entityIds, null, 1, 50)));
+                    if (jo != null && jo.optBoolean("success", false)) {
+                        JSONArray benefits = jo.optJSONArray("benefits");
+                        if (benefits != null) {
+                            for (int i = 0; i < benefits.length(); i++) {
+                                parseAndAddBenefitObject(benefits.optJSONObject(i));
+                            }
                         }
                     }
                 }
@@ -244,9 +549,14 @@ public class AntMemberExchange {
 
             // 4) 详情补全（硬编码 benefitId）
             for (String benefitId : HOT_BENEFIT_IDS) {
+                if (GATE.isStopped()) {
+                    break;
+                }
                 try {
-                    JSONObject jo = new JSONObject(AntMemberRpcCall.querySingleBenefitDetail(benefitId));
-                    if (jo.optBoolean("success", false)) {
+                    JSONObject jo = parse(rpc(MemberActionBudget.CAT_EXCHANGE_DETAIL,
+                            "detail:" + benefitId, 4,
+                            () -> AntMemberRpcCall.querySingleBenefitDetail(benefitId)));
+                    if (jo != null && jo.optBoolean("success", false)) {
                         JSONObject detail = jo.optJSONObject("benefitDetail");
                         if (detail != null) {
                             parseAndAddBenefitObject(detail);
@@ -255,16 +565,20 @@ public class AntMemberExchange {
                 } catch (Throwable t) {
                     Log.err(TAG, "详情补全 err " + benefitId, t);
                 }
-                TimeUtil.sleep(100L);
             }
 
             // 5) 详情补全：仅补 detail 缺失的权益（避免重复请求）
             int patched = 0;
             for (String benefitId : MemberBenefitIdMap.getMap().keySet()) {
+                if (GATE.isStopped()) {
+                    break;
+                }
                 if (!MemberBenefitIdMap.getItemId(benefitId).isEmpty()) {
                     continue;
                 }
-                parseAndAddBenefit(AntMemberRpcCall.querySingleBenefitDetail(benefitId));
+                parseAndAddBenefit(rpc(MemberActionBudget.CAT_EXCHANGE_DETAIL,
+                        "detail:" + benefitId, 4,
+                        () -> AntMemberRpcCall.querySingleBenefitDetail(benefitId)));
                 patched++;
                 if (patched > 50) {
                     break;
@@ -274,9 +588,14 @@ public class AntMemberExchange {
             // 6) 搜索频道补充（硬编码关键词）
             int searchAdded = 0;
             for (String keyword : SEARCH_KEYWORDS) {
+                if (GATE.isStopped()) {
+                    break;
+                }
                 try {
-                    JSONObject jo = new JSONObject(AntMemberRpcCall.searchMemberBenefit(keyword, 1, 20));
-                    JSONArray list = jo.optJSONArray("entityInfoList");
+                    JSONObject jo = parse(rpc(MemberActionBudget.CAT_EXCHANGE_SEARCH,
+                            "search:" + keyword, 4,
+                            () -> AntMemberRpcCall.searchMemberBenefit(keyword, 1, 20)));
+                    JSONArray list = jo == null ? null : jo.optJSONArray("entityInfoList");
                     if (list != null) {
                         for (int i = 0; i < list.length(); i++) {
                             JSONObject entity = list.optJSONObject(i);
@@ -293,17 +612,130 @@ public class AntMemberExchange {
                 } catch (Throwable t) {
                     Log.err(TAG, "搜索补充 err " + keyword, t);
                 }
-                TimeUtil.sleep(120L);
             }
             if (searchAdded > 0) {
                 Log.i(TAG, "搜索频道补充收录 " + searchAdded + " 件");
             }
 
             MemberBenefitIdMap.save(userId);
-            Log.i(TAG, "拉库完成，累计权益 " + MemberBenefitIdMap.getMap().size());
+            persistOnlineSnapshot();
+            Log.i(TAG, (GATE.isStopped() ? "拉库提前结束（闸门熔断），累计权益 "
+                    : "拉库完成，累计权益 ") + MemberBenefitIdMap.getMap().size());
         } catch (Throwable t) {
             Log.err(TAG, "fetchDynamicBenefits err:", t);
         }
+    }
+
+    /** 本轮全量拉库实际看到的 benefitId：用于区分「在售」与「已下架」 */
+    private static final Set<String> crawlSeen = new LinkedHashSet<>();
+    /** 在售快照文件名：App 侧读它给下架商品打标 */
+    public static final String ONLINE_FILE = "member-benefit-online.json";
+    /** 连续多久没再翻到才认定下架：拉库每轮只看推荐流的一部分，单轮没得见不等于下架 */
+    private static final long ONLINE_TTL_MS = 7L * 24 * 60 * 60 * 1000;
+
+    /**
+     * 落盘「在售快照」并和上一轮比对。
+     *
+     * <p>一次拉库拿不到全量在售：分类流每类只翻前 2 页、积分区间每段只取 30 件，
+     * 推荐排序每轮还会变，同一个商品这轮翻到、下轮没翻到都属正常。
+     * 旧实现直接拿「本轮看到的」当在售全集，于是每轮都报出上百件假下架
+     * （实机 13:46 出现「新增174件，下架168件」，并不是商品真下架）。
+     * 现在累计在售集合、记录每个商品最后一次翻到的时刻，
+     * 只有连续 {@link #ONLINE_TTL_MS} 没再翻到才算真的下架。
+     */
+    private static void persistOnlineSnapshot() {
+        try {
+            java.util.Map<String, Long> old = readSnapshotSeen();
+            // 本轮一件都没拉到（限流/会话失效/宿主重启中）时不能写空快照：
+            // 否则一次失败就会把上一批在售商品全判成下架，App 侧权益列表跟着空掉
+            // （实机 02:04 曾出现「新增0件，下架441件」）。
+            if (crawlSeen.isEmpty() && !old.isEmpty()) {
+                Log.record("会员兑换📋本轮未拉到权益，保留上一版在售快照（" + old.size() + "件）");
+                return;
+            }
+            long now = System.currentTimeMillis();
+            java.util.Map<String, Long> seen = new java.util.LinkedHashMap<>(old);
+            int added = 0;
+            for (String id : crawlSeen) {
+                if (seen.put(id, now) == null) {
+                    added++;
+                }
+            }
+            int removed = 0;
+            Iterator<java.util.Map.Entry<String, Long>> it = seen.entrySet().iterator();
+            while (it.hasNext()) {
+                java.util.Map.Entry<String, Long> entry = it.next();
+                if (entry.getValue() >= now) {
+                    continue;
+                }
+                if (now - entry.getValue() > ONLINE_TTL_MS) {
+                    it.remove();
+                    removed++;
+                }
+            }
+            JSONObject seenJo = new JSONObject();
+            for (java.util.Map.Entry<String, Long> entry : seen.entrySet()) {
+                seenJo.put(entry.getKey(), entry.getValue());
+            }
+            JSONObject root = new JSONObject();
+            root.put("time", now);
+            root.put("seen", seenJo);
+            if (!WriteResultPolicy.isSaved(FileUtil.write2File(root.toString(), new File(FileUtil.MAIN_DIRECTORY_FILE, ONLINE_FILE)))) {
+                Log.err(TAG, WriteResultPolicy.failedText("会员兑换在售快照"));
+            }
+
+            if (added > 0 || removed > 0) {
+                Log.record("会员兑换📋在售快照：新增" + added + "件，确认下架" + removed
+                        + "件（累计" + seen.size() + "件）");
+            } else {
+                Log.i(TAG, "在售快照：与历史一致（累计" + seen.size() + "件）");
+            }
+        } catch (Throwable t) {
+            Log.err(TAG, "persistOnlineSnapshot err:", t);
+        }
+    }
+
+    /** 读上一版在售快照：id → 最后一次翻到的时刻；没有或损坏返回空表。 */
+    private static java.util.Map<String, Long> readSnapshotSeen() {
+        java.util.Map<String, Long> seen = new java.util.LinkedHashMap<>();
+        try {
+            File f = new File(FileUtil.MAIN_DIRECTORY_FILE, ONLINE_FILE);
+            if (!f.exists()) {
+                return seen;
+            }
+            JSONObject root = new JSONObject(FileUtil.readFromFile(f));
+            JSONObject stored = root.optJSONObject("seen");
+            if (stored != null) {
+                Iterator<String> keys = stored.keys();
+                while (keys.hasNext()) {
+                    String id = keys.next();
+                    long at = stored.optLong(id, 0L);
+                    if (at > 0) {
+                        seen.put(id, at);
+                    }
+                }
+                return seen;
+            }
+            // 旧版只存 id 列表：时间未知，按快照落盘时间兜底，避免升级瞬间整批被判过期
+            long stamp = root.optLong("time", f.lastModified());
+            JSONArray arr = root.optJSONArray("ids");
+            if (arr != null) {
+                for (int i = 0; i < arr.length(); i++) {
+                    String id = arr.optString(i);
+                    if (!id.isEmpty()) {
+                        seen.put(id, stamp);
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            Log.err(TAG, "readSnapshotSeen err:", t);
+        }
+        return seen;
+    }
+
+    /** 在售商品 id 集合；没有或损坏返回空集。 */
+    public static Set<String> readOnlineSnapshot() {
+        return new LinkedHashSet<>(readSnapshotSeen().keySet());
     }
 
     /**
@@ -315,9 +747,15 @@ public class AntMemberExchange {
         int added = 0;
         try {
             for (int page = 1; page <= pages; page++) {
-                JSONObject jo = new JSONObject(AntMemberRpcCall.queryShandieEntityList(
-                        Collections.singletonList(deliveryId), null, null, page, 50));
-                if (!jo.optBoolean("success", false)) {
+                if (GATE.isStopped()) {
+                    break;
+                }
+                final int pageNum = page;
+                JSONObject jo = parse(rpc(MemberActionBudget.CAT_EXCHANGE_BROWSE,
+                        "shandie:" + deliveryId + ":" + pageNum, 4,
+                        () -> AntMemberRpcCall.queryShandieEntityList(
+                                Collections.singletonList(deliveryId), null, null, pageNum, 50)));
+                if (jo == null || !jo.optBoolean("success", false)) {
                     break;
                 }
                 JSONArray benefits = jo.optJSONArray("benefits");
@@ -326,13 +764,12 @@ public class AntMemberExchange {
                 }
                 int before = MemberBenefitIdMap.getMap().size();
                 for (int i = 0; i < benefits.length(); i++) {
-                    parseAndAddBenefitObject(benefits.getJSONObject(i));
+                    parseAndAddBenefitObject(benefits.optJSONObject(i));
                 }
                 added += MemberBenefitIdMap.getMap().size() - before;
                 if (benefits.length() < 50) {
                     break;
                 }
-                TimeUtil.sleep(120L);
             }
         } catch (Throwable t) {
             Log.err(TAG, "crawlShandieZoneByDeliveryId err:", t);
@@ -440,6 +877,7 @@ public class AntMemberExchange {
             if (benefitId.isEmpty()) {
                 return;
             }
+            crawlSeen.add(benefitId);
             String name = benefitInfo.optString("name");
             if (name.isEmpty()) {
                 name = benefitInfo.optString("displayName");
@@ -547,92 +985,39 @@ public class AntMemberExchange {
      * 查询当前可用积分；失败返回 -1。
      */
     public static int queryPointBalance() {
+        return queryPointBalance(true);
+    }
+
+    /**
+     * 查积分；{@code pace=false} 供整点补枪阶段使用：仍扣每日预算与受熔断约束，
+     * 但不在请求后等待节拍（毫秒级时序路径不能被 350~600ms 等待拖慢）。
+     */
+    private static int queryPointBalance(boolean pace) {
         try {
-            String raw = AntMemberRpcCall.queryMemberInfo();
+            String raw = pace
+                    ? rpc(MemberActionBudget.CAT_EXCHANGE_BALANCE, "balance", 60, AntMemberRpcCall::queryMemberInfo)
+                    : rpcUrgent(MemberActionBudget.CAT_EXCHANGE_BALANCE, AntMemberRpcCall::queryMemberInfo);
             if (raw == null || raw.isEmpty()) {
                 // 服务端偶发空响应（夜间/风控），直接跳过，避免 new JSONObject("") 抛解析异常刷日志
                 Log.i(TAG, "queryMemberInfo 空响应，本轮跳过");
                 return -1;
             }
-            JSONObject jo = new JSONObject(raw);
-            if (!MessageUtil.checkResultCode(TAG, jo)) {
-                Log.i(TAG, "queryMemberInfo 失败 " + jo.optString("desc") + " raw=" + jo.toString());
+            JSONObject jo = parse(raw);
+            if (jo == null || !MessageUtil.checkResultCode(TAG, jo)) {
+                Log.i(TAG, "queryMemberInfo 失败 " + (jo == null ? "空回包" : jo.optString("desc")));
                 return -1;
             }
             // 兼容两种响应结构：优先 data 子对象，其次顶层（SJ 版为顶层 pointBalance）
             JSONObject data = jo.optJSONObject("data");
-            if (data != null && data.has("pointBalance")) {
-                return data.optInt("pointBalance", -1);
+            int balance = data != null && data.has("pointBalance")
+                    ? data.optInt("pointBalance", -1) : jo.optInt("pointBalance", -1);
+            if (balance >= 0) {
+                TodayLedger.snapshot("积分余额", balance + "积分");
             }
-            return jo.optInt("pointBalance", -1);
+            return balance;
         } catch (Throwable t) {
             Log.err(TAG, "queryPointBalance err:", t);
             return -1;
-        }
-    }
-
-    /**
-     * 兑换用户在列表中勾选的权益（按 benefitId）。
-     *
-     * @param selectedIds     勾选集合
-     * @param executeInterval 每次兑换间隔（毫秒）
-     */
-    public static void exchangeSelected(Set<String> selectedIds, int executeInterval) {
-        try {
-            if (selectedIds == null || selectedIds.isEmpty()) {
-                Log.i(TAG, "兑换列表为空，跳过");
-                return;
-            }
-            int pointBalance = queryPointBalance();
-            if (pointBalance < 0) {
-                return;
-            }
-            for (String benefitId : selectedIds) {
-                if (benefitId == null || benefitId.isEmpty()) {
-                    continue;
-                }
-                if (!Status.canMemberPointExchangeBenefitToday(benefitId)) {
-                    continue;
-                }
-                String name = MemberBenefitIdMap.getRealName(benefitId);
-                if (name == null || name.isEmpty()) {
-                    name = benefitId;
-                }
-                int consumed = exchangeSingleTarget(name, pointBalance, executeInterval);
-                if (consumed > 0) {
-                    pointBalance -= consumed;
-                }
-            }
-        } catch (Throwable t) {
-            Log.err(TAG, "exchangeSelected err:", t);
-        }
-    }
-
-    /**
-     * 兑换自定义商品（按名称，逗号/分号分隔）。
-     */
-    public static void exchangeCustom(String customStr, int executeInterval) {
-        try {
-            if (customStr == null || customStr.trim().isEmpty()) {
-                return;
-            }
-            int pointBalance = queryPointBalance();
-            if (pointBalance < 0) {
-                return;
-            }
-            String[] names = customStr.split("[,，;；]");
-            for (String n : names) {
-                String name = n.trim();
-                if (name.isEmpty()) {
-                    continue;
-                }
-                int consumed = exchangeSingleTarget(name, pointBalance, executeInterval);
-                if (consumed > 0) {
-                    pointBalance -= consumed;
-                }
-            }
-        } catch (Throwable t) {
-            Log.err(TAG, "exchangeCustom err:", t);
         }
     }
 
@@ -642,13 +1027,16 @@ public class AntMemberExchange {
      */
     public static int exchangeSingleTarget(String name, int pointBalance, int executeInterval) {
         try {
+            GATE.beginRound();
             String benefitId = MemberBenefitIdMap.getBenefitId(name);
             if (benefitId == null) {
                 benefitId = MemberBenefitIdMap.searchBenefitByKeyword(name);
             }
             if (benefitId == null) {
                 Log.i(TAG, "未找到权益[" + name + "]，尝试搜索补全");
-                parseAndAddBenefit(AntMemberRpcCall.searchMemberBenefit(name, 1, 20));
+                parseAndAddBenefit(rpc(MemberActionBudget.CAT_EXCHANGE_SEARCH,
+                        "search:" + name, 4,
+                        () -> AntMemberRpcCall.searchMemberBenefit(name, 1, 20)));
                 benefitId = MemberBenefitIdMap.getBenefitId(name);
                 if (benefitId == null) {
                     benefitId = MemberBenefitIdMap.searchBenefitByKeyword(name);
@@ -659,15 +1047,31 @@ public class AntMemberExchange {
                 return 0;
             }
 
+            // 开抢整点还没到就不发请求：服务端对未开抢商品可能回 SUCCESS 但不发货，
+            // 用户会看到「兑换成功」却查不到东西，还白白占用当天的兑换次数
+            int nowHour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY);
+            if (MemberGrabRules.notStartedYet(MemberBenefitIdMap.getGrabHour(benefitId), nowHour)) {
+                Log.record("会员兑换[" + name + "]#限定"
+                        + MemberGrabRules.grabHour(MemberBenefitIdMap.getGrabHour(benefitId))
+                        + "点开抢，现在" + nowHour + "点还没开始，已跳过（到点会自动参与）");
+                return 0;
+            }
+
             // 详情缺失时补详情
-            if (MemberBenefitIdMap.getItemId(benefitId).isEmpty() || MemberBenefitIdMap.getStrategyType(benefitId).isEmpty()) {
-                parseAndAddBenefit(AntMemberRpcCall.querySingleBenefitDetail(benefitId));
+            if (MemberBenefitIdMap.getItemId(benefitId).isEmpty()) {
+                final String lookupId = benefitId;
+                parseAndAddBenefit(rpc(MemberActionBudget.CAT_EXCHANGE_DETAIL,
+                        "detail:" + lookupId, 4,
+                        () -> AntMemberRpcCall.querySingleBenefitDetail(lookupId)));
             }
 
             String itemId = MemberBenefitIdMap.getItemId(benefitId);
-            String strategyType = MemberBenefitIdMap.getStrategyType(benefitId);
-            if (itemId.isEmpty() || strategyType.isEmpty()) {
-                Log.i(TAG, "[" + name + "] 详情不足（itemId=" + itemId + ", strategyType=" + strategyType + "），跳过");
+            // strategyType 只用来判断兑换方式，服务端不给时由 MemberGrabRules 按现金价推断，
+            // 不能当硬前提：把它当门禁时所有商品都会被判「详情不足」而永远不发请求
+            String strategyType = MemberGrabRules.exchangeType(
+                    MemberBenefitIdMap.getStrategyType(benefitId), MemberBenefitIdMap.getYuan(benefitId));
+            if (itemId.isEmpty()) {
+                Log.i(TAG, "[" + name + "] 详情不足（itemId 为空），跳过");
                 return 0;
             }
 
@@ -678,13 +1082,32 @@ public class AntMemberExchange {
                 return startMixedPayment(name, benefitId, itemId, point, pointBalance);
             }
             if (point > 0 && pointBalance > 0 && point > pointBalance) {
+                TodayLedger.failure("兑换[" + name + "]积分不足：需" + point + "，现有" + pointBalance);
                 Log.i(TAG, "[" + name + "] 积分不足 need=" + point + " have=" + pointBalance);
                 return 0;
             }
 
-            JSONObject jo = new JSONObject(AntMemberRpcCall.exchangeMemberBenefit(benefitId, itemId, strategyType));
+            final String exchangeBenefitId = benefitId;
+            final String exchangeItemId = itemId;
+            final String exchangeStrategy = strategyType;
+            final String exchangeYuan = yuan;
+            JSONObject jo = parse(rpcItem(MemberActionBudget.CAT_EXCHANGE_ACTION,
+                    "exchange:" + exchangeBenefitId, 3,
+                    () -> AntMemberRpcCall.exchangeMemberBenefit(
+                            exchangeBenefitId, exchangeItemId, exchangeStrategy, exchangeYuan)));
+            if (jo == null) {
+                Log.i(TAG, "[" + name + "] 兑换请求被门控拒绝或空回包，跳过");
+                return 0;
+            }
             if (MessageUtil.checkResultCode(TAG, jo)) {
+                if (!confirmGranted(name, point, pointBalance > 0 ? pointBalance : queryPointBalance(), jo)) {
+                    TodayLedger.failure("兑换[" + name + "]回执成功但未核实到账，请在支付宝兑换记录确认");
+                    return 0;
+                }
                 Status.memberPointExchangeBenefitToday(benefitId);
+                TodayLedger.actual("积分兑换商品", 1, "件", "[" + name + "]纯积分兑换成功，实耗"
+                        + point + "积分");
+                TodayLedger.actual("兑换消耗积分", point, "积分", null);
                 Log.other("会员积分兑换[" + name + "]#花费[" + point + "积分]");
                 return point;
             }
@@ -693,13 +1116,19 @@ public class AntMemberExchange {
             String resultCode = jo.optString("resultCode");
             if ("PARAM_ILLEGAL".equals(resultCode) || "SYSTEM_ERROR".equals(resultCode)) {
                 Log.i(TAG, "[" + name + "] " + strategyType + " 失败(" + resultCode + ")，尝试 POINT_CASH_PAY");
-                JSONObject jo2 = new JSONObject(AntMemberRpcCall.exchangeMemberBenefit(benefitId, itemId, "POINT_CASH_PAY"));
-                if (MessageUtil.checkResultCode(TAG, jo2)) {
+                JSONObject jo2 = parse(rpcItem(MemberActionBudget.CAT_EXCHANGE_ACTION,
+                        "exchangeFallback:" + exchangeBenefitId, 3,
+                        () -> AntMemberRpcCall.exchangeMemberBenefit(
+                                exchangeBenefitId, exchangeItemId, "POINT_CASH_PAY", exchangeYuan)));
+                if (jo2 != null && MessageUtil.checkResultCode(TAG, jo2)) {
                     Status.memberPointExchangeBenefitToday(benefitId);
+                    TodayLedger.pending("[" + name + "]已切换混合支付并待付款，需" + point
+                            + "积分；未计为实际消耗");
                     Log.other("会员积分兑换[" + name + "]#切换混合支付成功，需人工完成支付");
                     return point;
                 }
             }
+            TodayLedger.failure("兑换[" + name + "]：" + resultCode + " " + jo.optString("desc"));
             Log.i(TAG, "[" + name + "] 兑换失败 " + resultCode + " " + jo.optString("desc"));
         } catch (Throwable t) {
             Log.err(TAG, "exchangeSingleTarget err:", t);
@@ -716,6 +1145,62 @@ public class AntMemberExchange {
     }
 
     /**
+     * 核对兑换是否真的到账。
+     *
+     * <p>服务端对「未到开抢时间 / 已抢光」的商品也可能回 resultCode=SUCCESS，
+     * 但积分不会扣、兑换记录里也不会生成订单。旧逻辑只看回执就把商品算成已兑换，
+     * 用户看到「兑换成功」却查不到东西。这里要求拿到订单号，或者积分确实扣减，
+     * 才继续写今日已兑、发成功通知与后续记录。
+     *
+     * @param point         本单应扣积分；<=0 表示无积分商品
+     * @param beforeBalance 兑换前积分余额；<0 表示未知
+     * @return true 表示确认到账
+     */
+    private static boolean confirmGranted(String label, int point, int beforeBalance, JSONObject jo) {
+        return confirmGranted(label, point, beforeBalance, jo, true);
+    }
+
+    /** @param pace false 用于整点补枪：回查积分也不等待节拍，避免拖慢下一枪 */
+    private static boolean confirmGranted(String label, int point, int beforeBalance, JSONObject jo,
+                                          boolean pace) {
+        if (hasOrderEvidence(jo)) {
+            return true;
+        }
+        if (point <= 0 || beforeBalance < 0) {
+            Log.record("会员积分兑换[" + label + "]#回执成功但没有订单号且无法核对积分变化，"
+                    + "本次不按成功处理，请到支付宝兑换记录确认");
+            return false;
+        }
+        int after = queryPointBalance(pace);
+        if (after < 0) {
+            Log.record("会员积分兑换[" + label + "]#回执成功但积分查询失败，"
+                    + "本次不按成功处理，请到支付宝兑换记录确认");
+            return false;
+        }
+        if (after <= beforeBalance - point) {
+            return true;
+        }
+        Log.record("会员积分兑换[" + label + "]#回执成功但积分未扣减（" + beforeBalance + "→" + after
+                + "），判定未实际兑换，已跳过后续动作");
+        return false;
+    }
+
+    /** 响应里是否带订单号：有订单号说明服务端确实生成了兑换单。 */
+    private static boolean hasOrderEvidence(JSONObject jo) {
+        if (jo == null) {
+            return false;
+        }
+        for (String key : new String[]{"orderId", "bizOrderNo", "tradeNo", "orderNo", "bizNo"}) {
+            String value = jo.optString(key, "");
+            if (!value.isEmpty() && !"0".equals(value)) {
+                return true;
+            }
+        }
+        JSONObject data = jo.optJSONObject("data");
+        return data != null && hasOrderEvidence(data);
+    }
+
+    /**
      * 混合支付实物商品：通过官方 LinkMall 通道发起下单并拉起支付宝收银台。
      * POINT_CASH_PAY 分支：
      * 取 skuInfoList 中可售 skuId（无则回退 benefitDetail.skuList[0]），
@@ -724,13 +1209,28 @@ public class AntMemberExchange {
     private static int startMixedPayment(String name, String benefitId, String itemId, int point, int pointBalance) {
         try {
             String yuan = MemberBenefitIdMap.getYuan(benefitId);
-            Log.record("会员积分[" + name + "]为混合支付实物商品(需" + point + "积分 + " + yuan + "元)，通过官方LinkMall通道发起下单");
             if (point > 0 && pointBalance > 0 && point > pointBalance) {
+                TodayLedger.failure("混合支付[" + name + "]积分不足：需" + point + "，现有" + pointBalance);
                 Log.i(TAG, "[" + name + "] 积分不足 need=" + point + " have=" + pointBalance);
                 return 0;
             }
+            // 收银台只负责把页面拉起来，订单要用户在支付宝里确认后才生成。
+            // 同一商品短时间内不重复拉页面，否则每补一枪就弹一次。
+            Long openedAt = mixedCheckoutOpened.get(benefitId);
+            long now = System.currentTimeMillis();
+            if (openedAt != null && now - openedAt < MIXED_CHECKOUT_REOPEN_MS) {
+                Log.i(TAG, "[" + name + "] 本场已调起过收银台，等人工确认，不重复拉起");
+                return 0;
+            }
+            Log.record("会员积分[" + name + "]为混合支付实物商品(需" + point + "积分 + " + yuan + "元)，尝试调起官方收银台");
 
-            JSONObject jo = new JSONObject(AntMemberRpcCall.querySingleBenefitDetail(benefitId));
+            JSONObject jo = parse(rpc(MemberActionBudget.CAT_EXCHANGE_DETAIL,
+                    "mixedDetail:" + benefitId, 3,
+                    () -> AntMemberRpcCall.querySingleBenefitDetail(benefitId)));
+            if (jo == null) {
+                Log.i(TAG, "[" + name + "] 混合支付详情被门控拒绝或空回包，跳过");
+                return 0;
+            }
             String skuId = pickSkuId(jo);
             if (skuId.isEmpty()) {
                 Log.i(TAG, "[" + name + "] 未取到 skuId，详情响应=" + (jo.toString().length() > 800 ? jo.toString().substring(0, 800) + "..." : jo.toString()));
@@ -740,9 +1240,14 @@ public class AntMemberExchange {
                 Log.i(TAG, "[" + name + "] 混合支付收银台调起失败");
                 return 0;
             }
-            Status.memberPointExchangeBenefitToday(benefitId);
-            Log.other("会员积分[" + name + "]混合支付下单成功调起! 消耗" + point + "积分" + (yuan != null && !yuan.isEmpty() ? " + " + yuan + "元" : "") + "，请手动完成支付");
-            return point;
+            mixedCheckoutOpened.put(benefitId, now);
+            TodayLedger.pending("[" + name + "]收银台已调起，待人工确认支付" + point + "积分"
+                    + (yuan != null && !yuan.isEmpty() ? " + " + yuan + "元" : "")
+                    + "；未确认前不计成功");
+            // 只是拉起收银台：不写今日已兑、不计成功、不进设备级静默
+            Log.record("会员兑换[" + name + "]已调起官方收银台：请在支付宝确认订单并完成支付#"
+                    + "订单以「我的-会员积分-兑换记录」为准，未确认前不算兑换成功");
+            return 0;
         } catch (Throwable t) {
             Log.err(TAG, "startMixedPayment err:", t);
         }
@@ -816,20 +1321,208 @@ public class AntMemberExchange {
         }
     }
 
-    /* ==================== 整点秒杀 ==================== */
+    /* ==================== 扩展功能-会员兑换页入口 ==================== */
 
     /**
-     * 调度最近一个整点秒杀任务；到点自动执行，执行完再排下一次。
+     * 秒杀自检：不真发兑换，只把关键链路跑一遍并汇报数据，
+     * 让用户在下一次整点前就能判断「到底有没有准备好」，而不是靠猜。
+     */
+    public static void selfTest() {
+        try {
+            GATE.beginRound();
+            long t0 = System.currentTimeMillis();
+            int balance = queryPointBalance();
+            long rtt = System.currentTimeMillis() - t0;
+            calibrateServerClock();
+            int hour = nextSecKillHour();
+            buildSecKillCandidates(hour, true);
+            StringBuilder sb = new StringBuilder("会员兑换🔍自检：");
+            sb.append("可用积分").append(balance < 0 ? "未知" : balance)
+                    .append("#RPC往返").append(rtt).append("ms")
+                    .append("#校时").append(serverOffsetKnown ? serverOffsetMs + "ms" : "未取到服务端时间")
+                    .append("#目标整点").append(hour).append("点")
+                    .append("#候选").append(secKillCandidates.size()).append("件")
+                    .append("#预计首枪触达≈").append(rtt / 2).append("ms");
+            long[] window = stockWindow();
+            sb.append("#库存刷新").append(window[0] / 1000).append("s前~").append(window[1] / 1000)
+                    .append("s后每").append(window[2] / 1000).append("s");
+            if (secKillCandidates.isEmpty()) {
+                sb.append("#提示：候选为0，先跑一轮[会员积分|兑换权益]拉库");
+            }
+            Log.record(sb.toString());
+        } catch (Throwable t) {
+            Log.err(TAG, "selfTest err:", t);
+        }
+    }
+
+    /** 配置里最近的一个秒杀整点；没配时返回当前小时。 */
+    private static int nextSecKillHour() {
+        try {
+            AntMember member = Model.getModel(AntMember.class);
+            if (member == null) {
+                return Calendar.getInstance().get(Calendar.HOUR_OF_DAY);
+            }
+            String times = secKillTimesFor(member);
+            if (times != null) {
+                for (String part : times.split("[,，;；]")) {
+                    String t = part.trim();
+                    if (t.isEmpty()) {
+                        continue;
+                    }
+                    int h = Integer.parseInt(t.split(":")[0].trim());
+                    if (h >= 0 && h <= 23) {
+                        return h;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+            // 配置异常时退回当前小时
+        }
+        return Calendar.getInstance().get(Calendar.HOUR_OF_DAY);
+    }
+
+    /** 「10点/20点开抢」页点拉取：全量刷新权益库，App 侧随后从 MemberBenefitIdMap 重新渲染列表。 */
+    public static void refreshGrabList() {
+        try {
+            fetchDynamicBenefits();
+            MemberBenefitIdMap.save(UserIdMap.getCurrentUid());
+            Log.record("会员兑换📋商品列表已刷新#" + MemberBenefitIdMap.getMap().size() + "件权益");
+        } catch (Throwable t) {
+            Log.err(TAG, "refreshGrabList err:", t);
+        }
+    }
+
+    /**
+     * 按商品名称向服务端搜索，并把命中的权益收录进权益库。
+     * <p>给「权益列表-手动添加」用：用户只填商品名称时由宿主代查 benefitId，
+     * App 进程发不了这个 RPC，只能由这里执行后写回共享的权益库文件。
+     */
+    public static void searchBenefitByName(String keyword) {
+        try {
+            if (keyword == null || keyword.trim().isEmpty()) {
+                return;
+            }
+            GATE.beginRound();
+            String name = keyword.trim();
+            parseAndAddBenefit(rpc(MemberActionBudget.CAT_EXCHANGE_SEARCH,
+                    "search:" + name, 4,
+                    () -> AntMemberRpcCall.searchMemberBenefit(name, 1, 20)));
+            MemberBenefitIdMap.save(UserIdMap.getCurrentUid());
+            String benefitId = MemberBenefitIdMap.getBenefitId(name);
+            if (benefitId == null) {
+                benefitId = MemberBenefitIdMap.searchBenefitByKeyword(name);
+            }
+            Log.record("会员权益🔎按名称查询[" + name + "]#权益库共"
+                    + MemberBenefitIdMap.getMap().size() + "件"
+                    + (benefitId == null ? "#未匹配到权益 ID" : "#匹配[" + benefitId + "]"));
+        } catch (Throwable t) {
+            Log.err(TAG, "searchBenefitByName err:", t);
+        }
+    }
+
+    /** 「立即兑换」：按 benefitId 立刻走一次兑换（不受整点/每日开关影响）。 */
+    public static void grabNow(String benefitId) {
+        try {
+            if (benefitId == null || benefitId.isEmpty()) {
+                return;
+            }
+            String name = MemberBenefitIdMap.getRealName(benefitId);
+            if (name == null || name.isEmpty()) {
+                name = benefitId;
+            }
+            int pointBalance = queryPointBalance();
+            int consumed = exchangeSingleTarget(name, pointBalance, 100);
+            if (consumed <= 0) {
+                Log.record("会员兑换⚡[" + name + "]立即兑换未成功#详见会员日志");
+            }
+        } catch (Throwable t) {
+            Log.err(TAG, "grabNow err:", t);
+        }
+    }
+
+    /* ==================== 整点秒杀 ==================== */
+
+    /** 秒杀候选：预热阶段就把兑换需要的字段全部备好，到点只发一次 exchangeMemberBenefit。 */
+    private static final class SecKillCandidate {
+        final String benefitId;
+        final String name;
+        final String itemId;
+        final String strategyType;
+        final int point;
+        final String yuan;
+        /** 商品限定的开抢整点；<=0 表示不限整点（普通商品被点「自动」时） */
+        final int grabHour;
+
+        SecKillCandidate(String benefitId, String name, String itemId, String strategyType,
+                         int point, String yuan, int grabHour) {
+            this.benefitId = benefitId;
+            this.name = name;
+            this.itemId = itemId;
+            this.strategyType = strategyType;
+            this.point = point;
+            this.yuan = yuan;
+            this.grabHour = grabHour;
+        }
+
+        /**
+         * 是否属于本次整点：只抢与当前整点一致的场次。
+         * <p>开抢整点未知（服务端没给）时不能当成「每个整点都能抢」：
+         * 10 点上架的商品会被 20 点的枪打中，服务端回成功却没有订单，白白占掉当天名额。
+         * 这类商品留给用户在权益列表点「立即兑换」，不进入自动枪。
+         */
+        boolean belongsTo(int hour) {
+            return grabHour > 0 && grabHour == hour;
+        }
+
+        /** 换成指定场次的副本：场次未知的商品兜底到用户配置的整点时用。 */
+        SecKillCandidate atHour(int targetHour) {
+            return new SecKillCandidate(benefitId, name, itemId, strategyType, point, yuan, targetHour);
+        }
+
+        /** 混合支付（需现金）商品：整点连打阶段跳过，放到窗口末次再试。 */
+        boolean mixedPay() {
+            return "POINT_CASH_PAY".equalsIgnoreCase(strategyType) || isPositiveAmount(yuan);
+        }
+    }
+
+    /**
+     * 重载/切号后补排整点秒杀。
      *
-     * @param model      所属 Model（用于 addChildTask）
-     * @param times      秒杀时间点，逗号分隔 "HH:mm"
-     * @param enabled    开关
+     * <p>{@code ModelTask.stopTask()} 会清空模型下的全部子任务，而切号/重载一定会走这一步：
+     * 排好的整点秒杀连同预热、校时、连打一起被清掉，之后没人重建，
+     * 到了整点日志里一条会员记录都没有（表现就是「一点动静也没有」）。
+     * 初始化完成后再排一次，让闹钟链在任何一次重载后都能自愈。
+     */
+    public static void rearmSecKill() {
+        try {
+            AntMember member = Model.getModel(AntMember.class);
+            if (member == null) {
+                return;
+            }
+            boolean enabled = !Boolean.FALSE.equals(member.getMemberPointExchangeSecKill().getValue());
+            String times = secKillTimesFor(member);
+            if (!enabled || times.isEmpty()) {
+                return;
+            }
+            scheduleSecKill(member, times, true);
+        } catch (Throwable t) {
+            Log.err(TAG, "rearmSecKill err:", t);
+        }
+    }
+
+    /**
+     * 调度最近一个整点秒杀任务：先排预热（整点前 15 秒），再排到点毫秒级连打与窗口补抢。
+     *
+     * @param model   所属 Model（用于 addChildTask）
+     * @param times   秒杀时间点，逗号分隔，支持 "HH:mm" 与 "HH:mm:ss"
+     * @param enabled 开关
      */
     public static void scheduleSecKill(ModelTask model, String times, boolean enabled) {
         try {
             if (!enabled || model == null || times == null) {
                 return;
             }
+            // 静默只影响整点开抢，闹钟照常排：解除静默后无需重新排程
             long now = System.currentTimeMillis();
             long best = -1;
             String bestText = "";
@@ -839,7 +1532,7 @@ public class AntMemberExchange {
                 if (t.isEmpty()) {
                     continue;
                 }
-                long millis = nextMillisOfHourMinute(t);
+                long millis = nextMillisOfTime(t);
                 if (millis > 0 && (best == -1 || millis < best)) {
                     best = millis;
                     bestText = t;
@@ -851,52 +1544,423 @@ public class AntMemberExchange {
             }
             Calendar targetTime = Calendar.getInstance();
             targetTime.setTimeInMillis(best);
-            int targetHour = targetTime.get(Calendar.HOUR_OF_DAY);
+            // best 在上面的解析循环里被反复赋值，lambda 里必须用不可变的副本
+            final long targetMillis = best;
+            final int targetHour = targetTime.get(Calendar.HOUR_OF_DAY);
             int scheduledAttempts = 0;
-            for (long offset : SEC_KILL_ATTEMPT_OFFSETS_MS) {
-                long execTime = best + offset;
-                // 进程在整点后几分钟才启动时，只补排窗口内尚未错过的尝试。
-                if (execTime < now) {
-                    continue;
-                }
-                boolean lastAttempt = offset == SEC_KILL_RETRY_WINDOW_MS;
-                String taskId = "AntMemberSecKill_" + best + "_" + offset;
-                if (model.addChildTask(new ModelTask.ChildModelTask(taskId, "antMember",
-                        () -> executeSecKill(targetHour, lastAttempt), execTime))) {
+
+            long prewarmTime = targetMillis - SEC_KILL_PREWARM_MS;
+            if (prewarmTime > now && model.addChildTask(new ModelTask.ChildModelTask(
+                    "AntMemberSecKillWarm_" + targetMillis, "antMember",
+                    () -> prewarmSecKill(targetHour, targetMillis), prewarmTime))) {
+                scheduledAttempts++;
+            }
+            for (long offset : SEC_KILL_BURST_OFFSETS_MS) {
+                if (scheduleSecKillAttempt(model, targetHour, targetMillis, offset, now)) {
                     scheduledAttempts++;
                 }
             }
+            for (long offset : SEC_KILL_LATE_OFFSETS_MS) {
+                if (scheduleSecKillAttempt(model, targetHour, targetMillis, offset, now)) {
+                    scheduledAttempts++;
+                }
+            }
+            /*
+             * 兜底补枪：进程在整点后才被杀掉重启（或模块晚启动）时，上面的连打时间点都已过去，
+             * 原来会一直空等到 30s 补抢，等于整点白等。窗口内就直接现在打一枪。
+             */
+            long lateBy = now - targetMillis;
+            if (lateBy > 0 && lateBy < SEC_KILL_RETRY_WINDOW_MS
+                    && model.addChildTask(new ModelTask.ChildModelTask(
+                    "AntMemberSecKill_" + targetMillis + "_resume", "antMember",
+                    () -> executeSecKill(targetHour, lateBy, System.currentTimeMillis()), 0L))) {
+                scheduledAttempts++;
+                Log.i(TAG, "秒杀已过整点 " + (lateBy / 1000) + "s，立即补一枪");
+            }
             if (scheduledAttempts > 0) {
-                Log.i(TAG, "已调度整点秒杀 " + bestText + "（" + Math.max(0, best - now) / 1000
-                        + "s 后，5分钟窗口内剩余" + scheduledAttempts + "次尝试）");
+                Log.i(TAG, "已调度整点秒杀 " + bestText + "（" + Math.max(0, targetMillis - now) / 1000
+                        + "s 后，预热1次+连打" + SEC_KILL_BURST_OFFSETS_MS.length
+                        + "次+补抢" + SEC_KILL_LATE_OFFSETS_MS.length + "次）");
+            }
+            // 区间库存刷新：整点前 before 秒就开始按间隔轮询，别拿预热那一刻的旧快照空打
+            long[] stockWindow = stockWindow();
+            long stockStart = targetMillis - stockWindow[0];
+            if (stockStart > now && model.addChildTask(new ModelTask.ChildModelTask(
+                    "AntMemberSecKillStock_" + targetMillis, "antMember",
+                    () -> refreshStockWindow(targetMillis), stockStart))) {
+                Log.i(TAG, "已调度库存刷新：整点前" + stockWindow[0] / 1000 + "s 起每"
+                        + stockWindow[2] / 1000 + "s 一次");
+            }
+            /*
+             * 整点前 60 秒单独校一次时：校时原本挂在预热里，进程晚起/预热没排上时会整轮「未校时」，
+             * 手机时间偏 1 秒就等于整点打空。单独排一次不受预热是否跑到影响。
+             */
+            long clockTime = targetMillis - 60_000L;
+            if (clockTime > now && (!serverOffsetKnown
+                    || ServerClockSync.expired(serverOffsetSyncedAt, now))
+                    && model.addChildTask(new ModelTask.ChildModelTask(
+                    "AntMemberSecKillClock_" + targetMillis, "antMember",
+                    AntMemberExchange::calibrateServerClock, clockTime))) {
+                Log.i(TAG, "已调度整点校时：整点前 60s");
+            }
+            /*
+             * 整点前 2 秒：用一次轻量查询把 RPC 通道焐热，并按最新权益库重建候选。
+             * 首枪若打在冷连接上，光建连就要几百毫秒，等于把最贵的几毫秒送给了别人。
+             */
+            long hotTime = targetMillis - 2_000L;
+            if (hotTime > now && model.addChildTask(new ModelTask.ChildModelTask(
+                    "AntMemberSecKillHot_" + targetMillis, "antMember",
+                    () -> warmSecKillChannel(targetHour), hotTime))) {
+                Log.i(TAG, "已调度整点前 2s 通道预热");
             }
         } catch (Throwable t) {
             Log.err(TAG, "scheduleSecKill err:", t);
         }
     }
 
-    /** 秒杀执行体：按目标整点匹配权益，补抢跨小时时也不会错配。 */
-    private static void executeSecKill(int targetHour, boolean lastAttempt) {
+    /** 排一次秒杀尝试；已错过的时间点直接跳过（进程晚启动时不补发）。 */
+    private static boolean scheduleSecKillAttempt(ModelTask model, int targetHour, long best,
+                                                  long offset, long now) {
+        long execTime = best + offset;
+        if (execTime < now) {
+            return false;
+        }
+        String taskId = "AntMemberSecKill_" + best + "_" + offset;
+        return model.addChildTask(new ModelTask.ChildModelTask(taskId, "antMember",
+                () -> executeSecKill(targetHour, offset, execTime), execTime));
+    }
+
+    /**
+     * 整点前 2 秒的收尾准备：发一次最轻的会员查询焐热通道，再用最新权益库重建候选。
+     * <p>预热阶段（整点前 15 秒）之后库存可能又变过，这里不重新拉详情（来不及），
+     * 只重建内存候选，保证首枪用的是当前勾选顺序。
+     */
+    private static void warmSecKillChannel(int targetHour) {
         try {
-            doBurstExchange(targetHour);
+            GATE.beginRound();
+            final long[] probeCost = {0L};
+            rpc(MemberActionBudget.CAT_EXCHANGE_BROWSE, "warmProbe", 4, () -> {
+                long t0 = System.currentTimeMillis();
+                try {
+                    return AntMemberRpcCall.queryPointCert(1, 1);
+                } finally {
+                    probeCost[0] = System.currentTimeMillis() - t0;
+                }
+            });
+            buildSecKillCandidates(targetHour, false);
+            Log.i(TAG, "通道预热完成 rtt=" + probeCost[0] + "ms 候选" + secKillCandidates.size() + "件");
+        } catch (Throwable t) {
+            Log.err(TAG, "warmSecKillChannel err:", t);
+        }
+    }
+
+    /**
+     * 整点前预热：拉库、把候选项的 itemId/strategyType 补齐、读一次积分余额。
+     * 这些请求放在整点前，整点那一刻就只剩一次兑换 RPC。
+     */
+    private static void prewarmSecKill(int targetHour, long targetMillis) {
+        try {
+            // 整点前 15 秒就开始让路，到整点后 90 秒结束：其他模块这一轮直接不跑
+            SecKillBurst.begin(SEC_KILL_PREWARM_MS + 95_000L);
+            GATE.beginRound();
+            beginSecKillRound(targetHour);
+            calibrateServerClock();
+            if (MemberBenefitIdMap.getMap().isEmpty() || MemberBenefitIdMap.getDetailMap().isEmpty()) {
+                Log.i(TAG, "秒杀预热：权益库为空，现场补拉");
+                fetchDynamicBenefits();
+            }
+            buildSecKillCandidates(targetHour, true);
+            secKillPointBalance = queryPointBalance();
+            // 进程晚起或刷新任务没排上时，预热这一步兜一次，区间内照样会自动刷新
+            refreshStockWindow(targetMillis);
+            Log.other("会员积分秒杀[" + targetHour + "点]预热完成#候选" + secKillCandidates.size()
+                    + "个#可用积分" + (secKillPointBalance < 0 ? "未知" : secKillPointBalance)
+                    + "#时钟偏差" + (serverOffsetKnown ? serverOffsetMs + "ms" : "未知"));
+            // 预热任务可能因进程重建晚到：仍然对齐到整点前 1 秒再确认一次候选
+            Log.i(TAG, "距整点 " + Math.max(0, targetMillis - System.currentTimeMillis()) + "ms");
+        } catch (Throwable t) {
+            Log.err(TAG, "prewarmSecKill err:", t);
+        }
+    }
+
+    /**
+     * 区间库存刷新：整点前 before 秒到整点后 after 秒之间，每隔 interval 秒重新拉一次本轮候选的详情。
+     *
+     * <p>整点放货后商品的积分/开抢时间/上下架都可能变，只在整点前拉一次库等于拿旧快照空打，
+     * 表现就是「明明有货却一直抢不到」。刷新独立成一个线程，与兑换尝试互不干扰。
+     */
+    private static void refreshStockWindow(long targetMillis) {
+        if (stockRefreshRunning && stockRefreshTarget == targetMillis) {
+            return;
+        }
+        long[] window = stockWindow();
+        final long before = window[0];
+        final long after = window[1];
+        final long interval = window[2];
+        stockRefreshTarget = targetMillis;
+        stockRefreshRunning = true;
+        final TodayLedger.Entry ledgerEntry = TodayLedger.current();
+        Thread thread = new Thread(() -> {
+            try (TodayLedger.Scope ignored = TodayLedger.bind(ledgerEntry)) {
+                long startAt = targetMillis - before;
+                long endAt = targetMillis + after;
+                long wait = startAt - System.currentTimeMillis();
+                if (wait > 0) {
+                    Thread.sleep(wait);
+                }
+                Calendar cal = Calendar.getInstance();
+                cal.setTimeInMillis(targetMillis);
+                int hour = cal.get(Calendar.HOUR_OF_DAY);
+                int round = 0;
+                while (System.currentTimeMillis() <= endAt) {
+                    round++;
+                    if (round == 1 && (MemberBenefitIdMap.getMap().isEmpty()
+                            || MemberBenefitIdMap.getDetailMap().isEmpty())) {
+                        Log.i(TAG, "库存刷新：权益库为空，先全量拉一次");
+                        fetchDynamicBenefits();
+                    }
+                    int cached = secKillCandidates.size();
+                    int refreshed = refreshStockForHour(hour);
+                    // 一件都没刷新到（自动名单为空）时每轮都打会把日志刷满，这里抽稀
+                    if (refreshed > 0 || round == 1 || round % 6 == 0) {
+                        Log.i(TAG, "库存刷新#" + round + " 详情" + refreshed + "件 候选"
+                                + cached + "→" + secKillCandidates.size());
+                    }
+                    long left = endAt - System.currentTimeMillis();
+                    if (left <= 0) {
+                        break;
+                    }
+                    Thread.sleep(Math.min(interval, left));
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } catch (Throwable t) {
+                Log.err(TAG, "库存刷新线程异常", t);
+            } finally {
+                stockRefreshRunning = false;
+            }
+        }, "Sesame-SecKillStock");
+        thread.setDaemon(true);
+        thread.start();
+        Log.i(TAG, "库存刷新已启动：整点前" + before / 1000 + "s ~ 后" + after / 1000
+                + "s，每" + interval / 1000 + "s 一次");
+    }
+
+    /**
+     * 刷一轮本小时候选商品的详情，随后重建候选。
+     * <p>库存/积分/开抢时间一律以服务端最新返回为准；只刷命中本整点的商品，避免无谓请求。
+     *
+     * @return 成功刷到详情的件数
+     */
+    private static int refreshStockForHour(int hour) {
+        int done = 0;
+        try {
+            STOCK_GATE.beginRound();
+            List<String> ids = new ArrayList<>();
+            for (SecKillCandidate candidate : secKillCandidates) {
+                if (candidate.belongsTo(hour) && !ids.contains(candidate.benefitId)) {
+                    ids.add(candidate.benefitId);
+                }
+            }
+            if (ids.isEmpty()) {
+                // 候选没建起来（还没预热）时按权益列表的勾选顺序刷，否则每轮都是「详情0件 候选0→0」空转
+                AntMember member = Model.getModel(AntMember.class);
+                Set<String> selected = member == null
+                        ? null : member.getMemberPointExchangeBenefitList().getValue();
+                if (selected != null) {
+                    for (String benefitId : selected) {
+                        if (benefitId != null && !benefitId.trim().isEmpty() && !ids.contains(benefitId.trim())) {
+                            ids.add(benefitId.trim());
+                        }
+                    }
+                }
+            }
+            if (ids.isEmpty()) {
+                // 再兜一层：权益库里的开抢整点（多数版本没有这个字段，命中不了就算了）
+                for (String benefitId : MemberBenefitIdMap.getMap().keySet()) {
+                    if (parsePositive(MemberBenefitIdMap.getGrabHour(benefitId)) == hour) {
+                        ids.add(benefitId);
+                    }
+                }
+            }
+            for (String benefitId : ids) {
+                if (STOCK_GATE.isStopped()) {
+                    break;
+                }
+                try {
+                    String raw = stockRpc("detail:" + benefitId, 2,
+                            () -> AntMemberRpcCall.querySingleBenefitDetail(benefitId));
+                    if (raw != null && !raw.isEmpty()) {
+                        parseAndAddBenefit(raw);
+                        done++;
+                    }
+                } catch (Throwable t) {
+                    Log.i(TAG, "刷新[" + benefitId + "]详情失败：" + t);
+                }
+            }
+            if (done > 0) {
+                buildSecKillCandidates(hour, false);
+                MemberBenefitIdMap.save(UserIdMap.getCurrentUid());
+            }
+        } catch (Throwable t) {
+            Log.err(TAG, "refreshStockForHour err:", t);
+        }
+        return done;
+    }
+
+    /** 读「库存刷新区间」：支持 前秒,后秒,间隔秒 / 只填间隔 / 留空，统一由配置规则解析。 */
+    private static long[] stockWindow() {
+        String raw = null;
+        try {
+            AntMember member = Model.getModel(AntMember.class);
+            raw = member == null ? null : member.getMemberPointExchangeStockRefresh().getValue();
+        } catch (Throwable ignored) {
+            // 配置未加载时用默认区间
+        }
+        int[] window = MemberSecKillTimes.stockWindow(raw);
+        return new long[]{window[0] * 1000L, window[1] * 1000L, window[2] * 1000L};
+    }
+
+    /**
+     * 当前配置的实际秒杀时间点：10 点 / 20 点开关 + 自定义时间点合并后的结果。
+     * 调度、校时、唤醒闹钟都走这一个口径。
+     */
+    public static String secKillTimesFor(AntMember member) {
+        if (member == null) {
+            return "";
+        }
+        boolean ten = !Boolean.FALSE.equals(member.getMemberSecKillAtTen().getValue());
+        boolean twenty = !Boolean.FALSE.equals(member.getMemberSecKillAtTwenty().getValue());
+        return MemberSecKillTimes.resolve(ten, twenty,
+                member.getMemberPointExchangeSecKillTimes().getValue());
+    }
+
+    /** 秒杀执行体：按校准后的服务端时刻自旋对齐，再执行本轮尝试。 */
+    private static void executeSecKill(int targetHour, long offset, long execTime) {
+        try {
+            // 预热任务可能没赶上（进程刚起），这里再兜一次让路窗口
+            SecKillBurst.begin(95_000L);
+            // 校准到服务端时间：本机快/慢多少就整体挪多少
+            // 校准到服务端时间：本机快/慢多少就整体挪多少；校时结果过期则按本机时间打
+            long fireLocal = ServerClockSync.localFireMillis(execTime, serverOffsetMs,
+                    serverOffsetKnown, serverOffsetSyncedAt);
+            spinUntil(fireLocal);
+            long delta = System.currentTimeMillis() - fireLocal;
+            Log.i(TAG, "秒杀触达+" + offset + "ms#实际偏差" + delta + "ms"
+                    + (serverOffsetKnown ? "#已校时" + serverOffsetMs + "ms" : "#未校时"));
+            doBurstExchange(targetHour, offset);
         } catch (Throwable t) {
             Log.err(TAG, "executeSecKill err:", t);
         } finally {
-            // 仅窗口末次尝试滚动到下一轮，避免每个补抢任务都重复创建下一轮任务。
-            if (lastAttempt) {
+            // 仅窗口末次尝试滚动到下一轮，避免同一整点的多次尝试各排一遍下一轮
+            if (offset >= SEC_KILL_RETRY_WINDOW_MS) {
                 rescheduleSecKill();
             }
         }
     }
 
-    /** 当前整点执行完后，重排下一个秒杀时间点（支持多时间点如 10:00,20:00）。 */
+    /** 最后几十毫秒用自旋对齐，避免 Thread.sleep 的毫秒抖动错过库存。 */
+    private static void spinUntil(long targetMillis) {
+        long remain = targetMillis - System.currentTimeMillis();
+        if (remain <= 0) {
+            return;
+        }
+        /*
+         * 任务有可能早到（调度粒度、进程被唤醒的时刻都可能偏早几百毫秒）。
+         * 原实现只在「剩余 ≤50ms」时才自旋，早到时会直接发请求，等于在整点前就白白打掉首枪。
+         * 这里先把大段时间睡掉，最后 20ms 再自旋，保证请求尽量落在整点之后。
+         */
+        if (remain > 25) {
+            try {
+                Thread.sleep(remain - 20);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        while (System.currentTimeMillis() < targetMillis) {
+            Thread.yield();
+        }
+    }
+
+    /**
+     * 用一次轻量 RPC 的 serverTime 校准本机时钟（按往返中点算，误差约 RTT/2）。
+     * <p>服务端按它自己的整点放库存，手机时间偏 1 秒就整轮落空，所以这一步比多打几次更重要。
+     */
+    private static void calibrateServerClock() {
+        try {
+            // 单点采样赶上网络抖动时，RTT/2 的误差就直接让整点打空；
+            // 采三次、丢弃异常值、按 RTT 取前几个的中位数，稳定得多
+            java.util.List<ServerClockSync.Sample> samples = new java.util.ArrayList<>(3);
+            for (int i = 0; i < 3; i++) {
+                long t0 = System.currentTimeMillis();
+                String raw = rpc(MemberActionBudget.CAT_EXCHANGE_BALANCE, "calibrate", 30,
+                        AntMemberRpcCall::queryMemberInfo);
+                long t1 = System.currentTimeMillis();
+                if (raw == null || raw.isEmpty()) {
+                    continue;
+                }
+                Long server = null;
+                try {
+                    JSONObject jo = parse(raw);
+                    server = optServerTime(jo);
+                    if (server == null && jo != null) {
+                        server = optServerTime(jo.optJSONObject("data"));
+                    }
+                } catch (Throwable ignored) {
+                    // 非 JSON（风控页等）时放弃这一次采样
+                }
+                if (server == null || server <= 0) {
+                    continue;
+                }
+                samples.add(new ServerClockSync.Sample(t0, server, t1));
+            }
+            long offset = ServerClockSync.medianOffset(samples);
+            if (offset == Long.MIN_VALUE) {
+                return;
+            }
+            serverOffsetMs = offset;
+            serverOffsetKnown = true;
+            serverOffsetSyncedAt = System.currentTimeMillis();
+            saveSecKillState();
+            Log.i(TAG, "时钟校准 offset=" + offset + "ms 样本=" + samples.size());
+        } catch (Throwable t) {
+            Log.err(TAG, "calibrateServerClock err:", t);
+        }
+    }
+
+    /** 兼容 serverTime / currentTime / currentTimeMills（秒或毫秒；支付宝把 Mills 拼成了这样）。 */
+    private static Long optServerTime(JSONObject jo) {
+        if (jo == null) {
+            return null;
+        }
+        long v = jo.optLong("serverTime", 0L);
+        if (v <= 0) {
+            v = jo.optLong("currentTime", 0L);
+        }
+        if (v <= 0) {
+            // 真实响应里用的是 currentTimeMills（多了一个 s），只认 currentTime 会一直「未校时」
+            v = jo.optLong("currentTimeMills", 0L);
+        }
+        if (v <= 0) {
+            v = jo.optLong("currentTimeMillis", 0L);
+        }
+        if (v <= 0) {
+            v = jo.optLong("timestamp", 0L);
+        }
+        if (v <= 0) {
+            return null;
+        }
+        return v < 100_000_000_000L ? v * 1000L : v;
+    }
+
+    /** 当前整点执行完后，重排下一个秒杀时间点（支持多时间点如 10:00:00,20:00:00）。 */
     private static void rescheduleSecKill() {
         try {
             AntMember member = Model.getModel(AntMember.class);
             if (member == null) {
                 return;
             }
-            String times = member.getMemberPointExchangeSecKillTimes().getValue();
+            String times = secKillTimesFor(member);
             boolean enabled = member.getMemberPointExchangeSecKill().getValue();
             scheduleSecKill(member, times, enabled);
         } catch (Throwable t) {
@@ -904,90 +1968,576 @@ public class AntMemberExchange {
         }
     }
 
-    /** 批量兑换 grabHour 等于目标小时的权益；每日成功标记避免补抢重复兑换。 */
-    private static void doBurstExchange(int hour) {
-        try {
-            // 权益库由会员主任务提前拉取并持久化。整点只做兑换，避免几十次拉库请求错过秒杀时机；
-            // 首次使用或缓存被清空时才在现场补拉。
-            if (MemberBenefitIdMap.getMap().isEmpty() || MemberBenefitIdMap.getDetailMap().isEmpty()) {
-                fetchDynamicBenefits();
-            }
-            int pointBalance = queryPointBalance();
-            if (pointBalance < 0) {
-                return;
-            }
-            int done = 0;
-            // 额外兑换名单：秒杀到点优先抢用户勾选的权益（按名称）
-            AntMember member = Model.getModel(AntMember.class);
-            if (member != null) {
-                String custom = member.getMemberPointExchangeCustom().getValue();
-                if (custom != null && !custom.trim().isEmpty()) {
-                    String[] names = custom.split("[,，;；]");
-                    for (String n : names) {
-                        String name = n.trim();
-                        if (name.isEmpty()) {
-                            continue;
-                        }
-                        String benefitId = MemberBenefitIdMap.getBenefitId(name);
-                        if (benefitId == null) {
-                            benefitId = MemberBenefitIdMap.searchBenefitByKeyword(name);
-                        }
-                        if (benefitId != null && !Status.canMemberPointExchangeBenefitToday(benefitId)) {
-                            continue;
-                        }
-                        int consumed = exchangeSingleTarget(name, pointBalance, 300);
-                        if (consumed > 0) {
-                            pointBalance -= consumed;
-                            done++;
-                        }
+    /**
+     * 构建候选：勾选顺序优先，其次旧版自动名单与按名称兑换，最后是开抢整点命中的商品。
+     * prewarm=true 时允许现场搜索/补详情（整点前有时间），到点阶段只读缓存。
+     */
+    private static void buildSecKillCandidates(int hour, boolean prewarm) {
+        secKillCandidates.clear();
+        secKillCacheHour = hour;
+        secKillEmptyLogged = false;
+        Set<String> benefitIds = new LinkedHashSet<>();
+
+        AntMember member = Model.getModel(AntMember.class);
+        if (member != null) {
+            /*
+             * 配置页「会员积分 | 权益列表」的勾选顺序就是抢购顺序：
+             * 先勾的排前面，首枪并发也按这个顺序发，不再被「混合支付排后面」打乱。
+             */
+            Set<String> selected = member.getMemberPointExchangeBenefitList().getValue();
+            if (selected != null) {
+                for (String benefitId : selected) {
+                    if (benefitId != null && !benefitId.trim().isEmpty()) {
+                        benefitIds.add(benefitId.trim());
                     }
                 }
             }
-            for (String benefitId : MemberBenefitIdMap.getMap().keySet()) {
-                String grabHour = MemberBenefitIdMap.getGrabHour(benefitId);
-                if (grabHour.isEmpty() || "-1".equals(grabHour)) {
+            // 「额外兑换商品」补在勾选之后：用来兜住权益列表里没出现的商品
+            Set<String> extra = member.getMemberPointExchangeExtraList().getValue();
+            if (extra != null) {
+                for (String benefitId : extra) {
+                    if (benefitId != null && !benefitId.trim().isEmpty()) {
+                        benefitIds.add(benefitId.trim());
+                    }
+                }
+            }
+        }
+        // 议题 #25：候选只来自「权益列表」与「额外兑换」两个勾选集合。
+        // 原实现在这之后还会遍历整个权益库，把同场次（grabHour 命中整点）的商品无条件加入候选，
+        // 结果是不勾选也会被自动兑换；两个列表都为空时更会变成整库乱抢。
+        if (benefitIds.isEmpty()) {
+            return;
+        }
+
+        // 场次未知的商品先单独放着：一个已知候选都没有时才按配置整点兜底
+        java.util.List<SecKillCandidate> unknownHourItems = new java.util.ArrayList<>();
+        for (String benefitId : benefitIds) {
+            if (!Status.canMemberPointExchangeBenefitToday(benefitId)) {
+                continue;
+            }
+            String name = MemberBenefitIdMap.getRealName(benefitId);
+            if (name == null || name.isEmpty()) {
+                name = benefitId;
+            }
+            String itemId = MemberBenefitIdMap.getItemId(benefitId);
+            if (prewarm && itemId.isEmpty()) {
+                // 详情缺失：整点前补一次，避免到点还要多花一个 RPC
+                parseAndAddBenefit(rpc(MemberActionBudget.CAT_EXCHANGE_DETAIL,
+                        "detail:" + benefitId, 4,
+                        () -> AntMemberRpcCall.querySingleBenefitDetail(benefitId)));
+                itemId = MemberBenefitIdMap.getItemId(benefitId);
+            }
+            if (itemId.isEmpty()) {
+                Log.i(TAG, "[" + name + "] 没有 itemId，无法兑换，不参与秒杀");
+                continue;
+            }
+            String yuan = MemberBenefitIdMap.getYuan(benefitId);
+            // 兑换方式按策略推断，缺策略不再拦：服务端已不稳定返回 strategyType
+            String strategyType = MemberGrabRules.exchangeType(
+                    MemberBenefitIdMap.getStrategyType(benefitId), yuan);
+            int grabHour = parsePositive(MemberBenefitIdMap.getGrabHour(benefitId));
+            SecKillCandidate candidate = new SecKillCandidate(benefitId, name, itemId, strategyType,
+                    parsePositive(MemberBenefitIdMap.getPoint(benefitId)), yuan, grabHour);
+            if (MemberGrabRules.fallbackEligible(MemberBenefitIdMap.getGrabHour(benefitId), false)) {
+                unknownHourItems.add(candidate);
+            } else {
+                secKillCandidates.add(candidate);
+            }
+        }
+        if (secKillCandidates.isEmpty() && !unknownHourItems.isEmpty()) {
+            // 兜底：已知场次一件都没有，就把场次未知的商品挂到当前配置的整点，
+            // 否则「勾了但永远不抢」——服务端不再返回 grabHour 时这是唯一能打出去的路
+            for (SecKillCandidate c : unknownHourItems) {
+                secKillCandidates.add(c.atHour(hour));
+            }
+            Log.record("会员积分秒杀[" + hour + "点]#" + unknownHourItems.size()
+                    + "件商品未取到开抢整点，按配置整点兜底");
+        }
+        // 候选列表写一条明细：用户能直接对照配置页的勾选顺序，确认到点会按什么顺序抢
+        if (!secKillCandidates.isEmpty()) {
+            StringBuilder plan = new StringBuilder("会员积分秒杀[" + hour + "点]候选顺序：");
+            for (int i = 0; i < secKillCandidates.size(); i++) {
+                SecKillCandidate c = secKillCandidates.get(i);
+                plan.append(i == 0 ? "" : " → ")
+                        .append(i + 1).append('.').append(c.name)
+                        .append('(').append(c.point).append("积分")
+                        .append(c.mixedPay() ? "+现金" : "")
+                        .append(')');
+            }
+            Log.record(plan.toString());
+        }
+        if (!unknownHourItems.isEmpty() && !secKillCandidates.isEmpty()) {
+            Log.record("会员积分秒杀[" + hour + "点]#" + unknownHourItems.size()
+                    + "件场次未知的商品本整点不打（有确定场次的候选优先）");
+        }
+    }
+
+    /**
+     * 一轮秒杀尝试：对候选逐个直接发兑换。
+     *
+     * @param offsetMs 距整点的偏移，用于区分连打/末次（混合支付只在末次尝试）
+     */
+    private static void doBurstExchange(int hour, long offsetMs) {
+        try {
+            boolean finalPass = offsetMs >= SEC_KILL_RETRY_WINDOW_MS;
+            beginSecKillRound(hour);
+            ensureSecKillStateLoaded();
+            ensureDeadHour(hour);
+            if (secKillCacheHour != hour || secKillCandidates.isEmpty()) {
+                buildSecKillCandidates(hour, false);
+            }
+            if (secKillCandidates.isEmpty()) {
+                if (!secKillEmptyLogged) {
+                    secKillEmptyLogged = true;
+                    AntMember member = Model.getModel(AntMember.class);
+                    Set<String> selected = member == null
+                            ? null : member.getMemberPointExchangeBenefitList().getValue();
+                    boolean noSelection = selected == null || selected.isEmpty();
+                    Log.record("会员积分秒杀[" + hour + "点]#没有可抢商品"
+                            + (noSelection
+                            ? "（配置-会员-「会员积分 | 权益列表」还没勾选商品，先进权益列表刷新并勾选）"
+                            : "（已勾选商品缺少 itemId/详情，进权益列表点一次「刷新权益库」）"));
+                }
+                return;
+            }
+            if (secKillPointBalance < 0) {
+                secKillPointBalance = queryPointBalance(false);
+            }
+            if (secKillPointBalance < 0 && !finalPass) {
+                // 积分未知但仍在连打阶段：不阻塞，先按候选里的积分下限尝试
+                Log.i(TAG, "秒杀积分余额未知，按候选价格直接尝试");
+            }
+            long startedAt = System.currentTimeMillis();
+            int done = 0;
+            int skipped = 0;
+            java.util.Map<String, Integer> codes = new java.util.HashMap<>();
+            java.util.List<SecKillCandidate> todo = new java.util.ArrayList<>();
+            for (SecKillCandidate candidate : secKillCandidates) {
+                if (!Status.canMemberPointExchangeBenefitToday(candidate.benefitId)) {
                     continue;
                 }
-                if (parsePositive(grabHour) != hour) {
+                if (!candidate.belongsTo(hour)) {
                     continue;
                 }
-                if (!Status.canMemberPointExchangeBenefitToday(benefitId)) {
+                // 已确认无货/下架/超限购的商品，本整点剩余补枪不再浪费通道
+                if (secKillDeadIds.contains(candidate.benefitId)) {
+                    skipped++;
                     continue;
                 }
-                String name = MemberBenefitIdMap.getRealName(benefitId);
-                if (name == null || name.isEmpty()) {
-                    name = benefitId;
+                if (candidate.point > 0 && secKillPointBalance > 0 && candidate.point > secKillPointBalance) {
+                    skipped++;
+                    continue;
                 }
-                int consumed = exchangeSingleTarget(name, pointBalance, 300);
+                todo.add(candidate);
+            }
+            java.util.Set<String> attempted = new java.util.HashSet<>();
+            if (offsetMs == 0 && todo.size() > 1 && !SECKILL_GATE.isStopped()) {
+                // 首枪并发：勾选靠前的几件同时发，省掉串行排队的那几百毫秒
+                done = firstShotParallel(hour, todo, codes, attempted);
+            }
+            for (SecKillCandidate candidate : todo) {
+                if (secKillRiskHour == hour || SECKILL_GATE.isStopped()) {
+                    break;
+                }
+                // 已经抢到并进入设备级静默，本整点不再继续占用通道
+                if (attempted.contains(candidate.benefitId)) {
+                    // 首枪已经打过这件，同一枪不再重复占用通道
+                    continue;
+                }
+                if (secKillDeadIds.contains(candidate.benefitId)) {
+                    continue;
+                }
+                if (!Status.canMemberPointExchangeBenefitToday(candidate.benefitId)) {
+                    continue;
+                }
+                int consumed = secKillExchange(hour, candidate, codes);
                 if (consumed > 0) {
-                    pointBalance -= consumed;
+                    secKillPointBalance -= consumed;
                     done++;
                 }
             }
-            Log.other("会员积分秒杀[" + hour + "点]完成，成功" + done + "个");
+            // 每一枪都写清候选/成功/跳过/耗时，失败时能直接看出是没货、余额不够还是通道慢
+            Log.i(TAG, "秒杀+" + offsetMs + "ms：候选" + todo.size() + "件，成功" + done
+                    + "件，跳过" + skipped + "件，耗时" + (System.currentTimeMillis() - startedAt) + "ms"
+                    + (secKillRiskHour == hour ? "（命中风控，本整点停止尝试）"
+                    : SECKILL_GATE.isStopped() ? "（闸门熔断：" + SECKILL_GATE.pacerStopReason() + "，本整点剩余尝试跳过）"
+                    : ""));
+            if (finalPass) {
+                int pending = 0;
+                for (SecKillCandidate candidate : secKillCandidates) {
+                    if (!candidate.belongsTo(hour) || !Status.canMemberPointExchangeBenefitToday(candidate.benefitId)) {
+                        continue;
+                    }
+                    if (!secKillDeadIds.contains(candidate.benefitId)) {
+                        pending++;
+                    }
+                }
+                Log.other("会员积分秒杀[" + hour + "点]结束：成功" + done + "件"
+                        + "，无货/下架" + secKillDeadIds.size() + "件"
+                        + "，仍在售未抢到" + pending + "件"
+                        + (codes.isEmpty() ? "" : "#失败原因" + describeCodes(codes)));
+                if (!codes.isEmpty()) {
+                    TodayLedger.failure("秒杀[" + hour + "点]结束：" + describeCodes(codes));
+                }
+            }
         } catch (Throwable t) {
             Log.err(TAG, "doBurstExchange err:", t);
         }
     }
 
+    /** 换整点时清空「无货」结论，避免把上一轮的失败带到下一轮。 */
+    private static void ensureDeadHour(int hour) {
+        if (secKillDeadHour != hour) {
+            secKillDeadHour = hour;
+            secKillDeadIds.clear();
+            saveSecKillState();
+        }
+    }
+
+    /**
+     * 读取上次落盘的秒杀状态（每进程一次）。
+     * <p>只在两种情况采用：校时结果还在 TTL 内；无货结论属于同一个整点。
+     * 跨整点或过期的一律丢弃，宁可从零开始，也不拿旧结论误伤本轮。
+     */
+    private static void ensureSecKillStateLoaded() {
+        if (secKillStateLoaded) {
+            return;
+        }
+        secKillStateLoaded = true;
+        try {
+            java.io.File file = new java.io.File(
+                    io.github.daqinshihuang.sesame.util.FileUtil.MAIN_DIRECTORY_FILE, SEC_KILL_STATE_FILE);
+            if (!file.isFile()) {
+                return;
+            }
+            SecKillStateStore.State state = SecKillStateStore.deserialize(
+                    io.github.daqinshihuang.sesame.util.FileUtil.readFromFile(file));
+            if (state == null) {
+                return;
+            }
+            long now = System.currentTimeMillis();
+            if (state.known && !ServerClockSync.expired(state.syncedAt, now)) {
+                serverOffsetMs = state.offsetMs;
+                serverOffsetKnown = true;
+                serverOffsetSyncedAt = state.syncedAt;
+            }
+            int hour = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY);
+            if (state.hour >= 0 && state.hour == hour && !state.deadIds.isEmpty()) {
+                secKillDeadHour = state.hour;
+                secKillDeadIds.clear();
+                secKillDeadIds.addAll(state.deadIds);
+                Log.i(TAG, "恢复本整点无货记录 " + secKillDeadIds.size() + " 件");
+            }
+        } catch (Throwable t) {
+            Log.err(TAG, "ensureSecKillStateLoaded err:", t);
+        }
+    }
+
+    /** 落盘当前的无货商品与校时结果，供进程被杀后恢复。 */
+    private static void saveSecKillState() {
+        try {
+            SecKillStateStore.State state = new SecKillStateStore.State(secKillDeadHour,
+                    serverOffsetMs, serverOffsetKnown, serverOffsetSyncedAt,
+                    new java.util.LinkedHashSet<>(secKillDeadIds));
+            io.github.daqinshihuang.sesame.util.FileUtil.write2File(SecKillStateStore.serialize(state),
+                    new java.io.File(io.github.daqinshihuang.sesame.util.FileUtil.MAIN_DIRECTORY_FILE,
+                            SEC_KILL_STATE_FILE));
+        } catch (Throwable t) {
+            Log.err(TAG, "saveSecKillState err:", t);
+        }
+    }
+
+    /** 把结果码汇总成中文原因，日志页一眼能看懂，不用再猜 code。 */
+    private static String describeCodes(java.util.Map<String, Integer> codes) {
+        StringBuilder sb = new StringBuilder();
+        for (java.util.Map.Entry<String, Integer> entry : codes.entrySet()) {
+            if (sb.length() > 0) {
+                sb.append('；');
+            }
+            sb.append(codeText(entry.getKey())).append('×').append(entry.getValue());
+        }
+        return sb.toString();
+    }
+
+    /** 常见失败码翻译；未知码原样输出，方便定位新增场景。 */
+    private static String codeText(String code) {
+        if (code == null || code.isEmpty()) {
+            return "未返回结果码";
+        }
+        switch (code) {
+            case "SYSTEM_ERROR":
+                return "系统错误";
+            case "SYSTEM_BUSY":
+                return "系统繁忙";
+            case "TIMEOUT":
+                return "请求超时";
+            case "NETWORK_ERROR":
+                return "网络异常";
+            case "PROCESS_FAILED":
+                return "处理失败";
+            case "SOLD_OUT":
+            case "STOCK_EMPTY":
+            case "BENEFIT_SOLD_OUT":
+                return "已抢光";
+            case "OFF_SHELF":
+            case "BENEFIT_OFF_SHELF":
+            case "BENEFIT_NOT_EXIST":
+                return "已下架";
+            case "LIMIT_EXCEEDED":
+                return "超出限购";
+            case "POINT_NOT_ENOUGH":
+                return "积分不足";
+            case "UNKNOWN":
+                return "未知结果";
+            default:
+                return code;
+        }
+    }
+
+    /** 抢不到且本整点重试无意义的结果：已抢光 / 已下架 / 超出限购 / 积分不足。 */
+    private static boolean isTerminalFailure(JSONObject jo, String code) {
+        if (code != null) {
+            switch (code) {
+                case "SOLD_OUT":
+                case "STOCK_EMPTY":
+                case "BENEFIT_SOLD_OUT":
+                case "OFF_SHELF":
+                case "BENEFIT_OFF_SHELF":
+                case "BENEFIT_NOT_EXIST":
+                case "LIMIT_EXCEEDED":
+                case "POINT_NOT_ENOUGH":
+                    return true;
+                default:
+                    break;
+            }
+        }
+        if (jo == null) {
+            return false;
+        }
+        String text = jo.optString("desc") + jo.optString("resultDesc") + jo.optString("errorMessage");
+        return text.contains("抢光") || text.contains("抢完") || text.contains("兑完")
+                || text.contains("下架") || text.contains("库存不足") || text.contains("超出限购");
+    }
+
+    /**
+     * 首枪并发：把靠前的几件商品同时发出去（线程各自独立 RPC），最多等 2.5 秒。
+     * 抢购比的是「谁的请求先到」，串行点 3 件等于自废 600ms。
+     */
+    private static int firstShotParallel(int hour, java.util.List<SecKillCandidate> todo,
+                                         java.util.Map<String, Integer> codes,
+                                         java.util.Set<String> attempted) {
+        // 首枪只并发「纯积分」商品：混合支付会拉起收银台，同时开多个会把手机刷满跳转
+        java.util.List<SecKillCandidate> heads = new java.util.ArrayList<>();
+        for (SecKillCandidate candidate : todo) {
+            if (!candidate.mixedPay()) {
+                heads.add(candidate);
+            }
+            if (heads.size() >= SEC_KILL_FIRST_SHOT_PARALLEL) {
+                break;
+            }
+        }
+        int n = heads.size();
+        if (n <= 1) {
+            // 只有一件（或全是混合支付）时不值得起线程，串行打即可
+            return 0;
+        }
+        java.util.concurrent.atomic.AtomicInteger ok = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.Map<String, Integer> syncCodes = java.util.Collections.synchronizedMap(codes);
+        java.util.Set<String> syncAttempted = java.util.Collections.synchronizedSet(attempted);
+        // 固定 5 线程的 daemon 池：整点后密集连打时不再反复 new Thread；
+        // 语义不变——每件独立 RPC、最多等 2.5 秒、超时后不再等待
+        java.util.List<Runnable> tasks = new java.util.ArrayList<>(n);
+        final TodayLedger.Entry ledgerEntry = TodayLedger.current();
+        StringBuilder names = new StringBuilder();
+        for (int i = 0; i < n; i++) {
+            final SecKillCandidate candidate = heads.get(i);
+            syncAttempted.add(candidate.benefitId);
+            names.append(i == 0 ? "" : "、").append(candidate.name);
+            tasks.add(() -> {
+                try (TodayLedger.Scope ignored = TodayLedger.bind(ledgerEntry)) {
+                    int used = secKillExchange(hour, candidate, syncCodes);
+                    if (used > 0) {
+                        ok.incrementAndGet();
+                        secKillPointBalance -= used;
+                    }
+                }
+            });
+        }
+        SecKillExecutor.runAndWait(tasks, SecKillExecutor.DEFAULT_JOIN_TIMEOUT_MS);
+        Log.i(TAG, "首枪并发" + n + "件（" + names + "），成功" + ok.get());
+        return ok.get();
+    }
+
+    /** 秒杀单品兑换：只用预热好的 itemId/strategyType 直接调兑换接口。
+     * 返回消耗积分；0 表示没抢到。
+     */
+    private static int secKillExchange(int hour, SecKillCandidate candidate,
+                                       java.util.Map<String, Integer> codes) {
+        long startedAt = System.currentTimeMillis();
+        try {
+            if (candidate.mixedPay()) {
+                // 混合支付：下单成功后立刻拉起官方收银台，用户马上输密码即可锁单
+                int consumed = startMixedPayment(candidate.name, candidate.benefitId, candidate.itemId,
+                        candidate.point, secKillPointBalance);
+                if (consumed > 0) {
+                    notifySecKillSuccess(candidate, true);
+                }
+                return consumed;
+            }
+            JSONObject jo = secKillRpc(candidate, candidate.strategyType);
+            if (jo == null) {
+                return 0;
+            }
+            if (MessageUtil.checkResultCode(TAG, jo)) {
+                if (!confirmGranted(candidate.name, candidate.point, secKillPointBalance, jo)) {
+                    TodayLedger.failure("秒杀[" + candidate.name + "]回执成功但未核实到账，请在支付宝兑换记录确认");
+                    return 0;
+                }
+                Status.memberPointExchangeBenefitToday(candidate.benefitId);
+                TodayLedger.actual("积分兑换商品", 1, "件", "秒杀[" + candidate.name + "]纯积分兑换成功，实耗"
+                        + candidate.point + "积分，耗时" + (System.currentTimeMillis() - startedAt) + "ms");
+                TodayLedger.actual("兑换消耗积分", candidate.point, "积分", null);
+                notifySecKillSuccess(candidate, false);
+                Log.other("会员积分秒杀[" + candidate.name + "]#花费[" + candidate.point + "积分]"
+                        + "#用时" + (System.currentTimeMillis() - startedAt) + "ms");
+                return candidate.point;
+            }
+            if (MessageUtil.isRiskControl(jo)) {
+                if (secKillRiskHour != hour) {
+                    secKillRiskHour = hour;
+                    Log.record("会员积分秒杀[" + hour + "点]#命中风控验证，本整点停止尝试");
+                }
+                return 0;
+            }
+            String resultCode = jo.optString("resultCode");
+            // 瞬时失败（超时/系统错误/空码）立刻原地重试一次：整点那几秒里等下一档 offset 太浪费
+            if (isTransientFailure(resultCode)) {
+                JSONObject joRetry = secKillRpc(candidate, candidate.strategyType);
+                if (joRetry == null) {
+                    return 0;
+                }
+                if (MessageUtil.checkResultCode(TAG, joRetry)) {
+                    if (!confirmGranted(candidate.name, candidate.point, secKillPointBalance, joRetry)) {
+                        TodayLedger.failure("秒杀[" + candidate.name + "]重试回执成功但未核实到账，请在支付宝兑换记录确认");
+                        return 0;
+                    }
+                    Status.memberPointExchangeBenefitToday(candidate.benefitId);
+                    TodayLedger.actual("积分兑换商品", 1, "件", "秒杀[" + candidate.name + "]重试兑换成功，实耗"
+                            + candidate.point + "积分");
+                    TodayLedger.actual("兑换消耗积分", candidate.point, "积分", null);
+                    notifySecKillSuccess(candidate, false);
+                    Log.other("会员积分秒杀[" + candidate.name + "]#重试成功，花费" + candidate.point + "积分");
+                    return candidate.point;
+                }
+                resultCode = joRetry.optString("resultCode", resultCode);
+                jo = joRetry;
+            }
+            // 策略不匹配时按混合支付再抢一次（原逻辑保留，仅一次）
+            if ("PARAM_ILLEGAL".equals(resultCode) || "SYSTEM_ERROR".equals(resultCode)) {
+                JSONObject jo2 = secKillRpc(candidate, "POINT_CASH_PAY");
+                if (jo2 != null && MessageUtil.checkResultCode(TAG, jo2)) {
+                    Status.memberPointExchangeBenefitToday(candidate.benefitId);
+                    TodayLedger.pending("秒杀[" + candidate.name + "]已切换混合支付并待付款，需"
+                            + candidate.point + "积分；未计为实际消耗");
+                    notifySecKillSuccess(candidate, true);
+                    Log.other("会员积分秒杀[" + candidate.name + "]#切换混合支付成功");
+                    return candidate.point;
+                }
+                if (jo2 != null && isTerminalFailure(jo2, jo2.optString("resultCode"))) {
+                    markDead(candidate, jo2, jo2.optString("resultCode"));
+                    return 0;
+                }
+            }
+            String code = resultCode.isEmpty() ? "UNKNOWN" : resultCode;
+            Log.i(TAG, "秒杀[" + candidate.name + "]未抢到 " + code + "(" + codeText(code) + ") "
+                    + jo.optString("desc") + " 用时" + (System.currentTimeMillis() - startedAt) + "ms");
+            // 失败码汇总：区分「已抢光 / 已下架 / 限购 / 风控」，决定下一枪还要不要打
+            if (isTerminalFailure(jo, code)) {
+                markDead(candidate, jo, code);
+                return 0;
+            }
+            Integer c = codes.get(code);
+            codes.put(code, c == null ? 1 : c + 1);
+        } catch (Throwable t) {
+            Log.err(TAG, "secKillExchange err:", t);
+        }
+        return 0;
+    }
+
+    /** 按配置发送秒杀成功通知；混合支付与支付策略回退都明确提示尽快付款。 */
+    private static void notifySecKillSuccess(SecKillCandidate candidate, boolean pendingPayment) {
+        try {
+            AntMember member = Model.getModel(AntMember.class);
+            if (member == null || !Boolean.TRUE.equals(member.getMemberSecKillSuccessNotify().getValue())) {
+                return;
+            }
+            StringBuilder content = new StringBuilder("已抢到「").append(candidate.name).append("」");
+            if (candidate.point > 0) {
+                content.append(pendingPayment ? "，需" : "，已消耗")
+                        .append(candidate.point).append("积分");
+            }
+            if (pendingPayment) {
+                if (isPositiveAmount(candidate.yuan)) {
+                    content.append(" + ").append(candidate.yuan).append("元");
+                }
+                content.append("，请尽快在支付宝完成支付");
+            }
+            NotificationUtil.notifyMemberSecKillSuccess(content.toString());
+        } catch (Throwable t) {
+            // 通知失败不能影响已经成功的兑换结果
+            Log.i(TAG, "秒杀成功通知发送失败：" + t);
+        }
+    }
+
+    /** 记录「本整点不用再抢」的商品，并写一条明确日志。 */
+    private static void markDead(SecKillCandidate candidate, JSONObject jo, String code) {
+        if (secKillDeadIds.add(candidate.benefitId)) {
+            saveSecKillState();
+            TodayLedger.failure("秒杀[" + candidate.name + "]：" + codeText(code)
+                    + (jo == null || jo.optString("desc").isEmpty() ? "" : "，" + jo.optString("desc")));
+            Log.other("会员积分秒杀[" + candidate.name + "]#本次抢不到（"
+                    + codeText(code) + "），本整点剩余补枪跳过"
+                    + (jo == null || jo.optString("desc").isEmpty() ? "" : "#" + jo.optString("desc")));
+        }
+    }
+
     /* ==================== 工具方法 ==================== */
 
-    /** 计算下一个 HH:mm；整点后的 5 分钟补抢窗口内仍返回本次，完全过窗才滚动到明日。 */
-    private static long nextMillisOfHourMinute(String hhmm) {
+    /** 是否为「重试有意义」的瞬时失败：超时、系统错误、空码。 */
+    private static boolean isTransientFailure(String resultCode) {
+        if (resultCode == null || resultCode.isEmpty()) {
+            return true;
+        }
+        switch (resultCode) {
+            case "SYSTEM_ERROR":
+            case "UNKNOWN":
+            case "TIMEOUT":
+            case "NETWORK_ERROR":
+            case "PROCESS_FAILED":
+            case "SYSTEM_BUSY":
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    /** 计算下一个 HH:mm[:ss]；整点后的 5 分钟补抢窗口内仍返回本次，完全过窗才滚动到明日。 */
+    private static long nextMillisOfTime(String text) {
         try {
-            String[] hp = hhmm.split(":");
+            String[] hp = text.split(":");
             if (hp.length < 2) {
                 return 0;
             }
             int h = Integer.parseInt(hp[0].trim());
             int m = Integer.parseInt(hp[1].trim());
-            if (h < 0 || h > 23 || m < 0 || m > 59) {
+            int s = hp.length >= 3 ? Integer.parseInt(hp[2].trim()) : 0;
+            if (h < 0 || h > 23 || m < 0 || m > 59 || s < 0 || s > 59) {
                 return 0;
             }
             Calendar c = Calendar.getInstance();
             c.set(Calendar.HOUR_OF_DAY, h);
             c.set(Calendar.MINUTE, m);
-            c.set(Calendar.SECOND, 0);
+            c.set(Calendar.SECOND, s);
             c.set(Calendar.MILLISECOND, 0);
             long t = c.getTimeInMillis();
             if (t + SEC_KILL_RETRY_WINDOW_MS <= System.currentTimeMillis()) {

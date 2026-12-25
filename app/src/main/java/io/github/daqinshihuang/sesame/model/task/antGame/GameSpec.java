@@ -9,6 +9,8 @@ import org.json.JSONObject;
 public class GameSpec {
 
     public static final String DEFAULT_HOST = "gamesapi2.aslk2018.com";
+    /** requestsPerEgg 合法上限：防止损坏/被改写的配置把上报循环放大到百万次。 */
+    public static final int MAX_REQUESTS_PER_EGG = 20;
 
     public String appId = "";
     public String gid = "";
@@ -62,7 +64,8 @@ public class GameSpec {
         spec.version = jo.optString("version", "").trim();
         spec.host = jo.optString("host", DEFAULT_HOST).trim();
         spec.title = jo.optString("title", "").trim();
-        spec.requestsPerEgg = Math.max(1, jo.optInt("requestsPerEgg", 2));
+        spec.requestsPerEgg = Math.min(MAX_REQUESTS_PER_EGG,
+                Math.max(1, jo.optInt("requestsPerEgg", 2)));
         spec.learnedAt = jo.optLong("learnedAt", 0);
         return spec.replaySafe() ? spec : null;
     }

@@ -73,6 +73,10 @@ public class UserEntity {
         this.fullName = safeShow + "|" + safeRealName + "(" + safeAccount + ")";
     }
 
+    public String getNickName() {
+        return nickName;
+    }
+
     public String getShowName() {
         return showName;
     }

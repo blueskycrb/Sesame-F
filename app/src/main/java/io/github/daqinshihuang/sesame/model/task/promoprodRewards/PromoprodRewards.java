@@ -20,7 +20,7 @@ public final class PromoprodRewards extends IsolatedRewardTask {
 
     @Override
     public String getName() {
-        return "实体红包任务";
+        return "实体红包";
     }
 
     @Override

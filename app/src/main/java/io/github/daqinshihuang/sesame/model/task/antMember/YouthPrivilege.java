@@ -22,7 +22,7 @@ import io.github.daqinshihuang.sesame.model.task.antForest.Privilege;
 import io.github.daqinshihuang.sesame.util.Log;
 import io.github.daqinshihuang.sesame.util.Status;
 import io.github.daqinshihuang.sesame.util.StringUtil;
-import io.github.daqinshihuang.sesame.util.TimeUtil;
+import io.github.daqinshihuang.sesame.util.JsonUtil;
 
 /**
  * 青春特权（移植自 Sesame-AG 的 task/youthPrivilege/YouthPrivilege.kt）。
@@ -69,6 +69,33 @@ public class YouthPrivilege extends ModelTask {
     private static final String FLAG_CHECK_IN_NOT_TARGET = "YouthPrivilege::checkInNotTarget";
     /** 青春体验金服务端返回 needRetry=false：当天不再重试领取 */
     private static final String FLAG_TRIAL_PRIZE_TERMINAL = "YouthPrivilege::trialPrizeTerminal";
+
+    /**
+     * 青春特权请求闸门：独立于森林 / 会员主轮（由扩展任务入口驱动），共享每日预算；
+     * 节拍 500ms + 0~350ms 抖动，单轮 60 次、12 轮、单 key 默认 3 次（按方法放宽）。
+     */
+    private static final MemberRequestGate GATE = new MemberRequestGate("youthPrivilege",
+            new MemberActionPacer(60, 500L, 350L, 3), new MemberLoopGuard(60, 12, 3, 3, 3),
+            BaseAntMember::consumeBudget);
+
+    /** 各 RPC 方法的轮内尝试上限：查询/批量任务允许同轮多次，单次动作只留少量重试。 */
+    private static int maxAttemptsFor(String method) {
+        if ("queryTaskModel".equals(method) || "taskSignUp".equals(method) || "taskComplete".equals(method)) {
+            return 12;
+        }
+        if ("query".equals(method) || "trigger".equals(method) || "triggerPointPrize".equals(method)) {
+            return 4;
+        }
+        return 3;
+    }
+
+    /** 方法所属预算分类：query* 与非查询动作分走只读 / 动作预算。 */
+    private static String categoryOf(String method) {
+        if (method != null && method.startsWith("query")) {
+            return MemberActionBudget.CAT_YOUTH_QUERY;
+        }
+        return MemberActionBudget.CAT_YOUTH_ACTION;
+    }
 
 
     @Override
@@ -124,10 +151,12 @@ public class YouthPrivilege extends ModelTask {
      * 确保同一天 / 同一轮只发一次签到请求。
      */
     public static void runCheckInOnly() {
+        GATE.beginRound();
         new YouthPrivilege().doCheckIn();
     }
 
     private void runInternal(boolean checkIn, boolean tasks, boolean draw) {
+        GATE.beginRound();
         try {
             Log.i("青春特权执行开始");
             if (checkIn) {
@@ -151,6 +180,9 @@ public class YouthPrivilege extends ModelTask {
     // ---------------------------------------------------------------- 签到
 
     private void doCheckIn() {
+        if (GATE.isStopped()) {
+            return;
+        }
         if (Status.hasFlagToday(FLAG_CHECK_IN)) {
             Log.i("青春特权🧧今日签到已确认，跳过");
             return;
@@ -174,7 +206,7 @@ public class YouthPrivilege extends ModelTask {
             Log.i("青春特权🧧签到暂不处理#action=" + (action.isEmpty() ? "UNKNOWN" : action));
             return;
         }
-        JSONObject result = rpc(PREFIX_YOUTH, "checkIn", json("source", CH_INFO));
+        JSONObject result = rpc(PREFIX_YOUTH, "checkIn", JsonUtil.jsonOf("source", CH_INFO));
         if (!isYouthSuccess(result)) {
             if (isNotTargetUser(result)) {
                 Status.flagToday(FLAG_CHECK_IN_NOT_TARGET);
@@ -221,11 +253,17 @@ public class YouthPrivilege extends ModelTask {
     // ------------------------------------------------------------ 青春任务
 
     private void doYouthTasks() {
+        if (GATE.isStopped()) {
+            return;
+        }
         if (Status.hasFlagToday(FLAG_TASKS)) {
             Log.i("青春特权🎯青春任务已完成，跳过");
             return;
         }
         for (int round = 1; round <= 3; round++) {
+            if (GATE.isStopped()) {
+                break;
+            }
             JSONObject payload = new JSONObject();
             try {
                 payload.put("chInfo", CH_INFO);
@@ -240,11 +278,14 @@ public class YouthPrivilege extends ModelTask {
             boolean progressed = false;
             List<JSONObject> tasks = collectTasks(response);
             for (JSONObject task : tasks) {
+                if (GATE.isStopped()) {
+                    break;
+                }
                 if (handleTask(task)) {
                     progressed = true;
                 }
             }
-            if (handleFeeds(response)) {
+            if (!GATE.isStopped() && handleFeeds(response)) {
                 progressed = true;
             }
             Log.i("青春特权🎯青春任务第" + round + "轮#任务数=" + tasks.size() + "#有进展=" + progressed);
@@ -253,7 +294,7 @@ public class YouthPrivilege extends ModelTask {
                 Log.i("青春特权🎯青春任务服务端已无待处理项");
                 return;
             }
-            TimeUtil.sleep(800);
+            GATE.sleep();
         }
     }
 
@@ -352,7 +393,7 @@ public class YouthPrivilege extends ModelTask {
         JSONObject result = rpc(PREFIX_YOUTH, method, payload);
         if (isYouthSuccess(result)) {
             Log.i("青春特权🎯[" + taskName + "]" + actionName + "已提交，等待回查");
-            TimeUtil.sleep(300);
+            GATE.sleep();
             return true;
         }
         Log.i(TAG, "青春特权任务[" + taskName + "]" + actionName + "失败:" + result);
@@ -386,6 +427,9 @@ public class YouthPrivilege extends ModelTask {
     // -------------------------------------------------------- 青春体验金
 
     private void claimTrialPrize() {
+        if (GATE.isStopped()) {
+            return;
+        }
         try {
             // 服务端曾明确 needRetry=false：当天不再重试，避免每轮都打同一条失败请求
             if (Status.hasFlagToday(FLAG_TRIAL_PRIZE_TERMINAL)) {
@@ -474,11 +518,14 @@ public class YouthPrivilege extends ModelTask {
     // ------------------------------------------------------- 青春豆十连抽
 
     private void doMultiDraws() {
+        if (GATE.isStopped()) {
+            return;
+        }
         if (Status.hasFlagToday(FLAG_MULTI_DRAWS)) {
             Log.i("青春特权🎰青春豆十连抽今日已处理，跳过");
             return;
         }
-        JSONObject index = rpc(PREFIX_STUDENT, "queryLotteryIndex", json("sceneCode", SCENE_CODE));
+        JSONObject index = rpc(PREFIX_STUDENT, "queryLotteryIndex", JsonUtil.jsonOf("sceneCode", SCENE_CODE));
         if (!isYouthSuccess(index)) {
             Log.i(TAG, "青春豆十连抽首页查询失败:" + index);
             return;
@@ -503,8 +550,11 @@ public class YouthPrivilege extends ModelTask {
             return;
         }
         // 付费动作没有幂等键：先置标记，避免同一天重复扣青春豆
+        if (GATE.isStopped()) {
+            return;
+        }
         Status.flagToday(FLAG_MULTI_DRAWS);
-        JSONObject result = rpc(PREFIX_STUDENT, "multiDrawsLottery", json(
+        JSONObject result = rpc(PREFIX_STUDENT, "multiDrawsLottery", JsonUtil.jsonOf(
                 "sceneCode", SCENE_CODE,
                 "systemVersion", android.os.Build.VERSION.RELEASE));
         if (isYouthSuccess(result)) {
@@ -523,7 +573,7 @@ public class YouthPrivilege extends ModelTask {
         } else {
             Log.i(TAG, "青春豆十连抽失败，不立即重试:" + result);
         }
-        JSONObject confirmed = rpc(PREFIX_STUDENT, "queryLotteryIndex", json("sceneCode", SCENE_CODE));
+        JSONObject confirmed = rpc(PREFIX_STUDENT, "queryLotteryIndex", JsonUtil.jsonOf("sceneCode", SCENE_CODE));
         if (!isYouthSuccess(confirmed)) {
             Log.i(TAG, "青春豆十连抽回查失败:" + confirmed);
             return;
@@ -549,27 +599,32 @@ public class YouthPrivilege extends ModelTask {
     // ---------------------------------------------------------------- 工具
 
     /** 顺序拼接 k/v 成 JSONObject，避免每处都写 try/catch(JSONException) */
-    private JSONObject json(Object... pairs) {
-        JSONObject object = new JSONObject();
-        for (int i = 0; i + 1 < pairs.length; i += 2) {
-            try {
-                object.put(String.valueOf(pairs[i]), pairs[i + 1]);
-            } catch (JSONException ignored) {
-            }
-        }
-        return object;
-    }
 
     private JSONObject rpc(String prefix, String method, JSONObject payload) {
+        if (GATE.isStopped() || !GATE.tryRequest(method, maxAttemptsFor(method))
+                || !GATE.consumeBudget(categoryOf(method))) {
+            return failedResponse();
+        }
+        JSONObject result;
         try {
-            return new JSONObject(ApplicationHook.requestString(prefix + method, new JSONArray().put(payload).toString()));
+            result = new JSONObject(ApplicationHook.requestString(prefix + method,
+                    new JSONArray().put(payload).toString()));
         } catch (Throwable t) {
             Log.i(TAG, "RPC异常 " + method + ":" + t);
-            try {
-                return new JSONObject("{\"success\":false}");
-            } catch (JSONException ignored) {
-                return new JSONObject();
-            }
+            GATE.record(MemberResultPolicy.Outcome.RETRYABLE);
+            GATE.sleep();
+            return failedResponse();
+        }
+        GATE.record(result);
+        GATE.sleep();
+        return result;
+    }
+
+    private static JSONObject failedResponse() {
+        try {
+            return new JSONObject("{\"success\":false}");
+        } catch (JSONException ignored) {
+            return new JSONObject();
         }
     }
 

@@ -76,6 +76,9 @@ public class PlantingFlowers extends ModelTask {
         if (TaskCommon.IS_ENERGY_TIME) {
             return false;
         }
+        if (PlantingFlowersRpcCall.isIllegalStopped()) {
+            return false;
+        }
         long executeTime = RuntimeInfo.getInstance().getLong("plantingFlowers", 0);
         return System.currentTimeMillis() - executeTime >= RUN_INTERVAL;
     }
@@ -86,6 +89,8 @@ public class PlantingFlowers extends ModelTask {
             if (!plantingFlowers.getValue()) {
                 return;
             }
+            // 本轮开轮：重置统一节拍与守卫，并校验业务日预算
+            PlantingFlowersRequestGate.beginRound();
             RuntimeInfo.getInstance().put("plantingFlowers", System.currentTimeMillis());
 
             PlantingFlowersRpcCall.LoginSession session = PlantingFlowersRpcCall.login(manualToken.getValue());
@@ -98,22 +103,47 @@ public class PlantingFlowers extends ModelTask {
             }
 
             doNewUserReward(session);
+            if (PlantingFlowersRpcCall.isIllegalStopped() || PlantingFlowersRequestGate.isStopped()) { stoppedByGuard(); return; }
             doShareAssist(session);
+            if (PlantingFlowersRpcCall.isIllegalStopped() || PlantingFlowersRequestGate.isStopped()) { stoppedByGuard(); return; }
             collectBeans(session);
+            if (PlantingFlowersRpcCall.isIllegalStopped() || PlantingFlowersRequestGate.isStopped()) { stoppedByGuard(); return; }
             doTomorrowReward(session);
+            if (PlantingFlowersRpcCall.isIllegalStopped() || PlantingFlowersRequestGate.isStopped()) { stoppedByGuard(); return; }
             doSignIn(session);
+            if (PlantingFlowersRpcCall.isIllegalStopped() || PlantingFlowersRequestGate.isStopped()) { stoppedByGuard(); return; }
             doWeeding(session);
+            if (PlantingFlowersRpcCall.isIllegalStopped() || PlantingFlowersRequestGate.isStopped()) { stoppedByGuard(); return; }
             doCloudReward(session);
+            if (PlantingFlowersRpcCall.isIllegalStopped() || PlantingFlowersRequestGate.isStopped()) { stoppedByGuard(); return; }
             doBugWormReward(session);
+            if (PlantingFlowersRpcCall.isIllegalStopped() || PlantingFlowersRequestGate.isStopped()) { stoppedByGuard(); return; }
             doFeedFactory(session);
+            if (PlantingFlowersRpcCall.isIllegalStopped() || PlantingFlowersRequestGate.isStopped()) { stoppedByGuard(); return; }
             doDailyDraw(session);
+            if (PlantingFlowersRpcCall.isIllegalStopped() || PlantingFlowersRequestGate.isStopped()) { stoppedByGuard(); return; }
             doTasks(session);
+            if (PlantingFlowersRpcCall.isIllegalStopped() || PlantingFlowersRequestGate.isStopped()) { stoppedByGuard(); return; }
             doAcceleratorCardTasks(session);
+            if (PlantingFlowersRpcCall.isIllegalStopped() || PlantingFlowersRequestGate.isStopped()) { stoppedByGuard(); return; }
             doWatering(session);
+            if (PlantingFlowersRpcCall.isIllegalStopped() || PlantingFlowersRequestGate.isStopped()) { stoppedByGuard(); return; }
             collectBeans(session);
         } catch (Throwable t) {
             Log.err(TAG, DISPLAY_NAME + " start.run err:", t);
         }
+    }
+
+    private void stoppedByIllegal() {
+        Log.other(DISPLAY_NAME + " 已触发非法访问限制，今日停止后续任务");
+    }
+
+    private void stoppedByGuard() {
+        if (PlantingFlowersRpcCall.isIllegalStopped()) {
+            stoppedByIllegal();
+            return;
+        }
+        Log.other(DISPLAY_NAME + " 请求闸门已熔断，停止后续任务（" + PlantingFlowersRequestGate.stopDetail() + "）");
     }
 
     // ═══════════════════ 新人奖励 ═══════════════════
@@ -294,7 +324,7 @@ public class PlantingFlowers extends ModelTask {
                     }
                 }
                 taskRecords.put(tr);
-                TimeUtil.sleep(1000);
+                PlantingFlowersRequestGate.pause(1000);
             }
 
             // 7. 上报助力执行记录给口令池
@@ -437,7 +467,7 @@ public class PlantingFlowers extends ModelTask {
                 if (feeds > 0) {
                     Log.other(DISPLAY_NAME + " 收获云朵水滴: +" + feeds + "ml");
                 }
-                TimeUtil.sleep(600);
+                PlantingFlowersRequestGate.pause(600);
             }
         } catch (Throwable t) {
             Log.err(TAG, "cloudReward err:", t);
@@ -474,7 +504,7 @@ public class PlantingFlowers extends ModelTask {
                 if (feeds > 0) {
                     Log.other(DISPLAY_NAME + " 驱赶小蜜蜂/捉虫: +" + feeds + "ml水滴");
                 }
-                TimeUtil.sleep(600);
+                PlantingFlowersRequestGate.pause(600);
             }
         } catch (Throwable t) {
             Log.err(TAG, "bugWormReward err:", t);
@@ -573,7 +603,7 @@ public class PlantingFlowers extends ModelTask {
                 } else {
                     break;
                 }
-                TimeUtil.sleep(1000);
+                PlantingFlowersRequestGate.pause(1000);
             }
             if (ok > 0) {
                 Log.other(DISPLAY_NAME + " 每日抽奖完成 " + ok + " 次");
@@ -644,14 +674,14 @@ public class PlantingFlowers extends ModelTask {
                 if (visitSec <= 0) {
                     visitSec = 2;
                 }
-                TimeUtil.sleep(Math.min(visitSec, 3) * 1000L);
+                PlantingFlowersRequestGate.pause(Math.min(visitSec, 3) * 1000L);
                 // 3. 上报动作完成（数据中心，GET 拼 query）
                 String finishUrl = PlantingFlowersRpcCall.DATA_CENTER_HOST + "/dataCenter/api/task/action/finish?uid="
                         + URLEncoder.encode(session.uid, StandardCharsets.UTF_8.name())
                         + "&taskId=" + URLEncoder.encode(taskId, StandardCharsets.UTF_8.name())
                         + "&mark=" + URLEncoder.encode("PLANTING_FLOWERS_JJEGG_LIST", StandardCharsets.UTF_8.name());
                 PlantingFlowersRpcCall.requestApi(finishUrl, "GET", null, session.token, session.uid);
-                TimeUtil.sleep(800);
+                PlantingFlowersRequestGate.pause(800);
                 // 4. 领取任务水滴奖励（业务端）
                 JSONObject recordBody = new JSONObject();
                 recordBody.put("isReward", true);
@@ -717,7 +747,7 @@ public class PlantingFlowers extends ModelTask {
                 if (PlantingFlowersRpcCall.isOk(useRes)) {
                     Log.other(DISPLAY_NAME + " 已使用加速卡");
                 }
-                TimeUtil.sleep(1500);
+                PlantingFlowersRequestGate.pause(1500);
                 dev = queryDevelop(session);
                 if (dev == null) {
                     return;
@@ -734,7 +764,7 @@ public class PlantingFlowers extends ModelTask {
                 if (PlantingFlowersRpcCall.isOk(waterRes)) {
                     Log.other(DISPLAY_NAME + " 浇水成功，等待下一次生长");
                     collectBeans(session);
-                    TimeUtil.sleep(1000);
+                    PlantingFlowersRequestGate.pause(1000);
                     JSONObject fresh = queryDevelop(session);
                     if (fresh != null) {
                         isWatering = fresh.optInt("isWatering");

@@ -13,7 +13,6 @@ import io.github.daqinshihuang.sesame.data.modelFieldExt.SelectModelField;
 import io.github.daqinshihuang.sesame.entity.AlipayAntMemberAdTaskList;
 import io.github.daqinshihuang.sesame.entity.AlipayAntMemberTaskList;
 import io.github.daqinshihuang.sesame.entity.AlipayrpcRequest;
-import io.github.daqinshihuang.sesame.hook.ApplicationHook;
 import io.github.daqinshihuang.sesame.hook.CaptchaHook;
 import lombok.Getter;
 
@@ -51,11 +50,12 @@ public class BaseModel extends Model {
     @Getter
     private static final IntegerModelField.MultiplyIntegerModelField waitWhenException = new IntegerModelField.MultiplyIntegerModelField("waitWhenException", "异常等待时间(分钟)", 60, 0, 24 * 60, 60_000);
     @Getter
-    public static final IntegerModelField backupConfigDays = new IntegerModelField("backupConfigDays", "按天和修改备份配置保存数(滚动覆盖)", 5);
+    public static final IntegerModelField backupConfigDays = new IntegerModelField("backupConfigDays", "备份配置保存数", 5)
+            .setDescription("按天和按修改分别保留，超出后滚动覆盖");
     @Getter
     private static final SelectAndCountModelField rpcRequestList = new SelectAndCountModelField("rpcRequestList", "RPC请求列表及每日执行数(慎用)", new LinkedHashMap<>(), AlipayrpcRequest::getList, "请填写每日执行次数", 1, 100);
     @Getter
-    private static final SelectModelField rpcRequestTaskList= new SelectModelField("rpcRequestTaskList", "RPC可选任务列表(长按列表中的项仅移除用，内容需打开rpcResquest.json文件配置)", new LinkedHashSet<>(), AlipayrpcRequest::getList,"长按删除RPC列表项用");
+    private static final SelectModelField rpcRequestTaskList= new SelectModelField("rpcRequestTaskList", "RPC可选任务列表", new LinkedHashSet<>(), AlipayrpcRequest::getList,"长按仅移除列表项，请求内容在 rpcResquest.json 中配置");
     /** 链接任务单个每日最大执行次数（0 = 只收集不执行） */
     @Getter
     private static final IntegerModelField maxGameTaskSubmitPerDay = new IntegerModelField("maxGameTaskSubmitPerDay", "链接任务单个每日最大执行次数(0仅收集不执行)", 1, 0, 10);
@@ -64,6 +64,13 @@ public class BaseModel extends Model {
      */
     @Getter
     private static final SelectModelField miniGameTaskDisallowList = new SelectModelField("miniGameTaskDisallowList", "跳转任务 | 不允许执行列表(游戏、第三方)", new LinkedHashSet<>(), MiniGameTaskListMap::getOptions);
+    /**
+     * 接口凭证自动更新：打开对应页面时从请求头里留下新凭证（目前支持 3小时公益）。
+     * 默认开启，免去抓包工具；凭证值只存本地，不在设置页显示。
+     */
+    @Getter
+    private static final BooleanModelField autoCredentialUpdate = new BooleanModelField("autoCredentialUpdate", "自动更新接口凭证", true)
+            .setDescription("打开对应页面时自动更新凭证(如3小时公益)，无需抓包工具");
 
     public static boolean isMiniGameTaskDisallowed(String taskTitle, String listTitle) {
         return isMiniGameTaskDisallowed(taskTitle, "", listTitle);
@@ -123,6 +130,8 @@ public class BaseModel extends Model {
         modelFields.addField(rpcRequestTaskList);
         modelFields.addField(maxGameTaskSubmitPerDay);
         modelFields.addField(miniGameTaskDisallowList);
+        // 凭证自动更新放在基础配置最下面：默认开启，绝大多数人不用管
+        modelFields.addField(autoCredentialUpdate);
         // 多账号切换相关（自动切号、验证处理、账号限制）都是全局配置，
         // 已移到「多账号切换」统一设置页（AccountSwitchFields），不在基础分组里重复渲染
         return modelFields;
@@ -131,7 +140,7 @@ public class BaseModel extends Model {
     public static void initData() {
         new Thread(() -> {
             try {
-                TimeUtil.sleep(5000);
+                BaseModelRequestGate.pause(5000);
                 ProtectEcology.initForest();
                 ProtectEcology.initOcean();
                 // 合种条目列表：这是「合种 | 日浇水量列表」勾选项的唯一数据来源，
@@ -213,7 +222,14 @@ public class BaseModel extends Model {
         }
         // 2. 遍历Map的键值对
         rpcRequestMap.load();
+        BaseModelRequestGate.beginRoundIfIdle();
         for (Map.Entry<String, Integer> taskRpc : taskRpcList.entrySet()) {
+            // 本轮已熔断（风控/繁忙/连续失败/预算耗尽）：停止后续自主 RPC
+            if (BaseModelRequestGate.isStopped()) {
+                Log.record("自主调用⏹请求闸门已熔断，停止后续自主 RPC（"
+                        + BaseModelRequestGate.stopDetail() + "）");
+                break;
+            }
             // 获取键（待解析的JSON字符串）和值（计数）
             String taskRpcRequestMethodAndData = taskRpc.getKey();
             Integer taskRpcCount = taskRpc.getValue();
@@ -236,15 +252,18 @@ public class BaseModel extends Model {
                 String methodName = taskRpcJo.getString("methodName"); // 假设JSON中有method字段
                 String requestData = taskRpcJo.getString("requestData");     // 假设JSON中有data字段
                 Log.debug("自主调用🈸RPC["+taskRpcName+"]第" + (taskRpcNameTodayCount+1)+"["+taskRpcCount+"]次\n方法：" + methodName + "\n参数：" + StringUtil.truncate(requestData, 200));
-                //调用接口执行请求
-                String taskRpcResult = ApplicationHook.requestString(methodName, requestData);
+                //调用接口执行请求（统一闸门：预算/节拍/熔断/结果分级）
+                String taskRpcResult = BaseModelRpcCall.call(methodName, requestData);
+                if (taskRpcResult == null || taskRpcResult.isEmpty()) {
+                    Log.debug("自主调用⏹RPC[" + taskRpcName + "]被闸门拒绝或空响应");
+                    continue;
+                }
                 Log.debug("自主调用🈸RPC["+taskRpcName+"]返回\n数据：" + StringUtil.truncate(taskRpcResult, 200));
             }
             catch (JSONException e) {
-                // 捕获JSON解析异常，打印日志而不是崩溃
-                e.printStackTrace();
-                // 可选：记录错误日志，或跳过当前无效的JSON字符串
-                Log.debug("JSON解析失败，字符串内容：" + StringUtil.truncate(taskRpcRequestMethodAndData, 200));
+                // 统一走 Log 出口（含脱敏与分级），避免裸 printStackTrace 绕过脱敏
+                Log.err("BaseModel#自主RPC", "JSON解析失败，字符串内容："
+                        + StringUtil.truncate(taskRpcRequestMethodAndData, 200), e);
             }
         }
     }

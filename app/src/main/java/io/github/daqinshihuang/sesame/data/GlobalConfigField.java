@@ -12,6 +12,10 @@ package io.github.daqinshihuang.sesame.data;
  */
 public interface GlobalConfigField {
 
-    /** 界面修改时调用：把新值写入公共配置文件 */
-    void applyGlobalValue(Object value);
+    /**
+     * 界面修改时调用：把新值写入公共配置文件。
+     *
+     * @return 写盘是否成功；失败时实现类保持内存值为修改前的值，界面据此提示且不标记已保存
+     */
+    boolean applyGlobalValue(Object value);
 }

@@ -309,6 +309,9 @@ public final class AntForestTeam {
         JSONObject userInfo = loveHome.optJSONObject("userInfo");
         if (userInfo != null) {
             for (String key : new String[]{"teamName", "name", "treeName"}) {
+                if (ForestRequestGate.isStopped()) {
+                    break;
+                }
                 String name = userInfo.optString(key, "");
                 if (!name.isEmpty()) {
                     return name;

@@ -31,8 +31,28 @@ public abstract class BaseCaptchaHandler {
     // 滑动后延迟检查是否成功
     private static final long POST_SLIDE_CHECK_DELAY_MS = 500L;
     
-    // 查找滑动验证文本的 XPath
-    private static final String SLIDE_VERIFY_TEXT_XPATH = "//TextView[contains(@text,'向右滑动验证')]";
+    /** 文案候选：不同支付宝版本/皮肤的提示语不同，个别版本只把文案放进 content-desc */
+    private static final String[][] SLIDE_VERIFY_CANDIDATES = {
+            {"TextView", "text", "向右滑动验证"},
+            {"TextView", "text", "滑动验证"},
+            {"TextView", "text", "拖动滑块"},
+            {"TextView", "text", "向右拖动"},
+            {"TextView", "text", "按住滑块"},
+            {"TextView", "text", "拖动到最右"},
+            {"TextView", "content-desc", "滑动验证"},
+            {"View", "content-desc", "滑动验证"},
+            {"View", "content-desc", "拖动滑块"},
+            {"View", "content-desc", "按住滑块"},
+    };
+    /** 没有滑块文案时，用明确的验证提示识别“疑似验证页”；普通首页不包含这些锚点。 */
+    private static final String[] CAPTCHA_PAGE_ANCHORS = {
+            "请进行验证",
+            "请完成安全验证",
+            "拖动完成验证",
+    };
+    /** 「未找到滑动验证文本」这条日志每 500ms 会跑一次，限流到 30 秒一条，别把日志刷满 */
+    private static volatile long lastSlideMissingLogAt = 0L;
+    private static final long SLIDE_MISSING_LOG_INTERVAL_MS = 30_000L;
     
     // 并发控制，防止多个处理程序同时运行
     private static final Lock captchaProcessingMutex = new ReentrantLock();
@@ -45,6 +65,19 @@ public abstract class BaseCaptchaHandler {
     protected abstract String getSlidePathKey();
     
     /**
+     * 先区分普通页面与疑似验证页。没有任何验证特征时直接结束处理链，
+     * 不再把首页的“未找到滑块”当成失败连续重试。
+     */
+    public boolean isApplicable(Activity activity, SimpleViewImage root) {
+        if (findSlideText(root, false) != null) {
+            return true;
+        }
+        // 只有明确文案才算滑块页。普通弹窗、权限框也会多出候选窗口，
+        // 不能只凭窗口数量进入验证处理，否则首页弹窗也会被报成「未找到滑动验证」。
+        return hasCaptchaPageAnchor(root);
+    }
+
+    /**
      * 处理当前 Activity 中的验证码。
      * @param activity 当前 Activity 实例。
      * @param root 根视图图像。
@@ -52,7 +85,7 @@ public abstract class BaseCaptchaHandler {
      */
     public boolean handleActivity(Activity activity, SimpleViewImage root) {
         try {
-            return handleSlideCaptcha(activity);
+            return handleSlideCaptcha(activity, root);
         } catch (Exception e) {
             Log.record("滑动验证⚠️处理验证码页面时发生异常: " + e);
             return false;
@@ -60,16 +93,16 @@ public abstract class BaseCaptchaHandler {
     }
     
     @SuppressLint("SuspiciousIndentation")
-    private boolean handleSlideCaptcha(Activity activity) {
+    private boolean handleSlideCaptcha(Activity activity, SimpleViewImage activityRoot) {
         if (!captchaProcessingMutex.tryLock()) {
             return true; // 返回 true 告知上层已处理，避免重试
         }
         try {
-            SimpleViewImage slideTextInDialog = findSlideTextInDialog();
-            if (slideTextInDialog == null) {
+            SimpleViewImage slideText = findSlideText(activityRoot, true);
+            if (slideText == null) {
                 return false; // 未找到关键视图，返回 false 让其他处理器尝试
             }
-            Log.record("滑动验证⚠️发现滑动验证文本:" + slideTextInDialog.getText()+"");
+            Log.record("滑动验证⚠️发现滑动验证文本:" + slideText.getText()+"");
             try {
                 Thread.sleep(500L); // 等待界面稳定
             } catch (InterruptedException e) {
@@ -78,7 +111,7 @@ public abstract class BaseCaptchaHandler {
                 return false;
             }
             // 执行滑动验证
-            return performSlideAndVerify(activity, slideTextInDialog);
+            return performSlideAndVerify(activity, slideText, activityRoot);
         } catch (Exception e) {
             Log.record("滑动验证⚠️处理滑动验证码时发生错误: " + e);
             return false;
@@ -93,7 +126,11 @@ public abstract class BaseCaptchaHandler {
      * @param slideTextView "向右滑动验证"文本的视图图像，作为查找滑块的锚点。
      * @return 如果验证码成功解除返回 true，否则返回 false。
      */
-    private boolean performSlideAndVerify(Activity activity, SimpleViewImage slideTextView) {
+    private boolean performSlideAndVerify(
+            Activity activity,
+            SimpleViewImage slideTextView,
+            SimpleViewImage activityRoot
+    ) {
         View sliderView = ViewHierarchyAnalyzer.findActualSliderView(slideTextView);
         if (sliderView == null) {
             Log.record("滑动验证⚠️未能找到可操作的滑块视图，滑动无法执行。");
@@ -133,7 +170,7 @@ public abstract class BaseCaptchaHandler {
             return false;
         }
         
-        if (checkCaptchaTextGone()) {
+        if (checkCaptchaTextGone(activityRoot)) {
             return true;
         } else {
             return false;
@@ -221,25 +258,134 @@ public abstract class BaseCaptchaHandler {
      * 检查验证码验证文本是否已从视图中消失。
      * @return 如果文本已消失返回 true，如果仍然存在返回 false。
      */
-    private boolean checkCaptchaTextGone() {
-        SimpleViewImage slideTextInDialog = findSlideTextInDialog();
-        if (slideTextInDialog == null) {
-            return true;
-        } else {
-            return false;
-        }
+    private boolean checkCaptchaTextGone(SimpleViewImage activityRoot) {
+        return findSlideText(activityRoot, false) == null;
     }
     
-    /**
-     * 在对话框视图中查找滑动验证文本。
-     * @return 如果找到则返回文本视图的 SimpleViewImage，否则返回 null。
-     */
-    private SimpleViewImage findSlideTextInDialog() {
-        try {
-            return SimplePageManager.tryGetTopView(SLIDE_VERIFY_TEXT_XPATH);
-        } catch (Exception e) {
-            Log.record("滑动验证⚠️由于异常导致查找验证码文本失败:"+e);
-            return null;
+    /** 查找明确的验证提示；无命中时不输出正式日志，避免普通首页刷“未找到”。 */
+    private boolean hasCaptchaPageAnchor(SimpleViewImage activityRoot) {
+        for (String anchor : CAPTCHA_PAGE_ANCHORS) {
+            for (String type : new String[]{"TextView", "View"}) {
+                for (String attribute : new String[]{"text", "content-desc"}) {
+                    String xpath = "//" + type + "[contains(@" + attribute + ",'" + anchor + "')]";
+                    try {
+                        if (SimplePageManager.tryGetTopView(xpath) != null) {
+                            return true;
+                        }
+                        if (activityRoot != null && !SimpleXpathParser.evaluate(activityRoot, xpath).isEmpty()) {
+                            return true;
+                        }
+                    } catch (Throwable ignored) {
+                        // 单个锚点识别失败不影响其他锚点，也不能因此把普通页面标成验证失败。
+                    }
+                }
+            }
         }
+        return false;
+    }
+
+    /**
+     * 先查 Dialog/WindowManager 顶层窗口，再回退到 SimplePageManager 传入的 Activity 根视图。
+     * 滑动后的消失检查必须走同一组候选，否则原先只在 Activity 根里的文本会被误判为一直存在。
+     */
+    private SimpleViewImage findSlideText(SimpleViewImage activityRoot, boolean logMissing) {
+        int candidateWindowCount = -1;
+        try {
+            candidateWindowCount = SimplePageManager.getCandidateWindowCount();
+        } catch (Throwable ignored) {
+            // 取不到窗口数不影响查找
+        }
+        // 逐个文案候选尝试：老版本是「向右滑动验证」，新版本/皮肤可能换成「拖动滑块」等说法，
+        // 只认一条文案时就会一直「未找到滑动验证文本」，用户侧表现为滑动验证根本不动
+        for (String[] candidate : SLIDE_VERIFY_CANDIDATES) {
+            String xpath = "//" + candidate[0] + "[contains(@" + candidate[1]
+                    + ",'" + candidate[2] + "')]";
+            try {
+                SimpleViewImage match = SimplePageManager.tryGetTopView(xpath);
+                if (looksLikeSlideText(match)) {
+                    return match;
+                }
+            } catch (Exception e) {
+                Log.record("滑动验证⚠️查找顶层验证码文本失败:" + e);
+            }
+            if (activityRoot != null) {
+                try {
+                    java.util.List<SimpleViewImage> results =
+                            SimpleXpathParser.evaluate(activityRoot, xpath);
+                    for (SimpleViewImage result : results) {
+                        // 解析器退化时会返回整组视图，这里按真实文案再筛一遍
+                        if (looksLikeSlideText(result)) {
+                            return result;
+                        }
+                    }
+                } catch (Exception e) {
+                    Log.record("滑动验证⚠️回退 Activity 根视图查找验证码文本失败:" + e);
+                }
+            }
+        }
+        if (logMissing) {
+            long now = System.currentTimeMillis();
+            if (now - lastSlideMissingLogAt >= SLIDE_MISSING_LOG_INTERVAL_MS) {
+                lastSlideMissingLogAt = now;
+                // 这是排查验证识别问题的诊断信息，普通页面扫不到滑块文案属正常，
+                // 写运行日志只会刷屏，降为 debug（仍保留 30 秒限流）
+                Log.debug("滑动验证⚠️未找到滑动验证文本，候选窗口数=" + candidateWindowCount
+                        + "，Activity根视图可用=" + (activityRoot != null)
+                        + describeSlideTexts(activityRoot));
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 命中的节点是否真的是滑块提示文案。
+     * <p>网页标题、站点说明这类短文本也带 content-desc，一旦查询退化就会被当成验证锚点，
+     * 结果是在普通页面上反复「找到验证文本 → 找不到滑块 → 重试」。这里按关键词和长度再卡一道。
+     */
+    private static boolean looksLikeSlideText(SimpleViewImage node) {
+        if (node == null) {
+            return false;
+        }
+        String text = node.getText();
+        if (text == null) {
+            return false;
+        }
+        String trimmed = text.trim();
+        // 真实提示语都很短（如「向右滑动验证」「请按住滑块拖动到最右」），过长的直接排除
+        if (trimmed.isEmpty() || trimmed.length() > 20) {
+            return false;
+        }
+        return trimmed.contains("滑动") || trimmed.contains("拖动") || trimmed.contains("滑块");
+    }
+
+    /**
+     * 失败诊断：把根视图里含「滑/拖/验证」的短文本打出来，下一次就能直接对着真实文案补候选。
+     * 只取含关键词的短文本，避免把页面上的账号等信息写进日志。
+     */
+    private String describeSlideTexts(SimpleViewImage activityRoot) {
+        if (activityRoot == null) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        try {
+            for (String keyword : new String[]{"滑", "拖", "验证"}) {
+                java.util.List<SimpleViewImage> hits =
+                        SimpleXpathParser.evaluate(activityRoot,
+                                "//TextView[contains(@text,'" + keyword + "')]");
+                for (SimpleViewImage hit : hits) {
+                    String text = hit == null ? null : hit.getText();
+                    if (text == null || text.isEmpty() || text.length() > 30) {
+                        continue;
+                    }
+                    if (sb.indexOf(text) >= 0) {
+                        continue;
+                    }
+                    sb.append("[").append(text).append("]");
+                }
+            }
+        } catch (Throwable ignored) {
+            return "";
+        }
+        return sb.length() == 0 ? "" : "，候选文案=" + sb;
     }
 }

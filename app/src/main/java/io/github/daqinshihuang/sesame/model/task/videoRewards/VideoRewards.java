@@ -29,7 +29,7 @@ public final class VideoRewards extends ModelTask {
 
     @Override
     public String getName() {
-        return "视频红包钱包查询";
+        return "视频红包";
     }
 
     @Override
@@ -68,7 +68,12 @@ public final class VideoRewards extends ModelTask {
 
     @Override
     public void run() {
+        // 每轮重置统一节拍与守卫，并校验业务日预算
+        VideoRewardsRequestGate.beginRound();
         if (check().booleanValue()) {
+            if (VideoRewardsRequestGate.isStopped()) {
+                return;
+            }
             String currentUid = UserIdMap.getCurrentUid();
             RuntimeInfo runtimeInfo = RuntimeInfo.getInstance();
             runtimeInfo.put(NEXT_QUERY, Long.valueOf(System.currentTimeMillis() + (((long) this.intervalHours.getValue().intValue()) * 3600000)));
@@ -112,6 +117,10 @@ public final class VideoRewards extends ModelTask {
                             }
                             Log.record("视频红包钱包查询：首屏红包=" + i2 + "，进行中=" + i3 + "，其他或未知状态=" + i + "，还有分页=" + zOptBoolean);
                             if (this.reserve.getValue().booleanValue()) {
+                                if (VideoRewardsRequestGate.isStopped()) {
+                                    Log.record("视频红包：本轮已熔断，跳过预约");
+                                    return;
+                                }
                                 String strReserve = VideoRewardsRpcCall.reserve();
                                 if (strReserve != null && strReserve.contains("\"success\":true")) {
                                     runtimeInfo.put("VideoRewards.reserveAttempt", Long.valueOf(System.currentTimeMillis()));

@@ -453,7 +453,7 @@ public class SesameDog extends ModelTask {
             int count = 0;
             String lastDate = "";
             if (extend != null) {
-                count = toInt(extend.optString("todayForwardCount"), 0);
+                count = StringUtil.parseIntOrDefault(extend.optString("todayForwardCount"), 0);
                 lastDate = extend.optString("lastPlayingForwardDate");
             }
             if (!today.equals(lastDate)) {
@@ -534,7 +534,7 @@ public class SesameDog extends ModelTask {
         if (info == null) {
             return -1;
         }
-        return toInt(info.optString("points"), -1);
+        return StringUtil.parseIntOrDefault(info.optString("points"), -1);
     }
 
     /** 单次前进消耗的活动积分: data.userPointsInfo.singleConsumePoints, 缺省 5。 */
@@ -546,7 +546,7 @@ public class SesameDog extends ModelTask {
         if (info == null) {
             return 5;
         }
-        int unit = toInt(info.optString("singleConsumePoints"), 5);
+        int unit = StringUtil.parseIntOrDefault(info.optString("singleConsumePoints"), 5);
         return unit <= 0 ? 5 : unit;
     }
 
@@ -587,16 +587,6 @@ public class SesameDog extends ModelTask {
         return new SimpleDateFormat("yyyy-MM-dd", Locale.US).format(new Date());
     }
 
-    private static int toInt(String text, int def) {
-        if (StringUtil.isEmpty(text)) {
-            return def;
-        }
-        try {
-            return Integer.parseInt(text.trim());
-        } catch (Throwable ignore) {
-            return def;
-        }
-    }
 
     // ═══════════════════════════ 排障转储 ═══════════════════════════
 

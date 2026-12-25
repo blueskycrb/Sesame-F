@@ -1,12 +1,15 @@
 package io.github.daqinshihuang.sesame.data;
 
+import io.github.daqinshihuang.sesame.ui.settings.AccountSwitchPolicy;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.File;
 import java.util.ArrayList;
+import java.util.Calendar;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 
 import io.github.daqinshihuang.sesame.util.FileUtil;
 import io.github.daqinshihuang.sesame.util.Log;
@@ -18,10 +21,11 @@ import io.github.daqinshihuang.sesame.util.StringUtil;
  * 该文件不区分账号，模块 App 与支付宝注入进程共用同一份：
  * accountSwitchEnabled              是否开启自动切换登录账号
  * accountSwitchIntervalMinutes      切号等待间隔(分钟，每个账号的最短停留时长；0=按一个执行周期)
- * accountSwitchRoundIntervalMinutes 切号轮次间隔(分钟，0=按执行间隔)
+ * accountSwitchRoundIntervalMinutes 切号轮次间隔(分钟，0=立即开始下一轮)
  * accountSwitchAccounts             账号列表，顺序即切号顺序，循环执行
  * accountSwitchFinalAccountUid      常态保持账号(一轮走完后切入该账号，本轮跑完再等轮次间隔)
  * accountSwitchScheduleTimes        切换账号定时执行时间点，如 ["0800","2000"]
+ * accountSwitchLockWindow           切号锁定时段，如 "2200-0600"；空表示全天都可切号
  * autoSlideCaptchaEnabled           自动处理滑动/拼图验证
  * unlockAccountLimitEnabled         解除登录账号数量限制
  * accountSwitchRoundFinishedAt      本轮所有账号跑完的时刻(毫秒时间戳，0=本轮未走完)
@@ -54,15 +58,16 @@ public final class AccountSwitchConfig {
     public static final String FILE_NAME = "config_common.json";
 
     private static final String TAG = AccountSwitchConfig.class.getSimpleName();
-    private static final int MAX_INTERVAL_MINUTES = 24 * 60;
+    private static final int MAX_INTERVAL_MINUTES = AccountSwitchPolicy.MAX_INTERVAL_MINUTES;
     /** 读缓存有效期：任务与界面都会高频读取，过期后重新读盘 */
-    private static final long CACHE_TTL_MILLIS = 1000L;
+    private static final long CACHE_TTL_NANOS = 1_000_000_000L;
 
     private static final Object LOCK = new Object();
 
     private static volatile Snapshot cache;
     private static volatile long cacheModified = Long.MIN_VALUE;
-    private static volatile long cacheTime;
+    /** 单调时钟计时，避免系统时间回拨导致缓存永不过期 */
+    private static volatile long cacheNanos;
 
     private AccountSwitchConfig() {
     }
@@ -75,21 +80,23 @@ public final class AccountSwitchConfig {
     public static Snapshot read() {
         File file = getFile();
         long modified = file.exists() ? file.lastModified() : -1;
-        long now = System.currentTimeMillis();
+        long now = System.nanoTime();
         Snapshot value = cache;
-        if (value != null && modified == cacheModified && now - cacheTime < CACHE_TTL_MILLIS) {
+        if (value != null && modified == cacheModified
+                && now - cacheNanos >= 0 && now - cacheNanos < CACHE_TTL_NANOS) {
             return value.copy();
         }
         synchronized (LOCK) {
             value = cache;
+            long innerNow = System.nanoTime();
             if (value != null && modified == cacheModified
-                    && System.currentTimeMillis() - cacheTime < CACHE_TTL_MILLIS) {
+                    && innerNow - cacheNanos >= 0 && innerNow - cacheNanos < CACHE_TTL_NANOS) {
                 return value.copy();
             }
             Snapshot loaded = load(file);
             cache = loaded;
             cacheModified = file.exists() ? file.lastModified() : -1;
-            cacheTime = System.currentTimeMillis();
+            cacheNanos = System.nanoTime();
             return loaded.copy();
         }
     }
@@ -101,7 +108,7 @@ public final class AccountSwitchConfig {
             Snapshot loaded = load(file);
             cache = loaded;
             cacheModified = file.exists() ? file.lastModified() : -1;
-            cacheTime = System.currentTimeMillis();
+            cacheNanos = System.nanoTime();
             return loaded.copy();
         }
     }
@@ -154,6 +161,38 @@ public final class AccountSwitchConfig {
         }
     }
 
+    /** 切号锁定时段，形如 {@code 2200-0600}；空字符串表示全天都可切号 */
+    public static String getAccountSwitchLockWindow() {
+        try {
+            return read().getAccountSwitchLockWindow();
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    /**
+     * 当前时刻是否在允许切号的时段内。
+     * <p>未设置时段、起止相同或格式非法时一律视为「全天可切」，
+     * 避免配置写坏之后把切号永久锁死。
+     */
+    public static boolean isSwitchWindowActive() {
+        return isWithinSwitchWindow(Calendar.getInstance());
+    }
+
+    /** 判断指定时刻是否落在锁定时段内；支持跨零点，如 2200-0600 */
+    public static boolean isWithinSwitchWindow(Calendar now) {
+        if (now == null) {
+            return true;
+        }
+        int minuteOfDay = now.get(Calendar.HOUR_OF_DAY) * 60 + now.get(Calendar.MINUTE);
+        return AccountSwitchPolicy.isWithinWindow(getAccountSwitchLockWindow(), minuteOfDay);
+    }
+
+    /** 把 "2200-0600" / "22:00-06:00" / "22-6" 统一成 "2200-0600"；非法输入返回空串 */
+    public static String normalizeLockWindow(String raw) {
+        return AccountSwitchPolicy.normalizeLockWindow(raw);
+    }
+
     public static synchronized boolean setAccountSwitchEnabled(boolean enabled) {
         return mutateAndWrite(Field.ENABLED, s -> s.setAccountSwitchEnabled(enabled));
     }
@@ -174,6 +213,38 @@ public final class AccountSwitchConfig {
         return mutateAndWrite(Field.ACCOUNTS, s -> s.setAccountSwitchAccounts(normalized));
     }
 
+    /**
+     * 只调整配置页与首页统计的展示编号，不改变列表本身（即切号执行顺序）。
+     * 未出现在展示顺序里的账号保留在原列表位置，编号归零；新账号追加到切号列表末尾。
+     */
+    public static List<Account> applyDisplayOrder(List<Account> source, List<String> orderedUids) {
+        List<Account> result = normalize(source);
+        LinkedHashMap<String, Account> byUid = new LinkedHashMap<>();
+        for (Account account : result) {
+            byUid.put(account.getUid(), account);
+        }
+        LinkedHashMap<String, Integer> displayOrder = new LinkedHashMap<>();
+        if (orderedUids != null) {
+            for (String rawUid : orderedUids) {
+                String uid = rawUid == null ? null : rawUid.trim();
+                if (!StringUtil.isValidUid(uid) || displayOrder.containsKey(uid)) {
+                    continue;
+                }
+                displayOrder.put(uid, displayOrder.size() + 1);
+            }
+        }
+        for (Account account : result) {
+            Integer number = displayOrder.get(account.getUid());
+            account.setDisplayNumber(number == null ? 0 : number);
+        }
+        for (String uid : displayOrder.keySet()) {
+            if (!byUid.containsKey(uid)) {
+                result.add(new Account(uid, null, null, displayOrder.get(uid), true));
+            }
+        }
+        return result;
+    }
+
     public static synchronized boolean setAccountSwitchFinalAccountUid(String uid) {
         return mutateAndWrite(Field.FINAL_ACCOUNT, s -> s.setAccountSwitchFinalAccountUid(uid));
     }
@@ -181,6 +252,12 @@ public final class AccountSwitchConfig {
     public static synchronized boolean setAccountSwitchScheduleTimes(List<String> times) {
         List<String> normalized = normalizeScheduleTimes(times);
         return mutateAndWrite(Field.SCHEDULE_TIMES, s -> s.setAccountSwitchScheduleTimes(normalized));
+    }
+
+    /** 保存切号锁定时段；非法输入按「不限时段」保存（空串） */
+    public static synchronized boolean setAccountSwitchLockWindow(String window) {
+        String normalized = normalizeLockWindow(window);
+        return mutateAndWrite(Field.LOCK_WINDOW, s -> s.setAccountSwitchLockWindow(normalized));
     }
 
     /**
@@ -277,7 +354,7 @@ public final class AccountSwitchConfig {
             }
             String uid = item.getUid() == null ? null : item.getUid().trim();
             String groupCode = item.getGroupCode() == null ? null : item.getGroupCode().trim();
-            if (!isValidUid(uid) || StringUtil.isEmpty(groupCode)) {
+            if (!StringUtil.isValidUid(uid) || StringUtil.isEmpty(groupCode)) {
                 continue;
             }
             List<String> times = normalizeScheduleTimes(item.getTimes());
@@ -359,6 +436,13 @@ public final class AccountSwitchConfig {
                 target.setAccountSwitchScheduleTimes(source.getAccountSwitchScheduleTimes());
             }
         },
+        /** 切号锁定时段与定时时间点是两项独立设置，分开写避免互相覆盖 */
+        LOCK_WINDOW {
+            @Override
+            void applyTo(Snapshot target, Snapshot source) {
+                target.setAccountSwitchLockWindow(source.getAccountSwitchLockWindow());
+            }
+        },
         /**
          * 轮次状态必须整体写：三项分开写会在写盘之间被别的进程读到「半截状态」，
          * 恢复出来的轮次进度自相矛盾。
@@ -403,18 +487,6 @@ public final class AccountSwitchConfig {
             void applyTo(Snapshot target, Snapshot source) {
                 target.setUnlockAccountLimitEnabled(source.isUnlockAccountLimitEnabled());
             }
-        },
-        KEEP_ALIVE_RIMET {
-            @Override
-            void applyTo(Snapshot target, Snapshot source) {
-                target.setKeepAliveRimetEnabled(source.isKeepAliveRimetEnabled());
-            }
-        },
-        KEEP_ALIVE_INTERVAL {
-            @Override
-            void applyTo(Snapshot target, Snapshot source) {
-                target.setKeepAliveIntervalMinutes(source.getKeepAliveIntervalMinutes());
-            }
         };
 
         abstract void applyTo(Snapshot target, Snapshot source);
@@ -438,25 +510,6 @@ public final class AccountSwitchConfig {
         }
     }
 
-    /** 是否保活钉钉（钉钉未运行时尝试拉起，默认开启） */
-    public static boolean isKeepAliveRimetEnabled() {
-        try {
-            return read().isKeepAliveRimetEnabled();
-        } catch (Throwable t) {
-            return true;
-        }
-    }
-
-    /** 保活检测间隔（分钟），默认 15 */
-    public static int getKeepAliveIntervalMinutes() {
-        try {
-            int minutes = read().getKeepAliveIntervalMinutes();
-            return minutes > 0 ? minutes : 15;
-        } catch (Throwable t) {
-            return 15;
-        }
-    }
-
     /**
      * 是否需要保护本地账号登录记录。
      * 解除账号数量限制或自动切号任一开启时都必须保护，
@@ -474,15 +527,6 @@ public final class AccountSwitchConfig {
         return mutateAndWrite(Field.UNLOCK_ACCOUNT_LIMIT, s -> s.setUnlockAccountLimitEnabled(enabled));
     }
 
-    public static synchronized boolean setKeepAliveRimetEnabled(boolean enabled) {
-        return mutateAndWrite(Field.KEEP_ALIVE_RIMET, s -> s.setKeepAliveRimetEnabled(enabled));
-    }
-
-    public static synchronized boolean setKeepAliveIntervalMinutes(int minutes) {
-        int clamped = Math.max(1, Math.min(minutes, 24 * 60));
-        return mutateAndWrite(Field.KEEP_ALIVE_INTERVAL, s -> s.setKeepAliveIntervalMinutes(clamped));
-    }
-
     /**
      * 模块启动时把支付宝已登录账号合并进配置：已有账号保持原位置，新账号追加到末尾。
      */
@@ -493,13 +537,13 @@ public final class AccountSwitchConfig {
         Snapshot snapshot = readFresh();
         LinkedHashMap<String, Account> merged = new LinkedHashMap<>();
         for (Account account : snapshot.getAccountSwitchAccounts()) {
-            if (account != null && isValidUid(account.getUid())) {
+            if (account != null && StringUtil.isValidUid(account.getUid())) {
                 merged.put(account.getUid(), account);
             }
         }
         boolean changed = false;
         for (Account host : hostAccounts) {
-            if (host == null || !isValidUid(host.getUid())) {
+            if (host == null || !StringUtil.isValidUid(host.getUid())) {
                 continue;
             }
             Account existing = merged.get(host.getUid());
@@ -568,10 +612,10 @@ public final class AccountSwitchConfig {
                 }
             }
             snapshot.setAccountSwitchScheduleTimes(scheduleTimes);
+            snapshot.setAccountSwitchLockWindow(
+                    normalizeLockWindow(json.optString("accountSwitchLockWindow", "")));
             snapshot.setAutoSlideCaptchaEnabled(json.optBoolean("autoSlideCaptchaEnabled", true));
             snapshot.setUnlockAccountLimitEnabled(json.optBoolean("unlockAccountLimitEnabled", true));
-            snapshot.setKeepAliveRimetEnabled(json.optBoolean("keepAliveRimetEnabled", true));
-            snapshot.setKeepAliveIntervalMinutes(json.optInt("keepAliveIntervalMinutes", 15));
             snapshot.setAccountSwitchRoundFinishedAt(json.optLong("accountSwitchRoundFinishedAt", 0L));
             snapshot.setAccountSwitchRoundResumeAt(json.optLong("accountSwitchRoundResumeAt", 0L));
             snapshot.setAccountSwitchRoundSavedAt(json.optLong("accountSwitchRoundSavedAt", 0L));
@@ -626,7 +670,9 @@ public final class AccountSwitchConfig {
                         accounts.add(new Account(
                                 object.optString("uid", null),
                                 object.optString("loginId", null),
-                                object.optString("name", null)));
+                                object.optString("name", null),
+                                object.optInt("displayNumber", 0),
+                                object.optBoolean("enabled", true)));
                     } else if (item != null) {
                         accounts.add(new Account(String.valueOf(item), null, null));
                     }
@@ -665,10 +711,9 @@ public final class AccountSwitchConfig {
                 scheduleArray.put(time);
             }
             json.put("accountSwitchScheduleTimes", scheduleArray);
+            json.put("accountSwitchLockWindow", snapshot.getAccountSwitchLockWindow());
             json.put("autoSlideCaptchaEnabled", snapshot.isAutoSlideCaptchaEnabled());
             json.put("unlockAccountLimitEnabled", snapshot.isUnlockAccountLimitEnabled());
-            json.put("keepAliveRimetEnabled", snapshot.isKeepAliveRimetEnabled());
-            json.put("keepAliveIntervalMinutes", snapshot.getKeepAliveIntervalMinutes());
             json.put("accountSwitchRoundFinishedAt", snapshot.getAccountSwitchRoundFinishedAt());
             json.put("accountSwitchRoundResumeAt", snapshot.getAccountSwitchRoundResumeAt());
             json.put("accountSwitchRoundSavedAt", snapshot.getAccountSwitchRoundSavedAt());
@@ -701,6 +746,10 @@ public final class AccountSwitchConfig {
                 if (!StringUtil.isEmpty(account.getName())) {
                     object.put("name", account.getName());
                 }
+                if (account.getDisplayNumber() > 0) {
+                    object.put("displayNumber", account.getDisplayNumber());
+                }
+                object.put("enabled", account.isEnabled());
                 array.put(object);
             }
             json.put("accountSwitchAccounts", array);
@@ -709,7 +758,7 @@ public final class AccountSwitchConfig {
             if (success) {
                 cache = snapshot.copy();
                 cacheModified = file.exists() ? file.lastModified() : -1;
-                cacheTime = System.currentTimeMillis();
+                cacheNanos = System.nanoTime();
             }
             return success;
         } catch (Throwable t) {
@@ -738,25 +787,7 @@ public final class AccountSwitchConfig {
     }
 
     private static boolean isValidTimeStr(String time) {
-        int length = time.length();
-        if (length != 2 && length != 4 && length != 6) {
-            return false;
-        }
-        for (int i = 0; i < length; i++) {
-            if (!Character.isDigit(time.charAt(i))) {
-                return false;
-            }
-        }
-        try {
-            int hour = Integer.parseInt(time.substring(0, 2));
-            int minute = length >= 4 ? Integer.parseInt(time.substring(2, 4)) : 0;
-            int second = length == 6 ? Integer.parseInt(time.substring(4, 6)) : 0;
-            return hour >= 0 && hour <= 23
-                    && minute >= 0 && minute <= 59
-                    && second >= 0 && second <= 59;
-        } catch (Exception e) {
-            return false;
-        }
+        return AccountSwitchPolicy.isValidTimePoint(time);
     }
 
     private static List<Account> normalize(List<Account> source) {
@@ -767,41 +798,22 @@ public final class AccountSwitchConfig {
                     continue;
                 }
                 String uid = account.getUid() == null ? null : account.getUid().trim();
-                if (!isValidUid(uid) || unique.containsKey(uid)) {
+                if (!StringUtil.isValidUid(uid) || unique.containsKey(uid)) {
                     continue;
                 }
                 String loginId = StringUtil.isEmpty(account.getLoginId())
                         ? null : account.getLoginId().trim();
                 String name = StringUtil.isEmpty(account.getName())
                         ? null : account.getName().trim();
-                unique.put(uid, new Account(uid, loginId, name));
+                unique.put(uid, new Account(uid, loginId, name, account.getDisplayNumber(), account.isEnabled()));
             }
         }
         return new ArrayList<>(unique.values());
     }
 
-    private static boolean isValidUid(String uid) {
-        if (StringUtil.isEmpty(uid) || uid.length() > 128) {
-            return false;
-        }
-        for (int i = 0; i < uid.length(); i++) {
-            char c = uid.charAt(i);
-            boolean valid = (c >= '0' && c <= '9')
-                    || (c >= 'a' && c <= 'z')
-                    || (c >= 'A' && c <= 'Z')
-                    || c == '_' || c == '@' || c == '.' || c == '+' || c == ':' || c == '-';
-            if (!valid) {
-                return false;
-            }
-        }
-        return true;
-    }
 
     private static int clampMinutes(int minutes) {
-        if (minutes < 0) {
-            return 0;
-        }
-        return Math.min(minutes, MAX_INTERVAL_MINUTES);
+        return AccountSwitchPolicy.clampMinutes(minutes);
     }
 
     /** 一个支付宝登录账号：uid 为账号唯一标识，loginId 为登录名（界面显示用） */
@@ -810,14 +822,36 @@ public final class AccountSwitchConfig {
         private String uid;
         private String loginId;
         private String name;
+        /** 仅用于界面展示的编号，0 表示使用列表顺序。 */
+        private int displayNumber;
+        /** 是否参与自动切号；旧配置没有这个字段时默认参与，避免升级后账号被静默跳过 */
+        private boolean enabled = true;
 
         public Account() {
         }
 
         public Account(String uid, String loginId, String name) {
+            this(uid, loginId, name, true);
+        }
+
+        public Account(String uid, String loginId, String name, boolean enabled) {
+            this(uid, loginId, name, 0, enabled);
+        }
+
+        public Account(String uid, String loginId, String name, int displayNumber, boolean enabled) {
             this.uid = uid;
             this.loginId = loginId;
             this.name = name;
+            this.displayNumber = Math.max(0, displayNumber);
+            this.enabled = enabled;
+        }
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
         }
 
         public String getUid() {
@@ -844,6 +878,14 @@ public final class AccountSwitchConfig {
             this.name = name;
         }
 
+        public int getDisplayNumber() {
+            return displayNumber;
+        }
+
+        public void setDisplayNumber(int displayNumber) {
+            this.displayNumber = Math.max(0, displayNumber);
+        }
+
         /** 界面统一显示登录名，其次显示昵称，最后退回 uid */
         public String getDisplayName() {
             if (!StringUtil.isEmpty(loginId)) {
@@ -856,7 +898,7 @@ public final class AccountSwitchConfig {
         }
 
         public Account copy() {
-            return new Account(uid, loginId, name);
+            return new Account(uid, loginId, name, displayNumber, enabled);
         }
     }
 
@@ -918,15 +960,13 @@ public final class AccountSwitchConfig {
         private int accountSwitchRoundIntervalMinutes;
         private String accountSwitchFinalAccountUid = "";
         private List<String> accountSwitchScheduleTimes = new ArrayList<>();
+        /** 切号锁定时段，如 2200-0600；空表示全天都可切号 */
+        private String accountSwitchLockWindow = "";
         private List<Account> accountSwitchAccounts = new ArrayList<>();
         /** 自动处理滑动/拼图验证，默认开启 */
         private boolean autoSlideCaptchaEnabled = true;
         /** 解除登录账号数量限制，默认开启 */
         private boolean unlockAccountLimitEnabled = true;
-        /** 保活钉钉（未运行时尝试拉起），默认开启 */
-        private boolean keepAliveRimetEnabled = true;
-        /** 保活检测间隔（分钟），默认 15 */
-        private int keepAliveIntervalMinutes = 15;
         /** 本轮所有账号跑完的时刻（毫秒时间戳），0 表示本轮还没走完 */
         private long accountSwitchRoundFinishedAt;
         /** 轮次等待的到期时刻（毫秒时间戳），>0 表示正在等轮次间隔 */
@@ -954,22 +994,6 @@ public final class AccountSwitchConfig {
 
         public void setUnlockAccountLimitEnabled(boolean unlockAccountLimitEnabled) {
             this.unlockAccountLimitEnabled = unlockAccountLimitEnabled;
-        }
-
-        public boolean isKeepAliveRimetEnabled() {
-            return keepAliveRimetEnabled;
-        }
-
-        public void setKeepAliveRimetEnabled(boolean keepAliveRimetEnabled) {
-            this.keepAliveRimetEnabled = keepAliveRimetEnabled;
-        }
-
-        public int getKeepAliveIntervalMinutes() {
-            return keepAliveIntervalMinutes;
-        }
-
-        public void setKeepAliveIntervalMinutes(int keepAliveIntervalMinutes) {
-            this.keepAliveIntervalMinutes = keepAliveIntervalMinutes;
         }
 
         public boolean isAccountSwitchEnabled() {
@@ -1021,6 +1045,15 @@ public final class AccountSwitchConfig {
         public void setAccountSwitchScheduleTimes(List<String> accountSwitchScheduleTimes) {
             this.accountSwitchScheduleTimes = accountSwitchScheduleTimes == null
                     ? new ArrayList<>() : accountSwitchScheduleTimes;
+        }
+
+        public String getAccountSwitchLockWindow() {
+            return accountSwitchLockWindow;
+        }
+
+        public void setAccountSwitchLockWindow(String accountSwitchLockWindow) {
+            this.accountSwitchLockWindow = accountSwitchLockWindow == null
+                    ? "" : accountSwitchLockWindow.trim();
         }
 
         public long getAccountSwitchRoundFinishedAt() {
@@ -1080,6 +1113,7 @@ public final class AccountSwitchConfig {
             copy.accountSwitchRoundIntervalMinutes = accountSwitchRoundIntervalMinutes;
             copy.accountSwitchFinalAccountUid = accountSwitchFinalAccountUid;
             copy.accountSwitchScheduleTimes = new ArrayList<>(accountSwitchScheduleTimes);
+            copy.accountSwitchLockWindow = accountSwitchLockWindow;
             List<Account> list = new ArrayList<>();
             for (Account account : accountSwitchAccounts) {
                 if (account != null) {
@@ -1089,8 +1123,6 @@ public final class AccountSwitchConfig {
             copy.accountSwitchAccounts = list;
             copy.autoSlideCaptchaEnabled = autoSlideCaptchaEnabled;
             copy.unlockAccountLimitEnabled = unlockAccountLimitEnabled;
-            copy.keepAliveRimetEnabled = keepAliveRimetEnabled;
-            copy.keepAliveIntervalMinutes = keepAliveIntervalMinutes;
             copy.accountSwitchRoundFinishedAt = accountSwitchRoundFinishedAt;
             copy.accountSwitchRoundResumeAt = accountSwitchRoundResumeAt;
             copy.accountSwitchRoundSavedAt = accountSwitchRoundSavedAt;

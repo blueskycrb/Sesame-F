@@ -83,8 +83,14 @@ final class AntForestMall {
             boolean complete = true;
             int got = 0;
             for (String labelType : VITALITY_LABEL_TYPES) {
+                if (ForestRequestGate.isStopped()) {
+                    break;
+                }
                 int cnt = 0;
                 for (int page = 0; page < VITALITY_ITEM_MAX_PAGES; page++) {
+                    if (ForestRequestGate.isStopped()) {
+                        break;
+                    }
                     JSONObject jo = new JSONObject(AntForestRpcCall.itemList(labelType, page * AntForestRpcCall.VITALITY_ITEM_PAGE_SIZE));
                     if (!MessageUtil.checkSuccess(TAG, jo)) {
                         complete = false;
@@ -95,6 +101,9 @@ final class AntForestMall {
                         break;
                     }
                     for (int i = 0; i < itemInfoVOList.length(); i++) {
+                        if (ForestRequestGate.isStopped()) {
+                            break;
+                        }
                         JSONObject spuItem = itemInfoVOList.optJSONObject(i);
                         if (spuItem == null) {
                             continue;
@@ -203,6 +212,9 @@ final class AntForestMall {
             }
             int added = 0;
             for (int i = 0; i < skuModelList.length(); i++) {
+                if (ForestRequestGate.isStopped()) {
+                    break;
+                }
                 JSONObject skuModel = skuModelList.optJSONObject(i);
                 if (skuModel == null) {
                     continue;
@@ -263,6 +275,9 @@ final class AntForestMall {
             String skuName = sku.getString("skuName");
             JSONArray itemStatusList = sku.getJSONArray("itemStatusList");
             for (int i = 0; i < itemStatusList.length(); i++) {
+                if (ForestRequestGate.isStopped()) {
+                    break;
+                }
                 String itemStatus = itemStatusList.getString(i);
                 if (AntForestV2.ItemStatus.REACH_LIMIT.name().equals(itemStatus) || AntForestV2.ItemStatus.NO_ENOUGH_POINT.name().equals(itemStatus) || AntForestV2.ItemStatus.NO_ENOUGH_STOCK.name().equals(itemStatus)) {
                     Log.record("活力兑换🎐[" + skuName + "]停止:" + AntForestV2.ItemStatus.valueOf(itemStatus).nickName());

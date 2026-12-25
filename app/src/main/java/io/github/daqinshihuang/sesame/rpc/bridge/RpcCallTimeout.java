@@ -1,0 +1,72 @@
+package io.github.daqinshihuang.sesame.rpc.bridge;
+
+import io.github.daqinshihuang.sesame.util.Log;
+
+import java.lang.reflect.Method;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
+
+/** 给宿主的同步 RPC 反射调用加总时限，避免后台链路挂起后无限占住模块线程。 */
+final class RpcCallTimeout {
+
+    static final long TIMEOUT_MILLIS = 30_000L;
+    private static final int MAX_THREADS = 32;
+    private static final AtomicInteger THREAD_SEQ = new AtomicInteger();
+
+    /** 不排队：超时返回后不允许迟到的请求再执行，避免重复提交非幂等业务。 */
+    private static final ExecutorService EXECUTOR = new ThreadPoolExecutor(
+            0, MAX_THREADS, 30L, TimeUnit.SECONDS, new SynchronousQueue<>(), new ThreadFactory() {
+        @Override
+        public Thread newThread(Runnable runnable) {
+            Thread thread = new Thread(runnable, "Sesame-RPC-" + THREAD_SEQ.incrementAndGet());
+            thread.setDaemon(true);
+            return thread;
+        }
+    });
+
+    private RpcCallTimeout() {
+    }
+
+    static Object invoke(Method method, Object target, Object... args) throws Exception {
+        String accountLabel = Log.currentAccountLabel();
+        return call(() -> {
+            Log.bindThreadAccountLabel(accountLabel);
+            try {
+                return method.invoke(target, args);
+            } finally {
+                Log.unbindThreadAccountLabel();
+            }
+        }, TIMEOUT_MILLIS);
+    }
+
+    static <T> T call(Callable<T> callable, long timeoutMillis) throws Exception {
+        Future<T> future = EXECUTOR.submit(callable);
+        try {
+            return future.get(timeoutMillis, TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            future.cancel(true);
+            throw e;
+        } catch (InterruptedException e) {
+            future.cancel(true);
+            Thread.currentThread().interrupt();
+            throw e;
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof Exception) {
+                throw (Exception) cause;
+            }
+            if (cause instanceof Error) {
+                throw (Error) cause;
+            }
+            throw e;
+        }
+    }
+}

@@ -4,6 +4,7 @@ import io.github.daqinshihuang.sesame.util.XHelpers;
 import io.github.daqinshihuang.sesame.entity.RpcEntity;
 import io.github.daqinshihuang.sesame.hook.ApplicationHook;
 import io.github.daqinshihuang.sesame.model.normal.base.BaseModel;
+import io.github.daqinshihuang.sesame.rpc.RpcStats;
 import io.github.daqinshihuang.sesame.rpc.intervallimit.RpcIntervalLimit;
 import io.github.daqinshihuang.sesame.util.ClassUtil;
 import io.github.daqinshihuang.sesame.util.Log;
@@ -13,11 +14,13 @@ import io.github.daqinshihuang.sesame.util.RandomUtil;
 import io.github.daqinshihuang.sesame.util.RunGeneration;
 import io.github.daqinshihuang.sesame.util.ServerGuard;
 import io.github.daqinshihuang.sesame.util.TaskCancelledException;
+import io.github.daqinshihuang.sesame.util.ThrottleFeedback;
 
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.util.Map;
+import java.util.concurrent.TimeoutException;
 
 /** 新版 RPC 接口与抓包记录，最低支持支付宝 v10.3.96.8100 */
 public class NewRpcBridge implements RpcBridge {
@@ -148,7 +151,7 @@ public class NewRpcBridge implements RpcBridge {
         final String[] result = new String[1];
         try {
             RpcIntervalLimit.enterIntervalLimit(method);
-            newRpcCallMethod.invoke(newRpcInstance, method, false, false, "json",
+            RpcCallTimeout.invoke(newRpcCallMethod, newRpcInstance, method, false, false, "json",
                     parseObjectMethod.invoke(null, envelopeJson),
                     "", null, true, false, 0, false, "", null, null, null,
                     Proxy.newProxyInstance(loader, bridgeCallbackClazzArray, new InvocationHandler() {
@@ -167,6 +170,12 @@ public class NewRpcBridge implements RpcBridge {
                         }
                     })
             );
+        } catch (TimeoutException e) {
+            Log.record("RPC 请求超时（30秒），跳过本次：" + method);
+            return null;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return null;
         } catch (Throwable t) {
             Log.error("raw envelope | method: " + method + " err:");
             Log.printStackTrace(t);
@@ -176,6 +185,24 @@ public class NewRpcBridge implements RpcBridge {
 
     @Override
     public RpcEntity requestObject(RpcEntity rpcEntity, int tryCount, int retryInterval) {
+        String method = rpcEntity == null ? null : rpcEntity.getRequestMethod();
+        // 只有该接口失败退避过才会真正等待；正常态零开销
+        ThrottleFeedback.awaitBefore(method);
+        long rpcStart = System.currentTimeMillis();
+        RpcEntity result = null;
+        try {
+            result = doRequestObject(rpcEntity, tryCount, retryInterval);
+            return result;
+        } finally {
+            RpcStats.onRpc(System.currentTimeMillis() - rpcStart);
+            // 只回报失败：成功复位交给 ServerGuard 的分类，否则会把刚记下的风控退避立刻抹掉
+            if (result == null) {
+                ThrottleFeedback.onRpcFailure(method);
+            }
+        }
+    }
+
+    private RpcEntity doRequestObject(RpcEntity rpcEntity, int tryCount, int retryInterval) {
         // 本代已作废就不再发请求，避免旧代继续消耗资产
         if (RunGeneration.isStale()) {
             throw new TaskCancelledException();
@@ -201,15 +228,14 @@ public class NewRpcBridge implements RpcBridge {
                 count++;
                 try {
                     RpcIntervalLimit.enterIntervalLimit(method);
-                    newRpcCallMethod.invoke(
+                    RpcCallTimeout.invoke(newRpcCallMethod,
                             newRpcInstance, method, false, false, "json", parseObjectMethod.invoke(null, "{\"__apiCallStartTime\":" + System.currentTimeMillis() + ",\"apiCallLink\":\"XRiverNotFound\",\"execEngine\":\"XRiver\",\"operationType\":\"" + method + "\",\"requestData\":" + data + (relation == null ? "" : ",\"relationLocal\":" + relation) + "}"), "", null, true, false, 0, false, "", null, null, null, Proxy.newProxyInstance(loader, bridgeCallbackClazzArray, new InvocationHandler() {
                                 @Override
                                 public Object invoke(Object proxy, Method innerMethod, Object[] args) {
-                                    if (innerMethod.getDeclaringClass() == Object.class) {
+if (innerMethod.getDeclaringClass() == Object.class) {
                                         return proxyObjectMethod(proxy, innerMethod, args);
                                     }
-                                    if (args.length == 1 && "sendJSONResponse".equals(innerMethod.getName())) {
-                                        try {
+                                    if (args != null && args.length == 1 && "sendJSONResponse".equals(innerMethod.getName())) {                                        try {
                                             Object obj = args[0];
                                             rpcEntity.setResponseObject(obj, (String) XHelpers.callMethod(obj, "toJSONString"));
                                             ServerGuard.onResponse(method, data, rpcEntity.getResponseString());
@@ -270,6 +296,12 @@ public class NewRpcBridge implements RpcBridge {
                             Thread.currentThread().interrupt();
                         }
                     }
+                } catch (TimeoutException e) {
+                    Log.record("RPC 请求超时（30秒），跳过本次：" + method);
+                    return null;
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return null;
                 } catch (Throwable t) {
                     Log.error("new rpc request | id: " + id + " | method: " + method + " err:");
                     Log.printStackTrace(t);
@@ -314,8 +346,7 @@ public class NewRpcBridge implements RpcBridge {
             do {
                 count++;
                 try {
-                    synchronized (rpcEntity) {
-                        newRpcCallMethod.invoke(
+                    RpcCallTimeout.invoke(newRpcCallMethod,
                                 newRpcInstance, method, false, false, "json", parseObjectMethod.invoke(null, "{\"__apiCallStartTime\":" + System.currentTimeMillis() + ",\"apiCallLink\":\"XRiverNotFound\",\"execEngine\":\"XRiver\",\"operationType\":\"" + method + "\",\"requestData\":" + args + "}"), "", null, true, false, 0, false, "", null, null, null, Proxy.newProxyInstance(loader, bridgeCallbackClazzArray, new InvocationHandler() {
                                     @Override
                                     public Object invoke(Object proxy, Method innerMethod, Object[] innerArgs) {
@@ -357,8 +388,11 @@ public class NewRpcBridge implements RpcBridge {
                                         return null;
                                     }
                                 })
-                        );
-                        rpcEntity.wait(30_000);
+                    );
+                    synchronized (rpcEntity) {
+                        if (!rpcEntity.getHasResult()) {
+                            rpcEntity.wait(30_000);
+                        }
                     }
                     if (!rpcEntity.getHasResult()) {
                         return null;
@@ -399,6 +433,12 @@ public class NewRpcBridge implements RpcBridge {
                             Thread.currentThread().interrupt();
                         }
                     }
+                } catch (TimeoutException e) {
+                    Log.record("RPC 请求超时（30秒），跳过本次：" + method);
+                    return null;
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return null;
                 } catch (Throwable t) {
                     Log.error("new rpc request | id: " + id + " | method: " + method + " err:");
                     Log.printStackTrace(t);

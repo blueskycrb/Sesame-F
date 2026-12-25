@@ -2,6 +2,7 @@ package io.github.daqinshihuang.sesame.model.task.goldenbeans;
 
 import io.github.daqinshihuang.sesame.hook.ApplicationHook;
 import io.github.daqinshihuang.sesame.model.base.TaskAlternative;
+import io.github.daqinshihuang.sesame.model.task.antMember.MemberActionBudget;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -94,8 +95,89 @@ public class goldenbeansRpcCall {
     private goldenbeansRpcCall() {
     }
 
+    /**
+     * 统一请求入口：先过金豆请求闸门（熔断 / 同 key 尝试上限 / 对应分类每日预算），
+     * 再发 RPC；异常与响应都登记结果并按统一节拍等待下一次。
+     * 闸门拒绝时返回 null（调用方经 parse(null) 得到 null，走失败分支，不会 NPE）。
+     */
     private static String request(String method, JSONObject data) {
-        return ApplicationHook.requestString(method, new JSONArray().put(data).toString());
+        String category = categoryOf(method);
+        if (!GoldenBeansRequestGate.allow(requestKey(method, data), category)) {
+            return null;
+        }
+        String raw = null;
+        try {
+            raw = ApplicationHook.requestString(method, new JSONArray().put(data).toString());
+        } catch (Throwable t) {
+            GoldenBeansRequestGate.recordFailure();
+            GoldenBeansRequestGate.sleep();
+            return null;
+        }
+        GoldenBeansRequestGate.record(raw);
+        GoldenBeansRequestGate.sleep();
+        return raw;
+    }
+
+    /** RPC 方法对应的每日预算分类（金豆分类见 {@link MemberActionBudget#CAT_GB_HOME} 等）。 */
+    static String categoryOf(String method) {
+        if (method == null) {
+            return MemberActionBudget.CAT_GB_HOME;
+        }
+        switch (method) {
+            case "com.alipay.goldenbean.sign":
+                return MemberActionBudget.CAT_GB_SIGN;
+            case "com.alipay.goldenbean.trigger":
+                return MemberActionBudget.CAT_GB_POPUP;
+            case "com.alipay.antieptask.finishTaskantorchard":
+            case "com.alipay.antieptask.receiveTaskAwardantorchard":
+                return MemberActionBudget.CAT_GB_TASK;
+            case "com.alipay.charitygamecenter.queryGameList":
+            case "com.alipay.charitygamecenter.drawGameCenterAward":
+                return MemberActionBudget.CAT_GB_GAME;
+            case "com.alipay.goldenbean.miner.index":
+            case "com.alipay.goldenbean.miner.grab":
+                return MemberActionBudget.CAT_GB_MINER;
+            case "com.alipay.goldenbean.manureExchange":
+                return MemberActionBudget.CAT_GB_EXCHANGE;
+            case "com.alipay.antiep.itemList":
+            case "com.alipay.antcommonweal.exchange.h5.queryExchangeOrders":
+                return MemberActionBudget.CAT_GB_MALL_QUERY;
+            case "com.alipay.antcommonweal.exchange.h5.exchangeBenefit":
+                return MemberActionBudget.CAT_GB_MALL_ACTION;
+            default:
+                // index（主页）/ sync（数据同步）等归入主页查询预算
+                return MemberActionBudget.CAT_GB_HOME;
+        }
+    }
+
+    /**
+     * 单轮尝试上限的 key：方法名 + 入口 + 关键参数（taskId / signKey / spuId / grabResult）。
+     * 同一轮里不同任务、不同商品、不同入口的请求互不挤占尝试次数。
+     */
+    static String requestKey(String method, JSONObject data) {
+        if (data == null) {
+            return method == null ? "" : method;
+        }
+        String detail = data.optString("taskId", "");
+        if (detail.isEmpty()) {
+            detail = data.optString("signKey", "");
+        }
+        if (detail.isEmpty()) {
+            detail = data.optString("spuId", "");
+        }
+        if (detail.isEmpty()) {
+            detail = data.optString("grabResult", "");
+        }
+        if (detail.isEmpty()) {
+            // 数据同步（pull）：按同步类型区分，TASK_LIST 探针与 JAR_INFO/EXCHANGE_MANURE 不共用同 key
+            org.json.JSONArray syncTypes = data.optJSONArray("syncTypeList");
+            if (syncTypes != null) {
+                detail = syncTypes.toString();
+            }
+        }
+        String head = method == null ? "" : method;
+        String biz = data.optString("bizType", "");
+        return detail.isEmpty() ? head + ":" + biz : head + ":" + biz + ":" + detail;
     }
 
     /** 主页查询（默认农场入口） */
@@ -266,7 +348,20 @@ public class goldenbeansRpcCall {
     public static String doFarmTask(String bizKey, String taskSceneCode) throws Exception {
         // 金豆各入口的 sceneCode 与 taskSceneCode 同值（见 submitTaskOf/claimAwardOf），故直接透传；
         // 兜底默认的庄园场景会被判"场景不合法"
-        return TaskAlternative.request(bizKey, taskSceneCode, VERSION, taskSceneCode);
+        if (!GoldenBeansRequestGate.allow("doFarmTask:" + bizKey, MemberActionBudget.CAT_GB_TASK)) {
+            return null;
+        }
+        String raw = null;
+        try {
+            raw = TaskAlternative.request(bizKey, taskSceneCode, VERSION, taskSceneCode);
+        } catch (Throwable t) {
+            GoldenBeansRequestGate.recordFailure();
+            GoldenBeansRequestGate.sleep();
+            return null;
+        }
+        GoldenBeansRequestGate.record(raw);
+        GoldenBeansRequestGate.sleep();
+        return raw;
     }
 
     /** 领取任务奖励（默认农场入口） */
@@ -295,6 +390,19 @@ public class goldenbeansRpcCall {
         params.put("source", MINER_PAGE_SOURCE);
         params.put("version", VERSION);
         return request("com.alipay.goldenbean.miner.index", params);
+    }
+
+    /** 完成矿工额外时长任务（GAME_30s 浮球类）：finishTask 直接发放挖矿次数，须回读 miner.index 核对。 */
+    public static String finishMinerExtraTask(String taskId, String sceneCode) throws Exception {
+        JSONObject params = new JSONObject();
+        params.put("outBizNo", taskId + "_" + System.currentTimeMillis());
+        params.put("requestType", "NORMAL");
+        params.put("sceneCode", sceneCode);
+        params.put("source", "antorchard");
+        params.put("taskType", taskId);
+        params.put("userId", io.github.daqinshihuang.sesame.util.idMap.UserIdMap.getCurrentUid());
+        params.put("version", VERSION);
+        return request("com.alipay.antiep.finishTask", params);
     }
 
     /** 金猫矿工抓取 */

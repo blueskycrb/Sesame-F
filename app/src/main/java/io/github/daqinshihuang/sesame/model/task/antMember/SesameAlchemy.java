@@ -8,6 +8,7 @@ import java.util.Set;
 
 import io.github.daqinshihuang.sesame.model.task.antGame.TaskAlternative;
 import io.github.daqinshihuang.sesame.model.task.antOrchard.GoldenBeanRpcCall;
+import io.github.daqinshihuang.sesame.model.task.goldenbeans.GoldenBeansRequestGate;
 import io.github.daqinshihuang.sesame.util.Log;
 import io.github.daqinshihuang.sesame.util.TaskIconUtil;
 import io.github.daqinshihuang.sesame.util.MessageUtil;
@@ -37,6 +38,14 @@ public class SesameAlchemy {
     private static final String TAG = "SesameAlchemy";
 
     /**
+     * 炼金 / 金豆夺宝请求闸门：共享会员每日预算（member_daily_budget.json），
+     * 独立节拍（500ms + 0~350ms 抖动）、轮内守卫（60 次/轮、12 轮、单 key 3 次）与风控熔断。
+     */
+    private static final MemberRequestGate GATE = new MemberRequestGate("alchemy",
+            new MemberActionPacer(120, 500L, 350L, 3), new MemberLoopGuard(120, 12, 3, 3, 3),
+            BaseAntMember::consumeBudget);
+
+    /**
      * 芝麻炼金主入口，由 AntMember.run() 调用
      *
      * @param doAlchemy      自动炼金（消耗芝麻粒）
@@ -53,6 +62,10 @@ public class SesameAlchemy {
                            boolean doExchange, int dailyLimit, int reserveZml,
                            boolean doPointBox) {
         try {
+            // 每轮重置节拍/守卫，避免上一轮的熔断或计数残留
+            GATE.beginRound();
+            // 金豆 RPC 已统一走金豆闸门，这里同步开启金豆轮次，避免只跑炼金时单轮请求数跨轮累计后误熔断
+            GoldenBeansRequestGate.beginRound();
             if (doAlchemy || doSign) {
                 alchemy(doSign, doAlchemy);
             }
@@ -75,9 +88,13 @@ public class SesameAlchemy {
      */
     private static void pointTreasureBox() {
         try {
+            if (!GATE.consumeBudget(MemberActionBudget.CAT_POINT_BOX)) {
+                return;
+            }
             JSONObject jo = new JSONObject(AlchemyRpcCall.queryPointTreasureBox());
-            TimeUtil.sleep(500);
-            if (!MessageUtil.checkResultCode(TAG, jo)) {
+            GATE.record(jo);
+            GATE.sleep();
+            if (GATE.isStopped() || !MessageUtil.checkResultCode(TAG, jo)) {
                 return;
             }
             JSONObject data = jo.optJSONObject("data");
@@ -87,8 +104,12 @@ public class SesameAlchemy {
             if (!"WAIT_CLAIM".equals(data.optString("status"))) {
                 return;
             }
+            if (!GATE.consumeBudget(MemberActionBudget.CAT_POINT_BOX)) {
+                return;
+            }
             JSONObject openJo = new JSONObject(AlchemyRpcCall.openPointTreasureBox());
-            TimeUtil.sleep(500);
+            GATE.record(openJo);
+            GATE.sleep();
             if (MessageUtil.checkResultCode(TAG, openJo)) {
                 JSONObject openData = openJo.optJSONObject("data");
                 Log.other("芝麻积分🎁宝箱#获得[" + (openData != null ? openData.optInt("rewardAmount", data.optInt("rewardAmount", 0)) : data.optInt("rewardAmount", 0)) + "芝麻粒]");
@@ -111,7 +132,7 @@ public class SesameAlchemy {
                 if (alchemySign()) {
                     Status.flagToday("SesameAlchemy::alchemySign");
                 }
-                TimeUtil.sleep(500);
+                GATE.sleep();
             }
 
             // 自动炼金（每轮检查，无当日标记）
@@ -121,7 +142,7 @@ public class SesameAlchemy {
                     if (timeLimitedTask()) {
                         Status.flagToday("SesameAlchemy::timeLimited");
                     }
-                    TimeUtil.sleep(500);
+                    GATE.sleep();
                 }
                 doAlchemyLoop();
             }
@@ -145,9 +166,13 @@ public class SesameAlchemy {
      */
     private static boolean alchemySign() {
         try {
+            if (!GATE.consumeBudget(MemberActionBudget.CAT_ALCHEMY_SIGN)) {
+                return false;
+            }
             JSONObject checkInJo = new JSONObject(AntMemberRpcCall.alchemyQueryCheckIn("alchemy"));
-            TimeUtil.sleep(500);
-            if (!MessageUtil.checkResultCode(TAG, checkInJo)) {
+            GATE.record(checkInJo);
+            GATE.sleep();
+            if (GATE.isStopped() || !MessageUtil.checkResultCode(TAG, checkInJo)) {
                 return false;
             }
             JSONObject data = checkInJo.optJSONObject("data");
@@ -163,8 +188,12 @@ public class SesameAlchemy {
             if (checkInDate.isEmpty()) {
                 return true;
             }
+            if (!GATE.consumeBudget(MemberActionBudget.CAT_ALCHEMY_SIGN)) {
+                return false;
+            }
             JSONObject completeJo = new JSONObject(AntMemberRpcCall.zmCheckInCompleteTask(checkInDate, "alchemy"));
-            TimeUtil.sleep(500);
+            GATE.record(completeJo);
+            GATE.sleep();
             if (MessageUtil.checkResultCode(TAG, completeJo)) {
                 int num = 0;
                 JSONObject prize = completeJo.optJSONObject("data");
@@ -192,9 +221,13 @@ public class SesameAlchemy {
      */
     private static boolean timeLimitedTask() {
         try {
+            if (!GATE.consumeBudget(MemberActionBudget.CAT_ALCHEMY_QUERY)) {
+                return false;
+            }
             JSONObject jo = new JSONObject(AlchemyRpcCall.queryTimeLimitedTask());
-            TimeUtil.sleep(500);
-            if (!MessageUtil.checkResultCode(TAG, jo)) {
+            GATE.record(jo);
+            GATE.sleep();
+            if (GATE.isStopped() || !MessageUtil.checkResultCode(TAG, jo)) {
                 return false;
             }
             JSONObject data = jo.optJSONObject("data");
@@ -214,9 +247,13 @@ public class SesameAlchemy {
             if (startHour >= 0 && endHour > startHour && (hour < startHour || hour >= endHour)) {
                 return true;
             }
+            if (!GATE.consumeBudget(MemberActionBudget.CAT_ALCHEMY_ACTION)) {
+                return false;
+            }
             String title = taskVO.optString("longTitle", taskVO.optString("shortTitle", "限时补贴"));
             JSONObject completeJo = new JSONObject(AlchemyRpcCall.completeTimeLimitedTask(templateId));
-            TimeUtil.sleep(500);
+            GATE.record(completeJo);
+            GATE.sleep();
             if (MessageUtil.checkResultCode(TAG, completeJo)) {
                 JSONObject completeData = completeJo.optJSONObject("data");
                 // 奖励以completeTask响应data.zmlNum为准，缺失回退queryTask的rewardAmount
@@ -237,9 +274,13 @@ public class SesameAlchemy {
      */
     private static void doAlchemyLoop() {
         try {
+            if (GATE.isStopped() || !GATE.consumeBudget(MemberActionBudget.CAT_ALCHEMY_QUERY)) {
+                return;
+            }
             JSONObject home = new JSONObject(AlchemyRpcCall.queryHome());
-            TimeUtil.sleep(500);
-            if (!MessageUtil.checkResultCode(TAG, home)) {
+            GATE.record(home);
+            GATE.sleep();
+            if (GATE.isStopped() || !MessageUtil.checkResultCode(TAG, home)) {
                 return;
             }
             JSONObject data = home.optJSONObject("data");
@@ -272,13 +313,17 @@ public class SesameAlchemy {
             // 死循环保护：剩余次数+富余量
             int guard = remaining + 5;
             while (remaining > 0 && guard-- > 0) {
+                if (GATE.isStopped() || !GATE.tryRequest() || !GATE.consumeBudget(MemberActionBudget.CAT_ALCHEMY_ACTION)) {
+                    break;
+                }
                 // 体力不够下一次炼金时停止
                 if (staminaCost > 0 && staminaCurrent >= 0 && staminaCurrent < staminaCost) {
                     Log.i(TAG, "体力不足#剩余体力[" + staminaCurrent + "]#本轮已炼[" + done + "次]，停止");
                     break;
                 }
                 JSONObject alchemyJo = new JSONObject(AlchemyRpcCall.alchemy());
-                TimeUtil.sleep(500);
+                GATE.record(alchemyJo);
+                GATE.sleep();
                 if (!MessageUtil.checkResultCode(TAG, alchemyJo)) {
                     break;
                 }
@@ -310,8 +355,15 @@ public class SesameAlchemy {
                 staminaCurrent = alchemyData.optInt("staminaCurrent", staminaCurrent);
             }
             // 炼金后重新查询主页拿最新状态（金币余额/等级/芝麻粒余额）
+            if (GATE.isStopped() || !GATE.consumeBudget(MemberActionBudget.CAT_ALCHEMY_QUERY)) {
+                if (done > 0) {
+                    summaryAlchemy(data, done, goldGot, levelUpCount);
+                }
+                return;
+            }
             JSONObject newHome = new JSONObject(AlchemyRpcCall.queryHome());
-            TimeUtil.sleep(500);
+            GATE.record(newHome);
+            GATE.sleep();
             if (MessageUtil.checkResultCode(TAG, newHome) && newHome.optJSONObject("data") != null) {
                 data = newHome.optJSONObject("data");
             }
@@ -332,9 +384,13 @@ public class SesameAlchemy {
      */
     private static void useAlchemyItems() {
         try {
+            if (GATE.isStopped() || !GATE.consumeBudget(MemberActionBudget.CAT_ALCHEMY_QUERY)) {
+                return;
+            }
             JSONObject jo = new JSONObject(AlchemyRpcCall.queryAvailableItems());
-            TimeUtil.sleep(500);
-            if (!MessageUtil.checkResultCode(TAG, jo)) {
+            GATE.record(jo);
+            GATE.sleep();
+            if (GATE.isStopped() || !MessageUtil.checkResultCode(TAG, jo)) {
                 return;
             }
             JSONObject data = jo.optJSONObject("data");
@@ -343,17 +399,24 @@ public class SesameAlchemy {
                 return;
             }
             for (int i = 0; i < items.length(); i++) {
+                if (GATE.isStopped()) {
+                    break;
+                }
                 JSONObject item = items.optJSONObject(i);
                 if (item == null) {
                     continue;
                 }
                 String itemId = item.optString("itemId");
                 String itemType = item.optString("itemType");
-                if (itemId.isEmpty()) {
+                if (itemId.isEmpty() || !GATE.claim("useItem", itemId)) {
                     continue;
                 }
+                if (!GATE.tryRequest() || !GATE.consumeBudget(MemberActionBudget.CAT_ALCHEMY_ACTION)) {
+                    break;
+                }
                 JSONObject useJo = new JSONObject(AlchemyRpcCall.useItem(itemId, itemType));
-                TimeUtil.sleep(500);
+                GATE.record(useJo);
+                GATE.sleep();
                 if (MessageUtil.checkResultCode(TAG, useJo)) {
                     Log.other("芝麻炼金🧪使用道具[" + itemType + "]");
                 }
@@ -392,9 +455,13 @@ public class SesameAlchemy {
      */
     private static boolean claimStageAward() {
         try {
+            if (GATE.isStopped() || !GATE.consumeBudget(MemberActionBudget.CAT_ALCHEMY_QUERY)) {
+                return false;
+            }
             JSONObject jo = new JSONObject(AlchemyRpcCall.queryEntryList());
-            TimeUtil.sleep(500);
-            if (!MessageUtil.checkResultCode(TAG, jo)) {
+            GATE.record(jo);
+            GATE.sleep();
+            if (GATE.isStopped() || !MessageUtil.checkResultCode(TAG, jo)) {
                 return false;
             }
             JSONObject data = jo.optJSONObject("data");
@@ -411,8 +478,15 @@ public class SesameAlchemy {
                 if (nextDayAwardDTO == null || !nextDayAwardDTO.optBoolean("awardAvailable", false)) {
                     return true;
                 }
+                if (!GATE.claim("stageAward") || !GATE.tryRequest()) {
+                    return false;
+                }
+                if (!GATE.consumeBudget(MemberActionBudget.CAT_ALCHEMY_ACTION)) {
+                    return false;
+                }
                 JSONObject claimJo = new JSONObject(AlchemyRpcCall.claimAward());
-                TimeUtil.sleep(500);
+                GATE.record(claimJo);
+                GATE.sleep();
                 if (MessageUtil.checkResultCode(TAG, claimJo)) {
                     Log.other("芝麻炼金🏆阶段奖励#获得[" + nextDayAwardDTO.optInt("pointValue", 0) + "]");
                 }
@@ -435,6 +509,8 @@ public class SesameAlchemy {
      */
     public static void runGoldenBeanOnly() {
         try {
+            GATE.beginRound();
+            GoldenBeansRequestGate.beginRound();
             // 渠道留空：上报时会优先用任务卡片 targetUrl 里的 channel（真实客户端就是这么发的），
             // 取不到才回落到默认值 GOLDENBEAN_ZHIMA。
             goldenBean(true, null, false, 0, 0);
@@ -449,9 +525,13 @@ public class SesameAlchemy {
      */
     private static void goldenBean(boolean doTask, Set<String> goldenBeanList, boolean doExchange, int dailyLimit, int reserveZml) {
         try {
+            if (!GATE.consumeBudget(MemberActionBudget.CAT_BEAN_INDEX)) {
+                return;
+            }
             JSONObject index = new JSONObject(GoldenBeanRpcCall.index(GoldenBeanRpcCall.BIZ_TYPE_ZHIMA, GoldenBeanRpcCall.SOURCE_ZHIMA, GoldenBeanRpcCall.VERSION_ZHIMA));
-            TimeUtil.sleep(500);
-            if (!MessageUtil.checkResultCode(TAG, index)) {
+            GATE.record(index);
+            GATE.sleep();
+            if (GATE.isStopped() || !MessageUtil.checkResultCode(TAG, index)) {
                 return;
             }
 
@@ -469,7 +549,7 @@ public class SesameAlchemy {
                     if (zhimaSign(index.optJSONObject("signInfo"))) {
                         Status.flagToday("SesameAlchemy::zhimaSign");
                     }
-                    TimeUtil.sleep(500);
+                    GATE.sleep();
                 }
                 // 任务列表（scene=GOLDEN_BEAN_ZHIMA_LIST）
                 if (index.has("taskList")) {
@@ -533,9 +613,13 @@ public class SesameAlchemy {
             if (signKey.isEmpty()) {
                 return true;
             }
+            if (!GATE.consumeBudget(MemberActionBudget.CAT_BEAN_SIGN)) {
+                return false;
+            }
             JSONObject jo = new JSONObject(GoldenBeanRpcCall.sign(GoldenBeanRpcCall.BIZ_TYPE_ZHIMA, GoldenBeanRpcCall.SOURCE_ZHIMA, GoldenBeanRpcCall.VERSION_ZHIMA, signKey));
-            TimeUtil.sleep(500);
-            if (!MessageUtil.checkResultCode(TAG, jo)) {
+            GATE.record(jo);
+            GATE.sleep();
+            if (GATE.isStopped() || !MessageUtil.checkResultCode(TAG, jo)) {
                 return false;
             }
             int awardCount = 100;
@@ -568,12 +652,18 @@ public class SesameAlchemy {
         }
         for (int i = 0; i < taskList.length(); i++) {
             try {
+                if (GATE.isStopped()) {
+                    break;
+                }
                 JSONObject task = taskList.optJSONObject(i);
                 if (task == null) {
                     continue;
                 }
                 String sceneCode = task.optString("sceneCode");
                 String taskType = task.optString("taskId");
+                if (taskType.isEmpty() || !GATE.claim("beanTask", taskType)) {
+                    continue;
+                }
                 String taskStatus = task.optString("taskStatus");
                 JSONObject taskDisplayConfig = task.optJSONObject("taskDisplayConfig");
                 String title = taskDisplayConfig == null ? "" : taskDisplayConfig.optString("title");
@@ -595,7 +685,7 @@ public class SesameAlchemy {
                             + " 进度=" + rightsTimes + "/" + rightsTimesLimit
                             + " 奖励=" + task.optString("awardCount"));
                     if ("RECEIVED".equals(taskStatus)) {
-                        TimeUtil.sleep(300);
+                        GATE.sleep();
                         continue;
                     }
                     // 真实客户端把「拉起时的 channel」原样上报（haligame 的 action_finish_channel、
@@ -603,11 +693,10 @@ public class SesameAlchemy {
                     // 这个值就在任务 targetUrl 的 query=channel%3D<值> 里，优先用它。
                     String launchChannel = channelFromTargetUrl(taskDisplayConfig);
                     reportZhimaGame(taskType, title, launchChannel.isEmpty() ? gameChannel : launchChannel);
-                    TimeUtil.sleep(800);
+                    GATE.sleep();
                     // 进度已满但状态仍是 TODO（支付宝只记进度、不自动发奖）→ 主动领取
                     if (rightsTimes >= rightsTimesLimit) {
                         receiveTaskAward(sceneCode, taskType, title);
-                        TimeUtil.sleep(500);
                         continue;
                     }
                     // 厂商上报只是把动作存到厂商侧，支付宝侧可能还要等落账；先回查并领取。
@@ -637,18 +726,20 @@ public class SesameAlchemy {
                     int remain = TaskAlternative.rightsTimesToDo(rightsTimes, rightsTimesLimit);
                     boolean anyDone = false;
                     for (int cnt = 0; cnt < remain; cnt++) {
+                        if (GATE.isStopped() || !GATE.claim("beanFinish", taskType + ":" + cnt)) {
+                            break;
+                        }
                         if (!finishTask(sceneCode, taskType, title,
                                 TaskAlternative.rightsProgressText(rightsTimes, rightsTimesLimit, cnt))) {
                             break; // 做不了就收手，不再空转剩余次数
                         }
                         anyDone = true;
-                        TimeUtil.sleep(500);
                     }
                     if (anyDone) {
                         receiveTaskAward(sceneCode, taskType, title);
                     }
                 }
-                TimeUtil.sleep(500);
+                GATE.sleep();
             } catch (Throwable t) {
                 Log.i(TAG, "doTaskList err:");
                 Log.printStackTrace(TAG, t);
@@ -785,19 +876,31 @@ public class SesameAlchemy {
      */
     private static void pollAndReceiveZhimaGame(String sceneCode, String taskType, String title) {
         for (int round = 1; round <= 3; round++) {
+            if (GATE.isStopped() || !GATE.tryRequest("zhimaPoll:" + taskType, 3)) {
+                return;
+            }
             TimeUtil.sleep(2000);
+            if (!GATE.consumeBudget(MemberActionBudget.CAT_BEAN_INDEX)) {
+                return;
+            }
             JSONObject jo;
             try {
                 jo = new JSONObject(GoldenBeanRpcCall.index(GoldenBeanRpcCall.BIZ_TYPE_ZHIMA, GoldenBeanRpcCall.SOURCE_ZHIMA, GoldenBeanRpcCall.VERSION_ZHIMA));
             } catch (Throwable t) {
+                GATE.record(MemberResultPolicy.Outcome.RETRYABLE);
                 Log.i(TAG, "pollAndReceiveZhimaGame err:");
                 Log.printStackTrace(TAG, t);
+                return;
+            }
+            GATE.record(jo);
+            if (GATE.isStopped()) {
                 return;
             }
             JSONArray taskList = jo.optJSONArray("taskList");
             if (taskList == null) {
                 // 列表异常时不要静默当成「没进展」，留一行日志便于排查
                 Log.goldenBeans("炼金金豆🔄回查[" + title + "]#任务列表为空，第" + round + "轮");
+                GATE.sleep();
                 continue;
             }
             boolean found = false;
@@ -827,6 +930,8 @@ public class SesameAlchemy {
                 Log.goldenBeans("炼金金豆🔄回查[" + title + "]#任务已不在列表，停止回查");
                 return;
             }
+            // 本轮有明确状态但暂不可领：按节拍等待下一轮，避免同轮连打
+            GATE.sleep();
         }
     }
 
@@ -852,8 +957,12 @@ public class SesameAlchemy {
      */
     private static boolean finishTask(String sceneCode, String taskType, String title, String progress) {
         try {
+            if (!GATE.tryRequest() || !GATE.consumeBudget(MemberActionBudget.CAT_BEAN_TASK)) {
+                return false;
+            }
             JSONObject jo = new JSONObject(GoldenBeanRpcCall.finishTask(GoldenBeanRpcCall.BIZ_TYPE_ZHIMA, GoldenBeanRpcCall.SOURCE_ZHIMA, GoldenBeanRpcCall.VERSION_ZHIMA, sceneCode, taskType));
-            TimeUtil.sleep(500);
+            GATE.record(jo);
+            GATE.sleep();
             MessageUtil.checkResultCodeAndMarkTaskBlackList("GoldenBeansTaskList", title, jo);
             if (MessageUtil.checkSuccess(TAG, jo)) {
                 Log.goldenBeans("炼金金豆🧾完成任务[" + title + "]" + progress);
@@ -871,8 +980,12 @@ public class SesameAlchemy {
      */
     private static boolean receiveTaskAward(String sceneCode, String taskType, String title) {
         try {
+            if (!GATE.tryRequest() || !GATE.consumeBudget(MemberActionBudget.CAT_BEAN_TASK)) {
+                return false;
+            }
             JSONObject jo = new JSONObject(GoldenBeanRpcCall.receiveTaskAward(GoldenBeanRpcCall.BIZ_TYPE_ZHIMA, GoldenBeanRpcCall.SOURCE_ZHIMA, GoldenBeanRpcCall.VERSION_ZHIMA, sceneCode, taskType));
-            TimeUtil.sleep(500);
+            GATE.record(jo);
+            GATE.sleep();
             MessageUtil.checkResultCodeAndMarkTaskBlackList("GoldenBeansTaskList", title, jo);
             if (MessageUtil.checkSuccess(TAG, jo)) {
                 int recvGot = jo.optInt("incAwardCount", 0);
@@ -944,8 +1057,12 @@ public class SesameAlchemy {
             if (beans < minExchange) {
                 return;
             }
+            if (GATE.isStopped() || !GATE.consumeBudget(MemberActionBudget.CAT_BEAN_EXCHANGE)) {
+                return;
+            }
             JSONObject jo = new JSONObject(GoldenBeanRpcCall.manureExchange(GoldenBeanRpcCall.BIZ_TYPE_ZHIMA, GoldenBeanRpcCall.SOURCE_ZHIMA, GoldenBeanRpcCall.VERSION_ZHIMA, beans));
-            TimeUtil.sleep(500);
+            GATE.record(jo);
+            GATE.sleep();
             if (!MessageUtil.checkResultCode(TAG, jo)) {
                 return;
             }

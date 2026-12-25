@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -25,6 +26,8 @@ import androidx.compose.ui.unit.dp
 import io.github.daqinshihuang.sesame.data.AccountSwitchFields
 import io.github.daqinshihuang.sesame.ui.HostBridge
 import io.github.daqinshihuang.sesame.util.ToastUtil
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.preference.ArrowPreference
@@ -127,6 +130,11 @@ fun AccountSwitchScreen(activity: MiuixAccountSwitchActivity) {
     // 全局字段的值存在公共配置文件里，不是 Compose 状态：
     // 改完之后摘要不会自己刷新，用一个版本号触发重算
     var version by remember { mutableStateOf(0) }
+    // 账号顺序摘要要读公共配置文件：放到 IO 线程加载，避免每次重组都在主线程读盘
+    var orderSummary by remember { mutableStateOf("") }
+    LaunchedEffect(activity.resumeTick.intValue, version) {
+        orderSummary = withContext(Dispatchers.IO) { accountOrderSummary() }
+    }
     // 读一下这个值：回到前台时账号列表可能已变，触发重算
     activity.resumeTick.intValue
 
@@ -154,7 +162,7 @@ fun AccountSwitchScreen(activity: MiuixAccountSwitchActivity) {
                         // 账号顺序有专门的编辑页（上下移动 + 刷新 + 保存）
                         ArrowPreference(
                             title = field.name ?: "",
-                            summary = accountOrderSummary(),
+                            summary = orderSummary,
                             onClick = {
                                 context.startActivity(
                                     Intent(context, MiuixAccountOrderActivity::class.java)

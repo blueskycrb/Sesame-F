@@ -79,6 +79,8 @@ public final class ReadForestTask {
 
     public static void execute() {
         try {
+            // 独立入口（蚂蚁森林阅读任务）：先重置本轮请求闸门与当日预算
+            ForestRequestGate.beginRound();
             Context context = ApplicationHook.getContext();
             if (context == null) {
                 Log.record(TAG + "未获取到应用上下文，自动阅读任务失败");
@@ -135,6 +137,9 @@ public final class ReadForestTask {
                 Log.i(TAG, "复用今日书城缓存，省一次首页请求");
             }
             while (true) {
+                if (ForestRequestGate.isStopped()) {
+                    break;
+                }
                 if (isEmpty(indexResponse)) {
                     try {
                         indexResponse = fetchIndex(token);
@@ -165,7 +170,7 @@ public final class ReadForestTask {
                 String bookName = freeBook.optString("name", "未知");
                 if (isEmpty(bookId)) {
                     triedBooks.add("");
-                    TimeUtil.sleep(2000);
+                    ForestRequestGate.pause(2000);
                 } else {
                     Boolean bookResult = autoReadBook(bookId, bookName, token, context, finishedBooks, roundStart);
                     if (Boolean.TRUE.equals(bookResult)) {
@@ -177,7 +182,7 @@ public final class ReadForestTask {
                         return;
                     } else {
                         triedBooks.add(bookId);
-                        TimeUtil.sleep(2000);
+                        ForestRequestGate.pause(2000);
                     }
                 }
             }
@@ -205,6 +210,9 @@ public final class ReadForestTask {
             return null;
         }
         for (int i = 0; i < dataList.length(); i++) {
+            if (ForestRequestGate.isStopped()) {
+                break;
+            }
             JSONObject dataJo = dataList.optJSONObject(i);
             if (dataJo == null) {
                 continue;
@@ -214,6 +222,9 @@ public final class ReadForestTask {
                 continue;
             }
             for (int j = 0; j < blockResourceList.length(); j++) {
+                if (ForestRequestGate.isStopped()) {
+                    break;
+                }
                 JSONObject bookJo = blockResourceList.optJSONObject(j);
                 if (bookJo == null) {
                     continue;
@@ -249,6 +260,9 @@ public final class ReadForestTask {
         int reportedSinceCheck = 0;
         boolean nearFull = false;
         while (chapterData != null) {
+            if (ForestRequestGate.isStopped()) {
+                break;
+            }
             // 慢请求已经把本轮拖得太久：直接让出，别让整轮调度超时被系统杀掉
             if (System.currentTimeMillis() - roundStart > ROUND_BUDGET_MS) {
                 throw new ReadRoundSlowException("本轮阅读已超过" + (ROUND_BUDGET_MS / 60000) + "分钟");
@@ -287,7 +301,7 @@ public final class ReadForestTask {
             int interval = nearFull ? 1 : CHECK_EVERY_CHAPTERS;
             if (!firstCheck && reportedSinceCheck >= interval) {
                 // 这 1s 既等服务端结算，也顺带盖住上面两次上报的网络耗时
-                TimeUtil.sleep(1000);
+                ForestRequestGate.pause(1000);
                 awaitReport(readingReport);
                 progress = readEnergyProgress(token, bookId, chapterId);
                 reportedSinceCheck = 0;
@@ -335,7 +349,7 @@ public final class ReadForestTask {
                 return null;
             }
             // 模拟阅读间隔，同时把本章上报的网络耗时藏进去
-            TimeUtil.sleep(RANDOM.nextInt(801) + 400);
+            ForestRequestGate.pause(RANDOM.nextInt(801) + 400);
             awaitReport(readingReport);
             try {
                 chapterData = parseData(awaitChapter(nextChapter));
@@ -363,6 +377,9 @@ public final class ReadForestTask {
      */
     private static boolean isNetworkIssue(Throwable t) {
         for (Throwable cur = t; cur != null; cur = cur.getCause()) {
+            if (ForestRequestGate.isStopped()) {
+                break;
+            }
             if (cur instanceof java.net.SocketTimeoutException
                     || cur instanceof java.net.ConnectException
                     || cur instanceof java.net.UnknownHostException
@@ -482,6 +499,9 @@ public final class ReadForestTask {
             return;
         }
         for (Future<?> report : reports) {
+            if (ForestRequestGate.isStopped()) {
+                break;
+            }
             awaitQuietly(report);
         }
     }
@@ -542,11 +562,14 @@ public final class ReadForestTask {
         // 查询进度接口偶发网络超时:本地重试一次消化偶发抖动,避免抛异常刷日志;持续超时则兜底返回
         String response = null;
         for (int attempt = 0; attempt < 2; attempt++) {
+            if (ForestRequestGate.isStopped()) {
+                break;
+            }
             try {
                 response = ReadForestRpcCall.checkEnergy(token, VERSION, bookId, chapterId);
                 break;
             } catch (java.net.SocketTimeoutException e) {
-                TimeUtil.sleep(1000);
+                ForestRequestGate.pause(1000);
             }
         }
         if (isEmpty(response)) {

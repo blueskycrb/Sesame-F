@@ -159,6 +159,7 @@ public class SimpleViewImage {
         switch (key) {
             case TEXT:
                 return getText();
+            case "content-desc":
             case CONTENT_DESCRIPTION:
                 CharSequence contentDesc = originView.getContentDescription();
                 return contentDesc != null ? contentDesc.toString() : null;

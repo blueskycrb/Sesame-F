@@ -79,6 +79,9 @@ public final class AntForestDress {
             JSONArray ja = indexDressVO == null ? null : indexDressVO.optJSONArray("dressDetailList");
             if (ja != null) {
                 for (int i = 0; i < ja.length(); i++) {
+                    if (ForestRequestGate.isStopped()) {
+                        break;
+                    }
                     jo = ja.optJSONObject(i);
                     if (jo == null) {
                         continue;
@@ -115,6 +118,9 @@ public final class AntForestDress {
             boolean isDressExchanged = false;
             JSONObject jo = new JSONObject(dressDetail);
             for (String position : positions) {
+                if (ForestRequestGate.isStopped()) {
+                    break;
+                }
                 String batchType = "";
                 if (jo.has(position)) {
                     batchType = jo.getString(position);
@@ -140,6 +146,9 @@ public final class AntForestDress {
             JSONArray userHoldDressVOList = jo.getJSONArray("userHoldDressVOList");
             boolean isTakeOff = false;
             for (int i = 0; i < userHoldDressVOList.length(); i++) {
+                if (ForestRequestGate.isStopped()) {
+                    break;
+                }
                 jo = userHoldDressVOList.getJSONObject(i);
                 if (jo.optInt("remainNum", 1) == 0) {
                     if (batchType.equals(jo.getString("batchType"))) {

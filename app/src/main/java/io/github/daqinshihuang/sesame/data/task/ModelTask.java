@@ -3,6 +3,8 @@ package io.github.daqinshihuang.sesame.data.task;
 import static io.github.daqinshihuang.sesame.model.normal.base.BaseModel.taskRpcRequest;
 
 import io.github.daqinshihuang.sesame.util.FileUtil;
+import io.github.daqinshihuang.sesame.util.HostCrashReporter;
+import io.github.daqinshihuang.sesame.util.ServerGuard;
 import io.github.daqinshihuang.sesame.util.Status;
 import io.github.daqinshihuang.sesame.util.idMap.UserIdMap;
 import lombok.Getter;
@@ -12,11 +14,13 @@ import io.github.daqinshihuang.sesame.data.ModelGroup;
 import io.github.daqinshihuang.sesame.data.ModelType;
 import io.github.daqinshihuang.sesame.model.normal.base.BaseModel;
 import io.github.daqinshihuang.sesame.model.task.friend.FriendOperationBus;
+import io.github.daqinshihuang.sesame.rpc.RpcStats;
 import io.github.daqinshihuang.sesame.util.Log;
 import io.github.daqinshihuang.sesame.util.NotificationUtil;
 import io.github.daqinshihuang.sesame.util.RunGeneration;
 import io.github.daqinshihuang.sesame.util.StringUtil;
 import io.github.daqinshihuang.sesame.util.TaskCancelledException;
+import io.github.daqinshihuang.sesame.util.TodayLedger;
 import io.github.daqinshihuang.sesame.util.TimeUtil;
 
 import java.util.ArrayList;
@@ -93,6 +97,12 @@ public abstract class ModelTask extends Model {
 
     /** 异步模型提交间隔：保留基础限流，不再每轮固定空转约 25 秒。 */
     private static final long DISPATCH_INTERVAL_MS = 150L;
+    /**
+     * 派发抖动上限：固定 150ms 会让十几个模块以完全相同的节奏起跑，
+     * 秒级内形成一串同时到达的请求，既像脚本也更容易撞限流。
+     * 加 0~650ms 随机后，整轮起跑摊到十秒左右，节奏更接近人工。
+     */
+    private static final long DISPATCH_JITTER_MS = 650L;
 
     /**
      * 主任务线程池：上限为模型数，饱和后回退到调用线程执行。
@@ -133,20 +143,41 @@ public abstract class ModelTask extends Model {
             NotificationUtil.trackTaskStart(task.getName());
             ModelGroup group = task.getGroup();
             String prevModule = Log.beginModule(group == null ? null : group.getCode());
+            // 崩溃时能知道最后在跑哪个模块：没有这一笔，crash 日志只有堆栈没有上下文
+            HostCrashReporter.noteLastModule(group == null ? null : group.getCode());
             Log.record("执行开始-" + task.getName());
             Log.startModuleLogCount();
             Log.resetUnresolved();
             long startAt = System.currentTimeMillis();
             boolean completedNormally = false;
+            // 今日台账：绑定本轮实例，子任务与手工作线程只写入各自账号的这一轮
+            TodayLedger.Entry ledgerEntry = TodayLedger.start(task.getName());
+            TodayLedger.Scope ledgerScope = TodayLedger.bind(ledgerEntry);
+            String ledgerState = TodayLedger.DONE;
+            String ledgerReason = "";
+            // 耗时埋点：开启本模块 RPC 统计会话（仅计数，不影响请求行为）
+            RpcStats.Session rpcSession = RpcStats.begin(task.getName());
             try {
                 task.run();
                 completedNormally = true;
             } catch (TaskCancelledException e) {
-                Log.record(task.getName() + "⏹代际已作废，本轮提前结束");
+                // 作废/限停的原因各不相同（换号、重载、服务端限流、要求验证），原样带出来便于排障
+                ledgerState = TodayLedger.CANCELLED;
+                ledgerReason = e.getMessage();
+                Log.record(task.getName() + "⏹" + e.getMessage() + "，本轮提前结束");
             } catch (Throwable e) {
                 // 未知错误（含 Error）也只结束本模型本轮，绝不能把错误抛出线程导致后续收尾失真
+                ledgerState = TodayLedger.FAILED;
+                ledgerReason = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
                 Log.printStackTrace(e);
             } finally {
+                // 先取本轮操作条数与「是否仍有待完成/待领取」再写台账：
+                // 「1 秒跑完但一条操作都没有」和「跑完还有待领」都要能在今日概览里看见
+                int actions = Log.stopModuleLogCount();
+                boolean unresolved = Log.isUnresolved();
+                TodayLedger.finish(ledgerEntry, ledgerState,
+                        System.currentTimeMillis() - startAt, ledgerReason, actions, unresolved);
+                ledgerScope.close();
                 // 作废期间被静音的错误日志条数一并报告，避免真故障无声丢失
                 int dropped = Log.takeDroppedStaleLogCount();
                 if (dropped > 0) {
@@ -157,9 +188,16 @@ public abstract class ModelTask extends Model {
                 RunGeneration.restore(prevGen);
                 // 模块收尾汇总：按「是否还有未处理任务」与「本轮是否有动作」给状态
                 Log.moduleSummary(task.getName()
-                        + (Log.isUnresolved() ? "⏳仍有待完成或待领取任务"
-                        : (Log.stopModuleLogCount() == 0 ? "✅本轮无操作" : "✅本轮完成")));
+                        + (unresolved ? "⏳仍有待完成或待领取任务"
+                        : (actions == 0 ? "✅本轮无操作" : "✅本轮完成")));
                 Log.record("执行结束-" + task.getName() + "，耗时" + formatCost(System.currentTimeMillis() - startAt));
+                // 耗时埋点：调试日志开启时输出本模块 RPC 次数/累计耗时，供后续优化定位慢模块
+                if (Boolean.TRUE.equals(io.github.daqinshihuang.sesame.data.AppConfig.INSTANCE.getEnableDebugLog())) {
+                    Log.record("⏱️" + task.getName() + "：RPC " + rpcSession.count + "次，累计"
+                            + formatCost(rpcSession.costMs)
+                            + (rpcSession.count > 0 ? "，均" + (rpcSession.costMs / rpcSession.count) + "ms" : ""));
+                }
+                RpcStats.end(rpcSession);
                 Log.endModule(prevModule);
                 // 打开支付宝触发的每日活动：只有本轮正常跑完且未被代际作废才写「今日已执行」。
                 // 进程被杀（划掉后台）不会进入收尾逻辑，取消（代际递增）或抛异常也不写标记，
@@ -175,6 +213,8 @@ public abstract class ModelTask extends Model {
                 MAIN_TASK_MAP.remove(task, run);
                 task.running.set(false);
                 NotificationUtil.trackTaskEnd(task.getName());
+                // 云备份：本轮任务全部跑完后自动补一次备份（内部会再等 90 秒确认真的空闲）
+                io.github.daqinshihuang.sesame.hook.ApplicationHook.scheduleCloudBackupAfterTasks();
                 Log.unbindThreadAccountLabel();
             }
         }
@@ -336,15 +376,26 @@ public abstract class ModelTask extends Model {
                 Log.record(getName() + "⏭上一代仍在收尾，强制执行没能接管");
             }
         }
+        // 整点秒杀爆发窗口：其他模块本轮直接让路，把 RPC 通道和 CPU 全留给秒杀
+        if (io.github.daqinshihuang.sesame.model.task.antMember.SecKillBurst.shouldPause(getGroup())) {
+            String reason = "整点秒杀爆发中，剩余"
+                    + io.github.daqinshihuang.sesame.model.task.antMember.SecKillBurst.remainSeconds() + "s";
+            TodayLedger.skip(getName(), reason);
+            Log.record(getName() + "⏸️" + reason + "，本轮让路");
+            return false;
+        }
         try {
             if (!isEnable() || !check()) {
+                recordSkipReason();
                 return false;
             }
         } catch (Exception e) {
+            TodayLedger.skip(getName(), "条件检查异常：" + e.getClass().getSimpleName());
             Log.printStackTrace(e);
             return false;
         }
         if (!running.compareAndSet(false, true)) {
+            TodayLedger.skip(getName(), "上一轮尚未结束");
             Log.record(getName() + "⏭本实例上一代未退出，本轮跳过");
             return false;
         }
@@ -405,6 +456,27 @@ public abstract class ModelTask extends Model {
         // 真正退出时由线程自己 remove（按代际身份化移除）。
     }
 
+    /**
+     * 记录「本轮为什么没跑」，只用于今日台账展示。
+     * <p>四个原因在日志里分散在不同位置（开关、执行条件、限停、离线），
+     * 这里按优先级给一个最可能的原因，避免页面只显示「未执行」让人无从判断。
+     */
+    private void recordSkipReason() {
+        try {
+            if (!isEnable()) {
+                TodayLedger.skip(getName(), "未开启");
+            } else if (ServerGuard.isSuspended()) {
+                TodayLedger.skip(getName(), "风控限停中");
+            } else if (io.github.daqinshihuang.sesame.hook.ApplicationHook.isOffline()) {
+                TodayLedger.skip(getName(), "宿主离线");
+            } else {
+                TodayLedger.skip(getName(), "未到执行条件");
+            }
+        } catch (Throwable t) {
+            // 台账只是展示用，任何异常都不能影响任务调度
+        }
+    }
+
     public static void startAllTask() {
         startAllTask(false);
     }
@@ -441,7 +513,8 @@ public abstract class ModelTask extends Model {
                             if (task.startTask(force) && !task.isSync()) {
                                 // 同步任务返回时已经跑完，不再追加等待；异步提交之间保留短暂限流
                                 try {
-                                    TimeUtil.sleep(DISPATCH_INTERVAL_MS);
+                                    TimeUtil.sleep(DISPATCH_INTERVAL_MS
+                                            + (long) (Math.random() * DISPATCH_JITTER_MS));
                                 } catch (TaskCancelledException e) {
                                     return;
                                 }
@@ -743,6 +816,8 @@ public abstract class ModelTask extends Model {
 
         /** 创建时的账号简称：子任务线程用它把日志归到正确的账号下 */
         private final String accountLabel;
+        /** 创建时所属轮次：普通线程池不会自动继承 ThreadLocal。 */
+        private final TodayLedger.Entry ledgerEntry;
 
         private volatile CancelTask cancelTask;
 
@@ -800,6 +875,7 @@ public abstract class ModelTask extends Model {
              * 看上去就是「两个账号在处理同一个任务」。
              */
             this.accountLabel = Log.getAccountLabel();
+            this.ledgerEntry = TodayLedger.current();
         }
 
         public Runnable setRunnable() {
@@ -814,7 +890,7 @@ public abstract class ModelTask extends Model {
             // 绑定创建时的账号简称：切号后全局简称已变成新账号，
             // 不绑定的话旧账号的子任务日志会被算到新账号头上
             Log.bindThreadAccountLabel(accountLabel);
-            try {
+            try (TodayLedger.Scope ignored = TodayLedger.bind(ledgerEntry)) {
                 runnable.run();
             } finally {
                 Log.unbindThreadAccountLabel();

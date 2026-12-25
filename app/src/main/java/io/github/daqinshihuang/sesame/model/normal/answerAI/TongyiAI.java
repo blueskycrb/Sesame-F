@@ -27,6 +27,14 @@ public class TongyiAI implements AnswerAIInterface {
 
     private final String token;
 
+    /** 最近一次请求的结果分级，供上层熔断/埋点读取。 */
+    private volatile AnswerAIResultPolicy.Outcome lastOutcome = AnswerAIResultPolicy.Outcome.UNKNOWN;
+
+    @Override
+    public AnswerAIResultPolicy.Outcome lastOutcome() {
+        return lastOutcome;
+    }
+
     public TongyiAI(String token) {
         if (token != null && !token.isEmpty()) {
             this.token = token;
@@ -65,17 +73,22 @@ public class TongyiAI implements AnswerAIInterface {
                     .build();
             response = client.newCall(request).execute();
             if (response.body() == null) {
+                lastOutcome = AnswerAIResultPolicy.Outcome.EMPTY;
                 return result;
             }
             String json = response.body().string();
             if (!response.isSuccessful()) {
-                Log.other("Tongyi请求失败");
-                Log.i("Tongyi接口异常：" + json);
+                lastOutcome = AnswerAIResultPolicy.classifyHttp(response.code());
+                Log.other("Tongyi请求失败[" + response.code() + "/" + lastOutcome + "]："
+                        + AnswerAIResultPolicy.safeLog(json, token, AnswerAIResultPolicy.DEFAULT_LOG_MAX_LENGTH));
                 return result;
             }
             JSONObject jsonObject = new JSONObject(json);
             result = JsonUtil.getValueByPath(jsonObject, "choices.[0].message.content");
+            lastOutcome = result != null && !result.isEmpty()
+                    ? AnswerAIResultPolicy.Outcome.SUCCESS : AnswerAIResultPolicy.Outcome.EMPTY;
         } catch (Throwable t) {
+            lastOutcome = AnswerAIResultPolicy.classifyError(t);
             Log.printStackTrace(TAG, t);
         } finally {
             if (response != null) {
@@ -100,20 +113,22 @@ public class TongyiAI implements AnswerAIInterface {
             answerStr.append(i + 1).append(".[").append(answerList.get(i)).append("]\n");
         }
         String answerResult = getAnswerStr("问题：" + title + "\n\n" + "答案列表：\n\n" + answerStr + "\n\n" + "请只返回答案列表中的序号");
+        // 通义常回「答案：2」「2.」这类带前缀的序号，直接 parseInt 会抛异常；
+        // 统一解析按 JSON 数字 → 精确文本 → 字母序号 → 唯一包含 → 最后一个数字逐级降级
+        Integer index = AnswerAIResultPolicy.parseChoiceIndex(answerResult, answerList);
+        if (index != null) {
+            if (lastOutcome == AnswerAIResultPolicy.Outcome.UNKNOWN
+                    || lastOutcome == AnswerAIResultPolicy.Outcome.EMPTY) {
+                lastOutcome = AnswerAIResultPolicy.Outcome.SUCCESS;
+            }
+            return index;
+        }
         if (answerResult != null && !answerResult.isEmpty()) {
-            try {
-                int index = Integer.parseInt(answerResult) - 1;
-                if (index >= 0 && index < size) {
-                    return index;
-                }
-            } catch (Exception e) {
-                Log.record("AI🧠回答，返回数据：" + answerResult);
+            if (lastOutcome == AnswerAIResultPolicy.Outcome.SUCCESS) {
+                lastOutcome = AnswerAIResultPolicy.Outcome.INVALID_INDEX;
             }
-            for (int i = 0; i < size; i++) {
-                if (answerResult.contains(answerList.get(i))) {
-                    return i;
-                }
-            }
+            Log.record("AI🧠回答，返回数据：" + AnswerAIResultPolicy.safeLog(answerResult, token,
+                    AnswerAIResultPolicy.DEFAULT_LOG_MAX_LENGTH));
         }
         return -1;
     }

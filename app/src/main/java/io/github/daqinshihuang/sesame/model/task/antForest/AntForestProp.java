@@ -102,16 +102,16 @@ final class AntForestProp {
                     if (cardLimit > 0) {
                         int used = Status.getIntFlagToday("continuousUseCard::count::" + propGroupType);
                         if (used >= cardLimit) {
-                            Log.forest("连续兑换使用道具卡片🌟[" + propGroupType + "]今日已用满[" + used + "/" + cardLimit + "]#停止");
+                            Log.forest("连续兑换道具卡🌟[" + propGroupType + "]今日已用满[" + used + "/" + cardLimit + "]#停止");
                             return;
                         }
                     }
-                    TimeUtil.sleep(500);
+                    ForestRequestGate.pause(500);
                     JSONObject rightCard = chooseContinuousLIMITTIMECard(propGroupType);
                     if (rightCard == null) {
                         if (exchangeProp != null) {
                             AntForestMall.exchangeBenefit(exchangeProp);
-                            TimeUtil.sleep(500);
+                            ForestRequestGate.pause(500);
                         }
                         rightCard = chooseContinuousLIMITTIMECard(propGroupType);
                         if (rightCard == null) {
@@ -125,6 +125,9 @@ final class AntForestProp {
                     int loopCount = 0; // 循环次数计数
                     final int MAX_LOOP = 10; // 最大循环次数，避免死循环
                     cardLoop: do {
+                        if (ForestRequestGate.isStopped()) {
+                            break;
+                        }
                         rightCard = chooseContinuousLIMITTIMECard(propGroupType);
                         if (rightCard == null) {
                             return;
@@ -145,7 +148,7 @@ final class AntForestProp {
                         if (cardLimit > 0) {
                             int used = Status.getIntFlagToday("continuousUseCard::count::" + propGroupType);
                             if (used >= cardLimit) {
-                                Log.forest("连续兑换使用道具卡片🌟[" + propGroupType + "]今日已用满[" + used + "/" + cardLimit + "]#停止");
+                                Log.forest("连续兑换道具卡🌟[" + propGroupType + "]今日已用满[" + used + "/" + cardLimit + "]#停止");
                                 return;
                             }
                         }
@@ -163,7 +166,7 @@ final class AntForestProp {
                                     joResult = new JSONObject(AntForestRpcCall.consumeProp(propGroupType, propId, propType, false));
                                 }
                                 holdsNum--;
-                                TimeUtil.sleep(500);
+                                ForestRequestGate.pause(500);
                                 if (MessageUtil.checkResultCode(TAG, joResult)) {
                                     Log.forest("使用道具🎭[" + propName + "]");
                                 }
@@ -172,7 +175,7 @@ final class AntForestProp {
                             case "stealthCard":
                                 joResult = new JSONObject(AntForestRpcCall.consumeProp(propGroupType, propId, propType));
                                 holdsNum--;
-                                TimeUtil.sleep(1000);
+                                ForestRequestGate.pause(1000);
                                 if (MessageUtil.checkResultCode(TAG, joResult)) {
                                     Log.forest("使用道具🎭[" + propName + "]");
                                 }
@@ -191,7 +194,7 @@ final class AntForestProp {
                         if (continuousUseCardSecond < 0) {
                             return;
                         }
-                        TimeUtil.sleep(500);
+                        ForestRequestGate.pause(500);
                     } while (holdsNum > 0 && ++loopCount < MAX_LOOP);
                 }
             }
@@ -232,6 +235,9 @@ final class AntForestProp {
             }
             JSONArray userPropVOS = usingProp.getJSONArray("userPropVOS");
             for (int i = 0; i < userPropVOS.length(); i++) {
+                if (ForestRequestGate.isStopped()) {
+                    break;
+                }
                 JSONObject userPropVO = userPropVOS.getJSONObject(i);
                 String propGroup = userPropVO.optString("propGroup");
                 if (propGroup.equals(propGroupType)) {
@@ -303,6 +309,9 @@ final class AntForestProp {
             }
             long endTime = 0;
             for (int i = 0; i < ja.length(); i++) {
+                if (ForestRequestGate.isStopped()) {
+                    break;
+                }
                 JSONObject prop = ja.getJSONObject(i);
                 if ("shield".equals(prop.optString("propGroup"))) {
                     endTime = Math.max(endTime, prop.optLong("endTime"));
@@ -335,6 +344,9 @@ final class AntForestProp {
             }
             JSONArray userPropVOS = usingProp.getJSONArray("userPropVOS");
             for (int i = 0; i < userPropVOS.length(); i++) {
+                if (ForestRequestGate.isStopped()) {
+                    break;
+                }
                 JSONObject userPropVO = userPropVOS.getJSONObject(i);
                 String propGroup = userPropVO.optString("propGroup");
                 if (propGroup.equals("robExpandCard")) {
@@ -359,6 +371,9 @@ final class AntForestProp {
             JSONObject rightCard = null;
             String useFactor = useRobExpandCardFactor();
             for (int i = 0; i < forestPropVOList.length(); i++) {
+                if (ForestRequestGate.isStopped()) {
+                    break;
+                }
                 JSONObject forestBagProp = forestPropVOList.getJSONObject(i);
                 String propGroup = forestBagProp.optString("propGroup");
                 if (forestBagProp.has("recentExpireTime") && propGroup.equals(propGroupType)) {
@@ -414,6 +429,9 @@ final class AntForestProp {
             // 导致背包里有罩也一张都用不了，故补一次兜底；限时保护罩仍优先于它
             if (rightCard == null && "shield".equals(propGroupType)) {
                 for (int i = 0; i < forestPropVOList.length(); i++) {
+                    if (ForestRequestGate.isStopped()) {
+                        break;
+                    }
                     JSONObject forestBagProp = forestPropVOList.getJSONObject(i);
                     if ("shield".equals(forestBagProp.optString("propGroup")) && !forestBagProp.has("recentExpireTime")) {
                         rightCard = forestBagProp;
@@ -510,6 +528,9 @@ final class AntForestProp {
             return;
         }
         for (String userId : set) {
+            if (ForestRequestGate.isStopped()) {
+                break;
+            }
             if (UserIdMap.getCurrentUid() == null || Objects.equals(UserIdMap.getCurrentUid(), userId)) {
                 continue;
             }
@@ -521,6 +542,9 @@ final class AntForestProp {
     private void giveProp(String targetUserId) {
         try {
             do {
+                if (ForestRequestGate.isStopped()) {
+                    break;
+                }
                 try {
                     // 走分页版本：只查首页会漏掉后面可赠送的道具
                     JSONArray forestPropVOList = getForestPropVOList(true);
@@ -544,7 +568,7 @@ final class AntForestProp {
                         }
                     }
                 } finally {
-                    TimeUtil.sleep(1500);
+                    ForestRequestGate.pause(1500);
                 }
                 break;
             } while (true);
@@ -564,6 +588,9 @@ final class AntForestProp {
             if ("SUCCESS".equals(jo.getString("resultCode"))) {
                 JSONArray jaBubbles = jo.getJSONArray("bubbles");
                 for (int i = 0; i < jaBubbles.length(); i++) {
+                    if (ForestRequestGate.isStopped()) {
+                        break;
+                    }
                     jo = jaBubbles.getJSONObject(i);
                     helped += jo.getInt("collectedEnergy");
                 }
@@ -600,6 +627,9 @@ final class AntForestProp {
         try {
             String nextCursor = "";
             for (int page = 0; page < FOREST_PROP_MAX_PAGES; page++) {
+                if (ForestRequestGate.isStopped()) {
+                    break;
+                }
                 JSONObject jo = new JSONObject(AntForestRpcCall.queryPropList(onlyGive, nextCursor));
                 if (!MessageUtil.checkResultCode(TAG, jo)) {
                     break;
@@ -609,6 +639,9 @@ final class AntForestProp {
                     break;
                 }
                 for (int i = 0; i < list.length(); i++) {
+                    if (ForestRequestGate.isStopped()) {
+                        break;
+                    }
                     forestPropVOList.put(list.get(i));
                 }
                 if (!jo.optBoolean("hasMore")) {
@@ -620,7 +653,7 @@ final class AntForestProp {
                     break;
                 }
                 nextCursor = cursor;
-                TimeUtil.sleep(FOREST_PROP_PAGE_INTERVAL);
+                ForestRequestGate.pause(FOREST_PROP_PAGE_INTERVAL);
             }
         } catch (Throwable th) {
             Log.err(TAG, "getForestPropVOList err:", th);
@@ -633,6 +666,9 @@ final class AntForestProp {
         List<JSONObject> list = new ArrayList<>();
         try {
             for (int i = 0; i < forestPropVOList.length(); i++) {
+                if (ForestRequestGate.isStopped()) {
+                    break;
+                }
                 JSONObject forestPropVO = forestPropVOList.getJSONObject(i);
                 if (forestPropVO.getString("propGroup").equals(propGroup)) {
                     list.add(forestPropVO);
@@ -674,6 +710,9 @@ final class AntForestProp {
     private static JSONObject getForestPropVO(JSONArray forestPropVOList, String propType) {
         try {
             for (int i = 0; i < forestPropVOList.length(); i++) {
+                if (ForestRequestGate.isStopped()) {
+                    break;
+                }
                 JSONObject forestPropVO = forestPropVOList.getJSONObject(i);
                 if (forestPropVO.getString("propType").equals(propType)) {
                     return forestPropVO;

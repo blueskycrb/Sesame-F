@@ -60,11 +60,17 @@ public class Privilege {
         }
         List<String> results = new ArrayList<>();
         for (YouthTask task : YOUTH_TASKS) {
+            if (ForestRequestGate.isStopped()) {
+                break;
+            }
             results.addAll(processYouthTask(task));
         }
 
         boolean allSuccess = true;
         for (String result : results) {
+            if (ForestRequestGate.isStopped()) {
+                break;
+            }
             if (!"处理成功".equals(result)) {
                 allSuccess = false;
                 break;
@@ -97,6 +103,9 @@ public class Privilege {
         try {
             if (forestTasks != null && forestTasks.length() > 0) {
                 for (int j = 0; j < forestTasks.length(); j++) {
+                    if (ForestRequestGate.isStopped()) {
+                        break;
+                    }
                     JSONObject task = forestTasks.optJSONObject(j);
                     if (task == null) {
                         continue;

@@ -9,6 +9,7 @@ import android.widget.TextView;
 import io.github.daqinshihuang.sesame.util.compat.XC_MethodHook;
 import io.github.daqinshihuang.sesame.util.XHelpers;
 import io.github.daqinshihuang.sesame.util.Log;
+import io.github.daqinshihuang.sesame.util.ServerGuard;
 
 import java.lang.reflect.Field;
 
@@ -116,6 +117,18 @@ public class CaptchaHook {
                     StringBuilder dialogAllInfo = new StringBuilder();
                     collectDialogInfo(dialog, dialogAllInfo);
                     String info = dialogAllInfo.toString();
+
+                    // 账号级拒绝访问：这不是验证码，手动验证解除不了（多为代理/VPN 或设备风控）。
+                    // 单独留一条明确的记录并全局限停，避免任务继续请求把风险分推高。
+                    if (info.contains("访问被拒绝") || info.contains("设备可能存在风险")) {
+                        if (ServerGuard.shouldLogRisk("captchaAccessDenied")) {
+                            Log.record("检测到支付宝拒绝访问弹窗（多为代理/VPN或风控），已关闭并暂停任务: "
+                                    + info.replaceAll("\n", " | "));
+                        }
+                        ServerGuard.suspendForAccountRestriction("访问被拒绝");
+                        dialog.dismiss();
+                        return;
+                    }
 
                     // 宽松匹配：包含"VPN"或"代理"即视为需拦截的弹窗
                     if (info.contains("VPN") || info.contains("代理")

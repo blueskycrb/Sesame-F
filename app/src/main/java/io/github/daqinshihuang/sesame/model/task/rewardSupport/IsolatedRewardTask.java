@@ -15,6 +15,8 @@ import io.github.daqinshihuang.sesame.data.task.ModelTask;
 import io.github.daqinshihuang.sesame.hook.ApplicationHook;
 import io.github.daqinshihuang.sesame.model.base.TaskCommon;
 import io.github.daqinshihuang.sesame.util.Log;
+import io.github.daqinshihuang.sesame.util.ServerGuard;
+import io.github.daqinshihuang.sesame.util.TaskCancelledException;
 import io.github.daqinshihuang.sesame.util.idMap.UserIdMap;
 import java.text.SimpleDateFormat;
 import java.util.Date;
@@ -57,12 +59,16 @@ public abstract class IsolatedRewardTask extends ModelTask {
     @Override
     public final Boolean check() {
         String currentUid = UserIdMap.getCurrentUid();
-        return Boolean.valueOf(isEnable().booleanValue() && RewardRunPolicy.sameAccount(currentUid, currentUid) && !ApplicationHook.isOffline() && !TaskCommon.IS_ENERGY_TIME.booleanValue() && RewardRunPolicy.mayQuery(System.currentTimeMillis(), RuntimeInfo.getInstance().getLong(nextKey(), 0L).longValue()));
+        // 全局限停（风控/验证）期间不必起跑：这类模块全靠 RPC，起了也只会被入口拦下，
+        // 日志里只剩「执行开始 → 耗时0秒 → 本轮结束」的空转记录
+        return Boolean.valueOf(isEnable().booleanValue() && RewardRunPolicy.sameAccount(currentUid, currentUid) && !ApplicationHook.isOffline() && !TaskCommon.IS_ENERGY_TIME.booleanValue() && !ServerGuard.isSuspended() && RewardRunPolicy.mayQuery(System.currentTimeMillis(), RuntimeInfo.getInstance().getLong(nextKey(), 0L).longValue()));
     }
 
     @Override
     public final void run() {
         String currentUid = UserIdMap.getCurrentUid();
+        // 每轮重置统一节拍与守卫，并校验业务日预算
+        RewardSupportRequestGate.beginRound();
         boolean z = false;
         try {
             try {
@@ -90,8 +96,16 @@ public abstract class IsolatedRewardTask extends ModelTask {
                             RUN_LOCK.unlock();
                         }
                     }
+                } catch (TaskCancelledException e) {
+                    // 代际作废/服务端限停是正常收尾，不是故障：按「跳过」记录并带上原因，
+                    // 原写法只打 getSimpleName()，混淆后只剩 kl2，看不出到底为什么结束
+                    Log.record(getName() + "：本轮跳过（" + e.getMessage() + "）");
+                    if (z) {
+                        RUN_LOCK.unlock();
+                    }
                 } catch (Exception e) {
-                    Log.record(getName() + "：本轮结束，异常类型=" + e.getClass().getSimpleName());
+                    // 这里可能是 RPC 超时等真实异常：打印含 message 的完整描述，同样避免混淆后的短类名
+                    Log.record(getName() + "：本轮结束，" + e);
                     if (z) {
                         RUN_LOCK.unlock();
                     }
@@ -141,13 +155,13 @@ public abstract class IsolatedRewardTask extends ModelTask {
             if (!allowed.isAllowed()) {
                 throw new Stopped();
             }
-            if (this.requests >= 6) {
+            if (this.requests >= 6 || RewardSupportRequestGate.isStopped()) {
                 throw new Stopped();
             }
             if (this.lastCallNanos != 0) {
                 long jNanoTime = 1500 - ((System.nanoTime() - this.lastCallNanos) / 1000000);
                 if (jNanoTime > 0) {
-                    Thread.sleep(jNanoTime);
+                    RewardSupportRequestGate.pause(jNanoTime);
                 }
             }
             requireCurrent();
@@ -156,7 +170,7 @@ public abstract class IsolatedRewardTask extends ModelTask {
             }
             this.requests++;
             try {
-                String strRequestString = ApplicationHook.requestString(str, str2, 1, -1);
+                String strRequestString = RewardSupportRpcCall.call(str, str2, 1, -1);
                 this.lastCallNanos = System.nanoTime();
                 requireCurrent();
                 if (strRequestString == null || strRequestString.isEmpty()) {
@@ -199,6 +213,12 @@ public abstract class IsolatedRewardTask extends ModelTask {
 
         private String getClassKey() {
             return IsolatedRewardTask.this.getClass().getSimpleName();
+        }
+
+        /** 把本模型下一轮的允许时间推到 24 小时后（命中风控时用，避免反复撞校验）。 */
+        public void postponeOneDay() {
+            this.state.put(IsolatedRewardTask.this.nextKey(),
+                    Long.valueOf(System.currentTimeMillis() + 86400000));
         }
     }
 

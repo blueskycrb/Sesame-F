@@ -136,7 +136,21 @@ pansong291/XQuickEnergy  ┴→ 各分支的早期实现
 | [融合说明与冲突解决](docs/融合说明与冲突解决.md) | 三方代码的去重、接线与冲突处理策略 |
 | [编译与打包](docs/编译与打包.md) | JDK、SDK、Gradle 环境与本地构建命令 |
 | [签名与发布](docs/签名与发布.md) | 签名密钥约定、环境变量、GitHub Actions Secrets 与发布流程 |
-| [自动提交与发布](docs/自动提交与发布.md) | `git-auto.sh`、`github-release.sh` 与 Release 资产、更新日志规则 |
+| [自动提交与发布](docs/自动提交与发布.md) | `git-auto.sh`、`github-release.sh` 与 Release 资产、更新日志规则、交付包发布记录 |
 | [更新日志](changelog/) | 各版本的详细发布说明（新增 / 优化 / 修复），发布前手写并随仓库保存 |
 | [上游同步](docs/上游同步.md) | 三个上游的 remote 配置、同步脚本与冲突处理 |
 | [合规与免责](docs/合规与免责.md) | 项目性质、风险、数据处理、责任范围与权利通知的完整版 |
+
+## 发布记录
+
+对外分发包（资料包、源码快照、签名 APK）按站点分开托管，GitHub 打不开时也能取用。
+打包口径、平台限制与复用命令见[自动提交与发布](docs/自动提交与发布.md#4-交付包资料包--源码包--apk)。
+
+| 日期 | 版本 | 内容 | 下载 |
+| --- | --- | --- | --- |
+| 2026-12-25 | v3.9.0 | 资料包（技能原文 / 文档 / 脚本 / 全部更新说明）、v3.9.0 签名 APK | https://37rjmojsmme5aq9fy57.traesite.cn |
+| 2026-12-25 | v3.9.0 | main 源码快照（提交 `ea09bb9f`，仅 tracked 文件，不含 `app/src/test`） | https://37rn0dh5jmpikppd6fm.traesite.cn |
+| 2026-12-24 | v3.8.1.2 | 资料包（技能原文 / 文档 / 脚本 / 全部更新说明）、v3.8.1.2 签名 APK | https://37rjmojsmme5aq9fy57.traesite.cn |
+| 2026-12-24 | v3.8.1.2 | main 源码快照（提交 `dc0cfc29`，仅 tracked 文件） | https://37rn0dh5jmpikppd6fm.traesite.cn |
+
+三份文件均附 `.sha256`；签名密钥、密码与 `local.properties` 不在任何包内，也不会上传。

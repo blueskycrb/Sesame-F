@@ -225,21 +225,40 @@ public class EnergyWaitingManager {
                     runningTasks.put(task.getTaskId(), future);
                     return;
                 }
+                // 合并批次受风控档位约束：档位越高窗口越窄、单批越少。
+                // 原来只要成熟时刻差 <500ms 就无限累加，几十个好友同时成熟时会凑出超大批量，
+                // 正好抵消 ForestCollectThrottle 降档的意义。
+                int throttleLevel = ForestCollectThrottle.level(task.getUserId());
+                long mergeWindow = ForestBatchPlanner.mergeWindowMs(throttleLevel);
+                int batchCap = ForestBatchPlanner.batchCap(throttleLevel);
                 List<EnergyWaitingTask> batch = new ArrayList<>();
                 batch.add(task);
-                Iterator<Map.Entry<String, EnergyWaitingTask>> it = waitingTasks.entrySet().iterator();
-                while (it.hasNext()) {
-                    Map.Entry<String, EnergyWaitingTask> entry = it.next();
-                    EnergyWaitingTask other = entry.getValue();
-                    if (!Objects.equals(other.getTaskId(), task.getTaskId()) && !other.isCancelled()) {
-                        long otherPrecise = calculatePreciseCollectTime(other);
-                        if (Math.abs(otherPrecise - preciseTime) < MIN_INTERVAL_MS) {
-                            batch.add(other);
+                if (mergeWindow > 0 && batchCap > 1) {
+                    List<EnergyWaitingTask> candidates = new ArrayList<>();
+                    Iterator<Map.Entry<String, EnergyWaitingTask>> it = waitingTasks.entrySet().iterator();
+                    while (it.hasNext()) {
+                        Map.Entry<String, EnergyWaitingTask> entry = it.next();
+                        EnergyWaitingTask other = entry.getValue();
+                        if (!Objects.equals(other.getTaskId(), task.getTaskId()) && !other.isCancelled()) {
+                            long otherPrecise = calculatePreciseCollectTime(other);
+                            if (ForestBatchPlanner.canMerge(preciseTime, otherPrecise, throttleLevel)) {
+                                candidates.add(other);
+                            }
                         }
+                    }
+                    // 先成熟的先收：超出单批上限的留到下一轮，不再挤在同一批里
+                    candidates.sort((a, b) -> Long.compare(
+                            calculatePreciseCollectTime(a), calculatePreciseCollectTime(b)));
+                    for (EnergyWaitingTask other : candidates) {
+                        if (batch.size() >= batchCap) {
+                            break;
+                        }
+                        batch.add(other);
                     }
                 }
                 if (batch.size() > 1) {
-                    Log.record("初始合并：检测到[" + task.getUserName() + "]有 " + batch.size() + " 个任务时机相近，合并为一个协程处理");
+                    Log.record("初始合并：检测到[" + task.getUserName() + "]有 " + batch.size() + " 个任务时机相近，合并为一个协程处理"
+                            + (throttleLevel > 0 ? "#档位L" + throttleLevel + "单批上限" + batchCap : ""));
                 }
                 long startTime = System.currentTimeMillis();
                 CollectResult result = callback != null ? callback.collectUserEnergyForWaiting(batch) : CollectResult.failure("无回调");
@@ -257,7 +276,9 @@ public class EnergyWaitingManager {
                 } else {
                     EnergyWaitingTask retried = task.withRetry();
                     long timeToTarget = task.getProduceTime() - System.currentTimeMillis();
-                    if (SmartRetryStrategy.shouldRetry(retried.getRetryCount(), result.getError(), timeToTarget)) {
+                    // 是否重试交给分类策略：保护/封禁类直接放弃，网络/超时类才值得再来一次；
+                    // 延迟仍用原来的 SmartRetryStrategy，两处算法不重复
+                    if (ForestRetryPolicy.shouldRetry(retried.getRetryCount(), result.getError(), timeToTarget)) {
                         long retryDelay = SmartRetryStrategy.getRetryDelay(retried.getRetryCount(), result.getError());
                         EnergyWaitingTask updated = new EnergyWaitingTask(retried.getUserId(), retried.getUserName(), retried.getBubbleId(), retried.getProduceTime(), retried.getFromTag(), retried.getRetryCount(), retried.getMaxRetries(), retried.getShieldEndTime(), retried.getBombEndTime(), retried.isPk(), retried.isCanDouble(), retried.isCancelled(), retried.getFullEnergy());
                         waitingTasks.put(updated.getTaskId(), updated);

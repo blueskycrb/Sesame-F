@@ -79,3 +79,9 @@ plugin/
 upstream-sync/reports/
 __pycache__/
 *.pyc
+
+# 本地助手/项目记忆文件，不入库
+.zcode/
+
+# 按分支归档的本地构建产物（dist/<分支名>/），不入库
+dist/

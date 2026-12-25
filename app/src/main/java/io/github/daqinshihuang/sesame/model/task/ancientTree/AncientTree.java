@@ -13,7 +13,6 @@ import io.github.daqinshihuang.sesame.model.base.TaskCommon;
 import io.github.daqinshihuang.sesame.util.Log;
 import io.github.daqinshihuang.sesame.util.MessageUtil;
 import io.github.daqinshihuang.sesame.util.Status;
-import io.github.daqinshihuang.sesame.util.TimeUtil;
 
 import java.util.Calendar;
 import java.util.Collection;
@@ -62,18 +61,37 @@ public class AncientTree extends ModelTask {
 
     @Override
     public void run() {
+        // 本轮统一请求闸门：重置节拍/循环守卫，并校验古树每日预算
+        AncientTreeRequestGate.beginRound();
         try {
-            Log.record("开始检测古树保护"); ancientTree(ancientTreeCityCodeList.getValue());
+            Log.record("开始检测古树保护");
+            if (checkStopped("古树检测")) {
+                return;
+            }
+            ancientTree(ancientTreeCityCodeList.getValue());
         } catch (Throwable t) {
             Log.err(TAG, "start.run err:", t);
         }
     }
 
+    private static boolean checkStopped(String stage) {
+        if (!AncientTreeRequestGate.isStopped()) {
+            return false;
+        }
+        Log.record("古树保护⏹️" + stage + "熔断退出：" + AncientTreeRequestGate.stopDetail());
+        return true;
+    }
+
     private static void ancientTree(Collection<String> ancientTreeCityCodeList) {
         try {
             for (String cityCode : ancientTreeCityCodeList) {
+                if (AncientTreeRequestGate.isStopped()) {
+                    break;
+                }
                 if (!Status.canAncientTreeToday(cityCode))
-                    continue; ancientTreeProtect(cityCode); Thread.sleep(1000L);
+                    continue;
+                ancientTreeProtect(cityCode);
+                AncientTreeRequestGate.pause(1000L);
             }
         } catch (Throwable th) {
             Log.err(TAG, "ancientTree err:", th);
@@ -85,10 +103,17 @@ public class AncientTree extends ModelTask {
             JSONObject jo = new JSONObject(AncientTreeRpcCall.homePage(cityCode));
             if (!MessageUtil.checkResultCode(TAG, jo)) {
                 return;
-            } JSONObject data = jo.optJSONObject("data"); JSONArray districtBriefInfoList = data == null ? null : data.optJSONArray("districtBriefInfoList"); if (districtBriefInfoList == null) {
+            }
+            if (checkStopped("古树首页")) {
+                return;
+            }
+            JSONObject data = jo.optJSONObject("data"); JSONArray districtBriefInfoList = data == null ? null : data.optJSONArray("districtBriefInfoList"); if (districtBriefInfoList == null) {
                 return;
             }
             for (int i = 0; i < districtBriefInfoList.length(); i++) {
+                if (AncientTreeRequestGate.isStopped()) {
+                    break;
+                }
                 JSONObject districtBriefInfo = districtBriefInfoList.optJSONObject(i);
                 if (districtBriefInfo == null)
                     continue;
@@ -100,8 +125,11 @@ public class AncientTree extends ModelTask {
                 String districtCode = districtInfo.optString("districtCode", ""); if (districtCode.isEmpty())
                     continue;
                 districtDetail(districtCode);
-                TimeUtil.sleep(1000L);
-            } Status.ancientTreeToday(cityCode);
+                AncientTreeRequestGate.pause(1000L);
+            }
+            if (!AncientTreeRequestGate.isStopped()) {
+                Status.ancientTreeToday(cityCode);
+            }
         } catch (Throwable th) {
             Log.err(TAG, "ancientTreeProtect err:", th);
         }
@@ -112,7 +140,11 @@ public class AncientTree extends ModelTask {
             JSONObject jo = new JSONObject(AncientTreeRpcCall.districtDetail(districtCode));
             if (!MessageUtil.checkResultCode(TAG, jo)) {
                 return;
-            } JSONObject data = jo.optJSONObject("data"); JSONArray ancientTreeList = data == null ? null : data.optJSONArray("ancientTreeList"); if (ancientTreeList == null) {
+            }
+            if (checkStopped("区县古树")) {
+                return;
+            }
+            JSONObject data = jo.optJSONObject("data"); JSONArray ancientTreeList = data == null ? null : data.optJSONArray("ancientTreeList"); if (ancientTreeList == null) {
                 return;
             } JSONObject districtInfo = data.optJSONObject("districtInfo");
             if (districtInfo == null) {
@@ -121,6 +153,9 @@ public class AncientTree extends ModelTask {
             String cityCode = districtInfo.optString("cityCode", ""); String cityName = districtInfo.optString("cityName", "");
             String districtName = districtInfo.optString("districtName", "");
             for (int i = 0; i < ancientTreeList.length(); i++) {
+                if (AncientTreeRequestGate.isStopped()) {
+                    break;
+                }
                 JSONObject ancientTreeItem = ancientTreeList.optJSONObject(i);
                 if (ancientTreeItem == null)
                     continue;
@@ -136,7 +171,11 @@ public class AncientTree extends ModelTask {
                 JSONObject ancientTreeDetail = new JSONObject(AncientTreeRpcCall.projectDetail(itemId, cityCode));
                 if (!MessageUtil.checkResultCode(TAG, ancientTreeDetail)) {
                     continue;
-                } data = ancientTreeDetail.optJSONObject("data"); if (data != null && data.optBoolean("canProtect", false)) {
+                }
+                if (checkStopped("古树项目")) {
+                    break;
+                }
+                data = ancientTreeDetail.optJSONObject("data"); if (data != null && data.optBoolean("canProtect", false)) {
                     int currentEnergy = data.optInt("currentEnergy", 0);
                     JSONObject ancientTree = data.optJSONObject("ancientTree");
                     if (ancientTree == null)
@@ -149,12 +188,17 @@ public class AncientTree extends ModelTask {
                     String name = ancientTreeInfo.optString("name", ""); int age = ancientTreeInfo.optInt("age", 0);
                     int protectExpense = ancientTreeInfo.optInt("protectExpense", 0);
                     cityCode = ancientTreeInfo.optString("cityCode", cityCode); if (currentEnergy < protectExpense)
-                        break; TimeUtil.sleep(200);
+                        break;
+                    AncientTreeRequestGate.pause(200L);
                     jo = new JSONObject(AncientTreeRpcCall.protect(activityId, projectId, cityCode));
                     if (MessageUtil.checkResultCode(TAG, jo)) {
                         Log.forest("保护古树🎐[" + cityName + "-" + districtName + "]#" + age + "年" + name + ",消耗能量" + protectExpense + "g");
                     }
-                } TimeUtil.sleep(500L);
+                    if (checkStopped("古树保护")) {
+                        break;
+                    }
+                }
+                AncientTreeRequestGate.pause(500L);
             }
         } catch (Throwable th) {
             Log.err(TAG, "districtDetail err:", th);

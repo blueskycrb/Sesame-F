@@ -17,6 +17,7 @@ import java.util.concurrent.TimeUnit;
 
 import io.github.daqinshihuang.sesame.util.FileUtil;
 import io.github.daqinshihuang.sesame.util.Log;
+import io.github.daqinshihuang.sesame.ui.settings.WriteResultPolicy;
 
 /**
  * 拼图历史库（第三种判断依据之外的两条补充）：
@@ -409,7 +410,9 @@ final class PuzzleHistory {
                 images.put(o);
             }
             root.put("images", images);
-            FileUtil.write2File(root.toString(), jsonFile());
+            if (!WriteResultPolicy.isSaved(FileUtil.write2File(root.toString(), jsonFile()))) {
+                Log.err(TAG, WriteResultPolicy.failedText("拼图历史"));
+            }
         } catch (Throwable t) {
             Log.printStackTrace(TAG, t);
         }

@@ -41,11 +41,26 @@ public class MtopCaller {
     public static String call(ClassLoader loader, String apiName, String dataText,
                               String headersJson,
                               boolean usePost, boolean needWua, int timeoutMs) {
-        return call(loader, apiName, "1.0", dataText, headersJson, usePost, needWua, timeoutMs);
+        return call(loader, apiName, "1.0", dataText, headersJson, "", usePost, needWua, timeoutMs);
     }
 
+    /**
+     * 旧签名兼容：不带 ttid 的完整调用，ttid 传空（与改动前行为一致）。
+     */
     public static String call(ClassLoader loader, String apiName, String apiVersion, String dataText,
                               String headersJson,
+                              boolean usePost, boolean needWua, int timeoutMs) {
+        return call(loader, apiName, apiVersion, dataText, headersJson, "", usePost, needWua, timeoutMs);
+    }
+
+    /**
+     * 带 apiVersion / ttid 的完整调用。
+     * <p>部分淘宝 H5 接口按请求 ttid 判定端能力：支付宝内 ttid 为空时，
+     * 农场道具施肥（waterTimes &gt; 5）会被一键施肥上限限制；显式传淘宝端 ttid 才能一次施 20 次。
+     * 其余调用保持空 ttid，与改动前一致。
+     */
+    public static String call(ClassLoader loader, String apiName, String apiVersion, String dataText,
+                              String headersJson, String ttid,
                               boolean usePost, boolean needWua, int timeoutMs) {
         MtopIntervalLimit.enterIntervalLimit(apiName);
 
@@ -83,7 +98,7 @@ public class MtopCaller {
             put.invoke(map, "isvOpenAppkey", "DEFAULT_AUTH");
             put.invoke(map, "isvAccessToken", "");
             put.invoke(map, "customHost", "");
-            put.invoke(map, "ttid", "");
+            put.invoke(map, "ttid", ttid == null ? "" : ttid);
             put.invoke(map, "tb_eagleeyex_scm_project", "");
 
             Object headersObj;

@@ -2,7 +2,6 @@ package io.github.daqinshihuang.sesame.model.task.sesameSports;
 
 import android.webkit.JavascriptInterface;
 
-import io.github.daqinshihuang.sesame.hook.ApplicationHook;
 import io.github.daqinshihuang.sesame.util.Log;
 
 /**
@@ -11,7 +10,7 @@ import io.github.daqinshihuang.sesame.util.Log;
  *
  * <p>裸 XHR 打 {@code acs.m.taobao.com} 没有 sign/timestamp 必然被拒 ({@code FAIL_SYS_ILLEGAL_ACCESS}),
  * 页面拿不到数据就一直停在骨架屏 —— 2026-12-13 09:13 自检实证: DOM 69 个节点、innerHTML 55KB,
- * 但 innerText 为空。这里换成 {@link ApplicationHook#requestString(String, String)},
+ * 但 innerText 为空。这里换成 {@link SesameSportsRpcCall#rawJsonCall(String, String)},
  * 由支付宝 native 侧签名, 页面就能拿到真数据并完成渲染。
  *
  * <p>JS 侧调用是同步的: 页面在 WebView 的 JS 线程里等返回值。后台任务页面本身就不可见,
@@ -29,9 +28,9 @@ public class SesameSportsNative {
         }
         String data = dataJson == null || dataJson.length() == 0 ? "{}" : dataJson;
         try {
-            String r = ApplicationHook.requestString(api, data);
+            String r = SesameSportsRpcCall.rawJsonCall(api, data);
             if (r == null) {
-                return "{\"success\":false,\"error\":1,\"errorMessage\":\"null-result\"}";
+                return "{\"success\":false,\"error\":1,\"errorMessage\":\"gate-blocked\"}";
             }
             return r;
         } catch (Throwable t) {

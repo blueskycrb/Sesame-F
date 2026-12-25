@@ -24,6 +24,14 @@ public interface AnswerAIInterface {
      */
     Integer getAnswer(String title, List<String> answerList);
 
+    /**
+     * 最近一次调用（getAnswerStr / getAnswer）的结果分级，供上层熔断/埋点使用；
+     * 默认实现返回 UNKNOWN。
+     */
+    default AnswerAIResultPolicy.Outcome lastOutcome() {
+        return AnswerAIResultPolicy.Outcome.UNKNOWN;
+    }
+
     static AnswerAIInterface getInstance() {
         return new AnswerAIInterface() {
             @Override

@@ -45,7 +45,7 @@ final class AntForestGreenLife {
                 Log.i(TAG, "绿色租赁⏭️本轮无可发能量，跳过");
                 return;
             }
-            TimeUtil.sleep(200);
+            ForestRequestGate.pause(200);
             jo = new JSONObject(AntForestRpcCall.generateEnergy());
             if (!MessageUtil.checkSuccess(TAG, jo)) {
                 return;
@@ -103,6 +103,9 @@ final class AntForestGreenLife {
                 JSONArray ja = data == null ? null : data.optJSONArray("prizes");
                 StringBuilder award = new StringBuilder();
                 for (int i = 0; ja != null && i < ja.length(); i++) {
+                    if (ForestRequestGate.isStopped()) {
+                        break;
+                    }
                     JSONObject prize = ja.optJSONObject(i);
                     if (prize == null) {
                         continue;

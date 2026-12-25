@@ -1,0 +1,182 @@
+package io.github.daqinshihuang.sesame.model.task.antMember;
+
+/**
+ * 会员（antMember）动作节拍控制器：给会员签到/任务列表/凭证领取/黄金票/芝麻粒/快递等
+ * 连续请求加「最小间隔 + 稳定抖动」，并在风控、上限、繁忙、终态或连续失败时即时熔断。
+ *
+ * <p>现状问题（antMember/ 模块）：
+ * <ul>
+ *   <li>主链路固定 {@code TimeUtil.sleep(300/500/1000)}，节奏机械且无抖动，连续失败时仍按原频次空撞；</li>
+ *   <li>命中 1009 风控、102 繁忙、600000027 上限后，仅在少数入口做了冷却，循环内部仍可能继续发子请求；</li>
+ *   <li>单轮没有请求数量上限，列表较长或异常重试时会把风控窗口拉长。</li>
+ * </ul>
+ *
+ * <p>用法：每轮开始时 {@link #reset()}；发请求前 {@link #canRequest()}；请求结束调
+ * {@link #record(MemberResultPolicy.Outcome, long)} 登记结果并驱动熔断；调用方需要等待时用
+ * {@link #delayBeforeNext(long)} 计算应睡毫秒数。纯逻辑类，无 Android / Xposed 依赖，线程安全。
+ */
+public final class MemberActionPacer {
+
+    public enum StopReason {
+        /** 未停止。 */
+        NONE,
+        /** 次数上限已到。 */
+        QUOTA_LIMIT,
+        /** 命中风控（1009 等）。 */
+        RISK_CONTROL,
+        /** 服务端繁忙（102 等）。 */
+        SERVER_BUSY,
+        /** 终态失败（1004 / 参数非法 / 不支持）。 */
+        TERMINAL,
+        /** 连续失败达到阈值。 */
+        CONSECUTIVE_FAILURES,
+        /** 单轮请求预算耗尽。 */
+        BUDGET
+    }
+
+    /** 默认最小请求间隔：450ms。 */
+    public static final long DEFAULT_MIN_INTERVAL_MS = 450L;
+    /** 默认抖动幅度：350ms（稳定伪随机，便于复现测试）。 */
+    public static final long DEFAULT_JITTER_MS = 350L;
+    /** 默认连续失败熔断阈值。 */
+    public static final int DEFAULT_MAX_CONSECUTIVE_FAILURES = 3;
+    /** 默认单轮最多请求数（节拍器自带兜底上限）。 */
+    public static final int DEFAULT_MAX_PER_ROUND = 80;
+
+    private final int maxPerRound;
+    private final long minIntervalMs;
+    private final long jitterMs;
+    private final int maxConsecutiveFailures;
+
+    private int used;
+    private int seq;
+    private int consecutiveFailures;
+    private long lastAt = Long.MIN_VALUE;
+    private StopReason stopReason = StopReason.NONE;
+
+    public MemberActionPacer() {
+        this(DEFAULT_MAX_PER_ROUND, DEFAULT_MIN_INTERVAL_MS, DEFAULT_JITTER_MS,
+                DEFAULT_MAX_CONSECUTIVE_FAILURES);
+    }
+
+    public MemberActionPacer(int maxPerRound, long minIntervalMs, long jitterMs,
+                             int maxConsecutiveFailures) {
+        this.maxPerRound = Math.max(0, maxPerRound);
+        this.minIntervalMs = Math.max(0L, minIntervalMs);
+        this.jitterMs = Math.max(0L, jitterMs);
+        this.maxConsecutiveFailures = Math.max(1, maxConsecutiveFailures);
+    }
+
+    /** 新一轮开始：清空计数、熔断与上次请求时间。 */
+    public synchronized void reset() {
+        used = 0;
+        seq = 0;
+        consecutiveFailures = 0;
+        lastAt = Long.MIN_VALUE;
+        stopReason = StopReason.NONE;
+    }
+
+    /**
+     * 距下一次请求还应等待多久（毫秒）。首次返回 0；后续按「最小间隔 + 稳定抖动」扣减已过时间。
+     * 只计算不修改状态，调用方 sleep 后再发起请求并 {@link #record}。
+     */
+    public synchronized long delayBeforeNext(long nowMillis) {
+        if (lastAt == Long.MIN_VALUE) {
+            return 0L;
+        }
+        long nextAllowed = lastAt + intervalFor(seq);
+        return Math.max(0L, nextAllowed - nowMillis);
+    }
+
+    /** 本次序号的请求间隔（含抖动），供埋点/测试观察。 */
+    public synchronized long intervalFor(int sequence) {
+        long jitter = jitterMs <= 0L ? 0L : Math.floorMod(mix(sequence), jitterMs + 1L);
+        return minIntervalMs + jitter;
+    }
+
+    private static long mix(int x) {
+        long v = x * 1103515245L + 12345L;
+        return v ^ (v >>> 17);
+    }
+
+    /** 是否还能发起下一次请求：未熔断且未超单轮上限。 */
+    public synchronized boolean canRequest() {
+        return stopReason == StopReason.NONE && used < maxPerRound;
+    }
+
+    /**
+     * 登记一次请求结果：累计使用次数、刷新上次请求时间，并按结果驱动熔断。
+     *
+     * @return 是否仍可继续（等价于调用后的 {@link #canRequest()}）
+     */
+    public synchronized boolean record(MemberResultPolicy.Outcome outcome, long nowMillis) {
+        if (stopReason != StopReason.NONE) {
+            return false;
+        }
+        if (used >= maxPerRound) {
+            stopReason = StopReason.BUDGET;
+            return false;
+        }
+        used++;
+        seq++;
+        lastAt = nowMillis;
+        if (outcome == null) {
+            outcome = MemberResultPolicy.Outcome.UNKNOWN;
+        }
+        switch (outcome) {
+            case SUCCESS:
+            case ALREADY_DONE:
+                consecutiveFailures = 0;
+                break;
+            case RISK_CONTROL:
+                stopReason = StopReason.RISK_CONTROL;
+                break;
+            case QUOTA_LIMIT:
+                stopReason = StopReason.QUOTA_LIMIT;
+                break;
+            case SERVER_BUSY:
+                stopReason = StopReason.SERVER_BUSY;
+                break;
+            case TERMINAL:
+            case UNSUPPORTED:
+                stopReason = StopReason.TERMINAL;
+                break;
+            case RETRYABLE:
+            case UNKNOWN:
+            default:
+                consecutiveFailures++;
+                if (consecutiveFailures >= maxConsecutiveFailures) {
+                    stopReason = StopReason.CONSECUTIVE_FAILURES;
+                }
+                break;
+        }
+        return canRequest();
+    }
+
+    /** 外部手动标记熔断（例如上层已判定当日停止）。 */
+    public synchronized void stop(StopReason reason) {
+        if (stopReason == StopReason.NONE) {
+            stopReason = reason == null ? StopReason.NONE : reason;
+        }
+    }
+
+    public synchronized boolean isStopped() {
+        return stopReason != StopReason.NONE;
+    }
+
+    public synchronized StopReason stopReason() {
+        return stopReason;
+    }
+
+    public synchronized int used() {
+        return used;
+    }
+
+    public synchronized int consecutiveFailures() {
+        return consecutiveFailures;
+    }
+
+    public synchronized int maxPerRound() {
+        return maxPerRound;
+    }
+}

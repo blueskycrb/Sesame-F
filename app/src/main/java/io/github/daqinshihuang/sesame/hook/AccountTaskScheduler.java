@@ -78,6 +78,10 @@ public final class AccountTaskScheduler {
                 // 进程刚启动：只记起点，不补触发历史时间点
                 return;
             }
+            if (!AccountSwitchConfig.isSwitchWindowActive()) {
+                // 锁定时段外不切号：时间点直接跳过，当前账号继续常态运行
+                return;
+            }
             long todayStart = TimeUtil.getToday().getTimeInMillis();
             if (todayStart != dayStart) {
                 dayStart = todayStart;

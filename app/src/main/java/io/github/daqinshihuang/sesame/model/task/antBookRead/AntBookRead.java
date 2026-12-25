@@ -11,9 +11,11 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 import io.github.daqinshihuang.sesame.data.ModelFields;
 import io.github.daqinshihuang.sesame.data.ModelGroup;
+import io.github.daqinshihuang.sesame.data.modelFieldExt.BooleanModelField;
 import io.github.daqinshihuang.sesame.data.task.ModelTask;
 import io.github.daqinshihuang.sesame.data.RuntimeInfo;
 import io.github.daqinshihuang.sesame.model.base.TaskCommon;
+import io.github.daqinshihuang.sesame.model.task.antForest.ReadForestTask;
 import io.github.daqinshihuang.sesame.util.Log;
 import io.github.daqinshihuang.sesame.util.RandomUtil;
 import io.github.daqinshihuang.sesame.util.Statistics;
@@ -22,6 +24,11 @@ import io.github.daqinshihuang.sesame.util.StringUtil;
 public class AntBookRead extends ModelTask {
     private static final String TAG = AntBookRead.class.getSimpleName();
 
+    /** 无纸阅读：读免费书攒森林能量，当日满额后停止 */
+    private BooleanModelField readForest;
+    /** 读书听书官方小程序的阅读时长、任务领奖与宝箱 */
+    private BooleanModelField bookRead;
+
     @Override
     public String getName() {
         return "读书听书";
@@ -29,19 +36,27 @@ public class AntBookRead extends ModelTask {
 
     @Override
     public ModelGroup getGroup() {
-        return ModelGroup.OTHER;
+        // 无纸阅读与官方读书听书任务合并在同一个配置小节，仍可独立开关
+        return ModelGroup.FOREST;
     }
 
     @Override
     public ModelFields getFields() {
         ModelFields modelFields = new ModelFields();
+        modelFields.addField(readForest = new BooleanModelField("readForest", "无纸阅读 | 森林能量", false));
+        modelFields.addField(bookRead = new BooleanModelField("bookRead", "读书听书 | 自动任务", false));
         return modelFields;
     }
 
     @Override
     public Boolean check() {
-        if (TaskCommon.IS_ENERGY_TIME || !TaskCommon.IS_AFTER_8AM) {
+        boolean forestRead = Boolean.TRUE.equals(readForest.getValue());
+        boolean autoTask = Boolean.TRUE.equals(bookRead.getValue());
+        if ((!forestRead && !autoTask) || TaskCommon.IS_ENERGY_TIME || !TaskCommon.IS_AFTER_8AM) {
             return false;
+        }
+        if (forestRead) {
+            return true;
         }
         long executeTime = RuntimeInfo.getInstance().getLong("antBookRead", 0);
         return System.currentTimeMillis() - executeTime >= 21600000;
@@ -49,17 +64,42 @@ public class AntBookRead extends ModelTask {
 
     @Override
     public void run() {
-        try {
-            RuntimeInfo.getInstance().put("antBookRead", System.currentTimeMillis());
-            queryTaskCenterPage();
-            queryTask();
-            queryTreasureBox();
-        } catch (Throwable t) {
-            Log.err(TAG, "start.run err:", t);
+        // 每轮重置请求闸门（节拍/同 key 计数/熔断）并对齐当日预算
+        BookReadRequestGate.beginRound();
+        long now = System.currentTimeMillis();
+        long executeTime = RuntimeInfo.getInstance().getLong("antBookRead", 0);
+        if (Boolean.TRUE.equals(bookRead.getValue()) && now - executeTime >= 21600000) {
+            try {
+                RuntimeInfo.getInstance().put("antBookRead", now);
+                queryTaskCenterPage();
+                if (!checkStopped("任务中心")) {
+                    queryTask();
+                }
+                if (!checkStopped("任务列表")) {
+                    queryTreasureBox();
+                }
+            } catch (Throwable t) {
+                Log.err(TAG, "start.run err:", t);
+            }
+        }
+        if (Boolean.TRUE.equals(readForest.getValue())) {
+            ReadForestTask.execute();
         }
     }
 
+    /** 步骤入口检查闸门是否已熔断；已熔断记录阶段并让本轮提前收尾。 */
+    private static boolean checkStopped(String stage) {
+        if (!BookReadRequestGate.isStopped()) {
+            return false;
+        }
+        Log.record("读书听书⏹️[" + stage + "]请求已熔断提前结束：" + BookReadRequestGate.stopDetail());
+        return true;
+    }
+
     private static void queryTaskCenterPage() {
+        if (BookReadRequestGate.isStopped()) {
+            return;
+        }
         try {
             String s = AntBookReadRpcCall.queryTaskCenterPage();
             JSONObject jo = new JSONObject(s);
@@ -90,6 +130,9 @@ public class AntBookRead extends ModelTask {
                             String name = jo.getJSONObject("data").getJSONObject("readerHomePageVO").getString("name");
                             int lastEnergy = 0;
                             for (int i = 0; i < 17; i++) {
+                                if (BookReadRequestGate.isStopped()) {
+                                    break;
+                                }
                                 int energy = 0;
                                 jo = new JSONObject(AntBookReadRpcCall.syncUserReadInfo(bookId, nextChapterId));
                                 if (jo.optBoolean("success")) {
@@ -109,14 +152,17 @@ public class AntBookRead extends ModelTask {
                                 if (energy >= 150) {
                                     break;
                                 } else {
-                                    Thread.sleep(1500L);
+                                    BookReadRequestGate.pause(1500L);
                                 }
                             }
                         }
                     }
                 }
             } else {
-                Log.record(jo.getString("resultDesc"));
+                String resultDesc = jo.optString("resultDesc", "");
+                if (!resultDesc.isEmpty()) {
+                    Log.record(resultDesc);
+                }
                 Log.i(s);
             }
         } catch (Throwable t) {
@@ -125,6 +171,9 @@ public class AntBookRead extends ModelTask {
     }
 
     private static void queryTask() {
+        if (BookReadRequestGate.isStopped()) {
+            return;
+        }
         boolean doubleCheck = false;
         try {
             String s = AntBookReadRpcCall.queryTaskCenterPage();
@@ -134,9 +183,15 @@ public class AntBookRead extends ModelTask {
                 JSONArray userTaskGroupList = data.getJSONObject("userTaskListModuleVO")
                         .getJSONArray("userTaskGroupList");
                 for (int i = 0; i < userTaskGroupList.length(); i++) {
+                    if (BookReadRequestGate.isStopped()) {
+                        break;
+                    }
                     jo = userTaskGroupList.getJSONObject(i);
                     JSONArray userTaskList = jo.getJSONArray("userTaskList");
                     for (int j = 0; j < userTaskList.length(); j++) {
+                        if (BookReadRequestGate.isStopped()) {
+                            break;
+                        }
                         JSONObject taskInfo = userTaskList.getJSONObject(j);
                         String taskStatus = taskInfo.getString("taskStatus");
                         String taskType = taskInfo.getString("taskType");
@@ -145,6 +200,9 @@ public class AntBookRead extends ModelTask {
                             if ("READ_MULTISTAGE".equals(taskType)) {
                                 JSONArray multiSubTaskList = taskInfo.getJSONArray("multiSubTaskList");
                                 for (int k = 0; k < multiSubTaskList.length(); k++) {
+                                    if (BookReadRequestGate.isStopped()) {
+                                        break;
+                                    }
                                     taskInfo = multiSubTaskList.getJSONObject(k);
                                     taskStatus = taskInfo.getString("taskStatus");
                                     if ("TO_RECEIVE".equals(taskStatus)) {
@@ -160,10 +218,13 @@ public class AntBookRead extends ModelTask {
                             if ("AD_VIDEO_TASK".equals(taskType)) {
                                 String taskId = taskInfo.getString("taskId");
                                 for (int m = 0; m < 5; m++) {
+                                    if (BookReadRequestGate.isStopped()) {
+                                        break;
+                                    }
                                     taskFinish(taskId, taskType);
-                                    Thread.sleep(1500L);
+                                    BookReadRequestGate.pause(1500L);
                                     collectTaskPrize(taskId, taskType, title);
-                                    Thread.sleep(1500L);
+                                    BookReadRequestGate.pause(1500L);
                                 }
                             } else if ("FOLLOW_UP".equals(taskType) || "JUMP".equals(taskType)) {
                                 String taskId = taskInfo.getString("taskId");
@@ -173,10 +234,13 @@ public class AntBookRead extends ModelTask {
                         }
                     }
                 }
-                if (doubleCheck)
+                if (doubleCheck && !BookReadRequestGate.isStopped())
                     queryTask();
             } else {
-                Log.record(jo.getString("resultDesc"));
+                String resultDesc = jo.optString("resultDesc", "");
+                if (!resultDesc.isEmpty()) {
+                    Log.record(resultDesc);
+                }
                 Log.i(s);
             }
         } catch (Throwable t) {
@@ -185,6 +249,9 @@ public class AntBookRead extends ModelTask {
     }
 
     private static void collectTaskPrize(String taskId, String taskType, String name) {
+        if (BookReadRequestGate.isStopped()) {
+            return;
+        }
         try {
             String s = AntBookReadRpcCall.collectTaskPrize(taskId, taskType);
             JSONObject jo = new JSONObject(s);
@@ -201,6 +268,9 @@ public class AntBookRead extends ModelTask {
     }
 
     private static void taskFinish(String taskId, String taskType) {
+        if (BookReadRequestGate.isStopped()) {
+            return;
+        }
         try {
             String s = AntBookReadRpcCall.taskFinish(taskId, taskType);
             JSONObject jo = new JSONObject(s);
@@ -213,6 +283,9 @@ public class AntBookRead extends ModelTask {
     }
 
     private static void queryTreasureBox() {
+        if (BookReadRequestGate.isStopped()) {
+            return;
+        }
         try {
             String s = AntBookReadRpcCall.queryTreasureBox();
             JSONObject jo = new JSONObject(s);
@@ -226,7 +299,7 @@ public class AntBookRead extends ModelTask {
                 if (treasureBoxVo.has("countdown"))
                     return;
                 String status = treasureBoxVo.optString("status", "");
-                if ("CAN_OPEN".equals(status)) {
+                if ("CAN_OPEN".equals(status) && !BookReadRequestGate.isStopped()) {
                     jo = new JSONObject(AntBookReadRpcCall.openTreasureBox());
                     JSONObject openData = jo.optJSONObject("data");
                     if (jo.optBoolean("success") && openData != null) {

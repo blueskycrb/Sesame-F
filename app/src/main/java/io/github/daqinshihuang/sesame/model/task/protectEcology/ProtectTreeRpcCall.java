@@ -2,7 +2,6 @@ package io.github.daqinshihuang.sesame.model.task.protectEcology;
 
 import org.json.JSONObject;
 
-import io.github.daqinshihuang.sesame.hook.ApplicationHook;
 import io.github.daqinshihuang.sesame.util.StringUtil;
 
 public class ProtectTreeRpcCall {
@@ -11,33 +10,33 @@ public class ProtectTreeRpcCall {
 
     /* 查询地图树苗 */
     public static String queryAreaTrees() {
-        return ApplicationHook.requestString("alipay.antmember.forest.h5.queryAreaTrees", "[{}]");
+        return ProtectEcologyRpcCall.call("alipay.antmember.forest.h5.queryAreaTrees", "[{}]");
     }
 
     public static String queryTreeItemsForExchange() {
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.queryTreeItemsForExchange", "[{}]");
+        return ProtectEcologyRpcCall.call("alipay.antforest.forest.h5.queryTreeItemsForExchange", "[{}]");
     }
 
     public static String queryTreeItemsForExchange(String applyActions, String itemTypes) {
         // "applyActions": "LIMITED,NO_STOCK,AVAILABLE,ENERGY_LACK,COMING"
         // "itemTypes": "project,special"
         String args = "[{\"applyActions\":\"" + applyActions + "\",\"itemTypes\":\"" + itemTypes + "\"}]";
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.queryTreeItemsForExchange", args);
+        return ProtectEcologyRpcCall.call("alipay.antforest.forest.h5.queryTreeItemsForExchange", args);
     }
 
     public static String queryTreeForExchange(Object projectId) {
         String args = "[{\"projectId\":\"" + projectId + "\"}]";
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.queryTreeForExchange", args);
+        return ProtectEcologyRpcCall.call("alipay.antforest.forest.h5.queryTreeForExchange", args);
     }
 
     public static String exchangeTree(int projectId) {
         String args = "[{\"projectId\":" + projectId + ",\"sToken\":\"" + System.currentTimeMillis() + "\"}]";
-        return ApplicationHook.requestString("alipay.antmember.forest.h5.exchangeTree", args);
+        return ProtectEcologyRpcCall.call("alipay.antmember.forest.h5.exchangeTree", args);
     }
 
     public static String applyGoldAnimalCert(int projectId) {
         String args = "[{\"projectId\":\"" + projectId + "\"}]";
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.applyGoldAnimalCert", args);
+        return ProtectEcologyRpcCall.call("alipay.antforest.forest.h5.applyGoldAnimalCert", args);
     }
 
     // 碳中和
@@ -55,7 +54,7 @@ public class ProtectTreeRpcCall {
     public static String doRubickActivity(String actionCode, String activityId, JSONObject paramMap) {
         String args =
                 "[{\"actionCode\":\"" + StringUtil.escapeJson(actionCode) + "\",\"activityId\":\"" + StringUtil.escapeJson(activityId) + "\",\"paramMap\":" + paramMap + ",\"source\":\"forest\"}]";
-        return ApplicationHook.requestString("com.alipay.charityactivity.rubick.rpc.h5.doRubickActivity", args);
+        return ProtectEcologyRpcCall.call("com.alipay.charityactivity.rubick.rpc.h5.doRubickActivity", args);
     }
 
     /* ===== 能量PK赛季古树（移植自 GR） ===== */
@@ -64,7 +63,7 @@ public class ProtectTreeRpcCall {
     public static String pkQueryTreeMap(String seasonActivityId) {
         String args =
                 "[{\"actionCode\":\"queryTreeMap\",\"activityId\":\"" + seasonActivityId + "\",\"source\":\"forest\"}]";
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.activity.doRubickActivity", args);
+        return ProtectEcologyRpcCall.call("alipay.antforest.forest.h5.activity.doRubickActivity", args);
     }
 
     /* 能量PK赛季: 查询关卡首页(actionCode=pkSeason2Home, activityId=pk4Level{N}) */

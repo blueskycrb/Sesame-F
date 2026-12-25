@@ -3,6 +3,7 @@ package io.github.daqinshihuang.sesame.data;
 import io.github.daqinshihuang.sesame.entity.AlipayAntMemberAdTaskList;
 import io.github.daqinshihuang.sesame.entity.AlipayAntMemberTaskList;
 import io.github.daqinshihuang.sesame.entity.AlipayGoldenBeansMallItem;
+import io.github.daqinshihuang.sesame.entity.HealthIslandGift;
 import io.github.daqinshihuang.sesame.entity.AlipayGoldTicketTaskList;
 import io.github.daqinshihuang.sesame.entity.AlipayWelfareFundTaskList;
 import io.github.daqinshihuang.sesame.util.FileUtil;
@@ -25,6 +26,7 @@ import io.github.daqinshihuang.sesame.util.idMap.BeachIdMap;
 import io.github.daqinshihuang.sesame.util.idMap.CooperationIdMap;
 import io.github.daqinshihuang.sesame.util.idMap.FarmOrnamentsIdMap;
 import io.github.daqinshihuang.sesame.util.idMap.GameCenterMallItemMap;
+import io.github.daqinshihuang.sesame.util.idMap.HealthIslandGiftMap;
 import io.github.daqinshihuang.sesame.util.idMap.GoldenBeansTaskListMap;
 import io.github.daqinshihuang.sesame.util.idMap.GoldenBeansMallItemMap;
 import io.github.daqinshihuang.sesame.util.idMap.MarathonIdMap;
@@ -93,8 +95,10 @@ public final class ConfigPreload {
         AlipayAntMemberAdTaskList.clear();
         GoldenBeansTaskListMap.load();
         GoldenBeansMallItemMap.load();
+        HealthIslandGiftMap.load(userId);
         // 候选实体的静态缓存是注入进程写的，App 进程必须清一次才会重建
         AlipayGoldenBeansMallItem.clear();
+        HealthIslandGift.clear();
         WelfareFundTaskListMap.load();
         AlipayWelfareFundTaskList.clear();
         GoldTicketTaskListMap.load();
@@ -108,6 +112,9 @@ public final class ConfigPreload {
     }
 
     public static java.io.File getConfigFile(String userId) {
+        if (ConfigV2.isGlobalPage(userId)) {
+            return FileUtil.getGlobalConfigV2File();
+        }
         if (StringUtil.isEmpty(userId)) {
             return FileUtil.getDefaultConfigV2File();
         }

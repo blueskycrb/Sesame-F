@@ -10,6 +10,8 @@ import io.github.daqinshihuang.sesame.model.task.antFarm.AntFarm;
 import io.github.daqinshihuang.sesame.model.task.antForest.AntForestV2;
 import io.github.daqinshihuang.sesame.util.idMap.UserIdMap;
 import io.github.daqinshihuang.sesame.data.ConfigV2;
+import io.github.daqinshihuang.sesame.ui.settings.ConfigSaveResultPolicy;
+import io.github.daqinshihuang.sesame.ui.settings.WriteResultPolicy;
 import io.github.daqinshihuang.sesame.data.ModelFields;
 import io.github.daqinshihuang.sesame.data.ModelField;
 
@@ -36,6 +38,11 @@ public class Status {
     /** 本次加载是否解析失败：内存只剩默认值时不得落盘，否则当天标记被整份清空 */
     private static volatile boolean loadFailed = false;
 
+    /** 加载失败后的重试间隔：避免每次保存都重读一次坏文件 */
+    private static final long LOAD_FAILED_RETRY_MS = 10 * 60_000L;
+    /** 下一次允许重试加载的时间（0 表示立即可试） */
+    private static volatile long loadFailedRetryAt;
+
     /**
      * 内存里这份状态属于哪个 uid（静态字段不进 Jackson、不落盘）。
      * <p>启动早期 uid 可能尚未就绪，此时 load() 读到的不是本账号的文件；若据此落盘，
@@ -55,6 +62,8 @@ public class Status {
     private final Map<String, Integer> vitality_ExchangeBenefitLogList = new HashMap<>();
     private final Map<Integer, Integer> exchangeReserveLogList = new HashMap<>();
     private final Set<String> ancientTreeCityCodeList = new HashSet<>();
+    /** 好友能量罩到期时间（本地毫秒时间戳）：保护罩期间跳过重复扫描，跨启动生效、跨天清空 */
+    private final Map<String, Long> friendShieldUntilLogList = new HashMap<>();
     
     private int doubleTimes = 0;
     
@@ -107,6 +116,35 @@ public class Status {
     /** 游戏任务提交次数 +1 并落盘 */
     public static synchronized void incrGameTaskSubmitToday(String key) {
         INSTANCE.gameTaskSubmitLogList.put(key, getGameTaskSubmitCountToday(key) + 1);
+        save();
+    }
+
+    /** 今日游戏/链接任务的执行总次数：各任务累加，供「今日概览」展示，不暴露内部键 */
+    public static synchronized int getGameTaskSubmitTotalToday() {
+        ensureLoadedForCurrentUid();
+        int total = 0;
+        for (Integer count : INSTANCE.gameTaskSubmitLogList.values()) {
+            if (count != null) {
+                total += count;
+            }
+        }
+        return total;
+    }
+
+    public static synchronized long getFriendShieldUntil(String userId) {
+        ensureLoadedForCurrentUid();
+        Long until = INSTANCE.friendShieldUntilLogList.get(userId);
+        return until == null ? 0L : until;
+    }
+
+    public static synchronized void setFriendShieldUntil(String userId, long until) {
+        ensureLoadedForCurrentUid();
+        Long old = INSTANCE.friendShieldUntilLogList.get(userId);
+        // 已有更晚的到期时间就不重复落盘
+        if (old != null && old >= until) {
+            return;
+        }
+        INSTANCE.friendShieldUntilLogList.put(userId, until);
         save();
     }
 
@@ -388,8 +426,10 @@ public class Status {
                 if (wateredFriendField != null) {
                     wateredFriendField.setObjectValue(configWateredFriendList);
                     String currentUid = UserIdMap.getCurrentUid();
-                    ConfigV2.save(currentUid, true);
-                    Log.forest("填入被水🍯完成新增" + addedCount + "个更新" + updatedCount + "个清除" + removedCount + "个");
+                    boolean saved = ConfigSaveResultPolicy.isSaved(ConfigV2.save(currentUid, true));
+                    Log.forest(saved
+                            ? "填入被水🍯完成新增" + addedCount + "个更新" + updatedCount + "个清除" + removedCount + "个"
+                            : ConfigSaveResultPolicy.wateredListSaveFailedText());
                 }
             }
         } catch (Exception e) {
@@ -682,7 +722,14 @@ public class Status {
     }
     
     public static synchronized Boolean canStallShareP2PToday(String friendUserId) {
-        return !hasFlagToday("stall::shareP2PLimit") && !hasFlagToday("stall::shareP2PLimit::" + friendUserId) && !INSTANCE.stallShareP2PLogList.contains(friendUserId);
+        // 新村助力开关已改为北京业务日命名空间（tag@yyyy-MM-dd）：这里两种写法都认，
+        // 避免写入端与读取端 key 不一致导致同一好友每轮重复助力
+        long now = System.currentTimeMillis();
+        return !hasFlagToday("stall::shareP2PLimit")
+                && !hasFlagToday(io.github.daqinshihuang.sesame.model.task.antStall.StallClock.dayScoped("stall::shareP2PLimit", now))
+                && !hasFlagToday("stall::shareP2PLimit::" + friendUserId)
+                && !hasFlagToday(io.github.daqinshihuang.sesame.model.task.antStall.StallClock.dayScoped("stall::shareP2PLimit::" + friendUserId, now))
+                && !INSTANCE.stallShareP2PLogList.contains(friendUserId);
     }
     
     public static synchronized void stallShareP2PToday(String friendUserId) {
@@ -809,7 +856,9 @@ public class Status {
                     // 回写只允许改格式、不许改数据
                     if (JsonUtil.isRewriteLossless(json, formatted)) {
                         Log.i(TAG, "重新格式化 status.json");
-                        FileUtil.write2File(formatted, FileUtil.getStatusFile(currentUid));
+                        if (!WriteResultPolicy.isSaved(FileUtil.write2File(formatted, FileUtil.getStatusFile(currentUid)))) {
+                            Log.err(TAG, WriteResultPolicy.failedText("重新格式化状态"));
+                        }
                     } else {
                         Log.i(TAG, "status.json 加载结果与磁盘数据不一致，已跳过重新格式化");
                     }
@@ -818,7 +867,9 @@ public class Status {
             else {
                 JsonUtil.copyMapper().updateValue(INSTANCE, new Status());
                 Log.i(TAG, "初始化 status.json");
-                FileUtil.write2File(JsonUtil.toFormatJsonString(INSTANCE), FileUtil.getStatusFile(currentUid));
+                if (!WriteResultPolicy.isSaved(FileUtil.write2File(JsonUtil.toFormatJsonString(INSTANCE), FileUtil.getStatusFile(currentUid)))) {
+                    Log.err(TAG, WriteResultPolicy.failedText("初始化状态"));
+                }
             }
         }
         catch (Throwable t) {
@@ -870,9 +921,24 @@ public class Status {
         // 拿新 uid 去写旧状态就是「把 A 账号的标记写进 B 账号的文件」。
         String currentUid = ensureLoadedForCurrentUid();
         if (loadFailed) {
-            // 内存只是默认值：写盘会把当天标记清空
-            Log.debug(TAG + ", 状态文件加载失败，跳过保存");
-            return;
+            // 内存只是默认值：写盘会把当天标记清空，所以仍然不写。
+            // 但不能一失败就整天不落盘（标记只留在内存，进程一被杀就全部重复执行）：
+            // 按间隔重试加载，读得回来就恢复持久化。代价是失败窗口内新产生的内存标记
+            // 会被磁盘内容覆盖，至多重复执行一次，好过当天之后所有标记都不再保存。
+            long now = System.currentTimeMillis();
+            if (now < loadFailedRetryAt) {
+                Log.debug(TAG + ", 状态文件加载失败，跳过保存");
+                return;
+            }
+            loadFailedRetryAt = now + LOAD_FAILED_RETRY_MS;
+            load();
+            if (loadFailed) {
+                Log.debug(TAG + ", 状态文件仍不可读，继续跳过保存");
+                return;
+            }
+            Log.system(TAG, "状态文件恢复可读，继续保存 status.json");
+            // load() 按当前 uid 重读过文件，落盘目标也随之对齐
+            currentUid = loadedUid;
         }
         if (updateDay(nowCalendar)) {
             Log.system(TAG, "重置 status.json");

@@ -9,6 +9,41 @@ public class StringUtil {
         return str == null || str.isEmpty();
     }
 
+    /** 对象转字符串，null 归一为空串（替代各模块重复手写的 str(Object)）。 */
+    public static String str(Object v) {
+        return v == null ? "" : String.valueOf(v);
+    }
+
+    /** 字符串转整数，空串或解析失败返回默认值（替代各模块重复手写的 toInt）。 */
+    public static int parseIntOrDefault(String text, int def) {
+        if (isEmpty(text)) {
+            return def;
+        }
+        try {
+            return Integer.parseInt(text.trim());
+        } catch (Throwable ignore) {
+            return def;
+        }
+    }
+
+    /** 宿主账号 uid 合法性校验（替代 AccountSwitchConfig / AlipayAccountSwitchBridge 的重复实现）。 */
+    public static boolean isValidUid(String uid) {
+        if (isEmpty(uid) || uid.length() > 128) {
+            return false;
+        }
+        for (int i = 0; i < uid.length(); i++) {
+            char c = uid.charAt(i);
+            boolean valid = (c >= '0' && c <= '9')
+                    || (c >= 'a' && c <= 'z')
+                    || (c >= 'A' && c <= 'Z')
+                    || c == '_' || c == '@' || c == '.' || c == '+' || c == ':' || c == '-';
+            if (!valid) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     public static String collectionJoinString(CharSequence conjunction, Collection<?> collection) {
         if (!collection.isEmpty()) {
             StringBuilder b = new StringBuilder();

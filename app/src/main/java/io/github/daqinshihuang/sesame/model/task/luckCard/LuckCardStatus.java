@@ -19,7 +19,7 @@ public final class LuckCardStatus extends IsolatedRewardTask {
 
     @Override
     public String getName() {
-        return "好运卡任务状态";
+        return "好运卡";
     }
 
     @Override

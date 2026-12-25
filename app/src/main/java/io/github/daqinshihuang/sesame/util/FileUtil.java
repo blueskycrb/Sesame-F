@@ -27,11 +27,25 @@ public class FileUtil {
     private static final Pattern USER_ID_PATTERN = Pattern.compile("[0-9A-Za-z_-]+");
     //路径
     public static final String CONFIG_DIRECTORY_NAME = "sesame-F";
-    public static final File MAIN_DIRECTORY_FILE = getMainDirectoryFile();
-    public static final File CONFIG_DIRECTORY_FILE = getConfigDirectoryFile();
-    public static final File LOG_DIRECTORY_FILE = getLogDirectoryFile();
+    // 共享目录（Android/media/<宿主>/sesame-F）在 Android 17 上可能整体不可读写。
+    // 降级时会把私有目录路径写进标记文件，下次进程启动在这里直接读出来，
+    // 保证 Log 的静态打印机构造时就已经指向可用目录（否则日志仍会写失败）。
+    public static volatile File MAIN_DIRECTORY_FILE = resolveMainDirectory();
+    public static volatile File CONFIG_DIRECTORY_FILE = getConfigDirectoryFile();
+    public static volatile File LOG_DIRECTORY_FILE = getLogDirectoryFile();
+    /** 共享目录是否可正常读写；false 表示已降级到宿主私有目录 */
+    private static volatile boolean sharedStorageUsable = true;
+    private static volatile boolean sharedStorageChecked = false;
     /** 宿主私有目录下的同名子目录，只放凭据类文件（令牌等），共享目录的替代 */
     private static volatile File privateDirectoryFile;
+    /** 当前进程是否为注入在宿主（支付宝）里的进程：日志写入端据此分流 */
+    private static volatile Boolean hostProcess;
+    /** 宿主进程里共享目录是否可写（懒探测一次）；不可写时日志改写宿主内部私有目录 */
+    private static volatile Boolean hostSharedLogWritable;
+    /** 本进程日志目录：首次算出后固定，不再随配置目录降级/恢复而变 */
+    private static volatile File logDirectoryFixed;
+    /** 日志目录是否在宿主私有目录（按当初的选择记录，供 /logs/list 告知模块 App） */
+    private static volatile boolean logDirectoryPrivate;
     /** UI 进程没有 UserIdMap.currentUid，用最近一次 ConfigV2.load 的账号定位其数据目录。 */
     private static volatile String lastConfigUserId;
     private static File cityCodeFile;
@@ -166,6 +180,12 @@ public class FileUtil {
     private static final String HOST_LOCK_FILE_NAME = "host.lock";
     private static RandomAccessFile hostLockRaf;
     private static FileLock hostLock;
+    /**
+     * 锁已被本进程（另一份模块类加载器）持有。
+     * <p>同一 JVM 内重复 tryLock 必然抛 OverlappingFileLockException，
+     * 重试和打印堆栈都没有意义，记下后直接当作已持锁。
+     */
+    private static volatile boolean hostLockHeldByProcess;
     
     public static File getHostLockFile() {
         return new File(MAIN_DIRECTORY_FILE, HOST_LOCK_FILE_NAME);
@@ -223,10 +243,15 @@ public class FileUtil {
     /**
      * 注入进程侧调用：抢占 host.lock 并持有到进程结束，供模块 App 判断宿主是否在运行。
      * <p>只在宿主主进程调用（写账号数据的也只有主进程）。
+     *
+     * @return false 表示同一进程的另一份模块类加载器已经持锁，调用方应跳过重复初始化
      */
-    public static synchronized void acquireHostLock() {
+    public static synchronized boolean acquireHostLock() {
         if (hostLock != null) {
-            return;
+            return true;
+        }
+        if (hostLockHeldByProcess) {
+            return false;
         }
         // 模块 App 恰好在这一瞬间做探测时会短暂占锁，重试几次即可
         for (int i = 0; i < 3 && hostLock == null; i++) {
@@ -242,8 +267,18 @@ public class FileUtil {
                 if (lock != null) {
                     hostLockRaf = raf;
                     hostLock = lock;
-                    return;
+                    return true;
                 }
+            } catch (OverlappingFileLockException e) {
+                // 同一 JVM 的另一份模块已经完整初始化；继续会重复挂 Hook、重复开 HTTP 服务并触发重启风暴。
+                hostLockHeldByProcess = true;
+                if (raf != null) {
+                    try {
+                        raf.close();
+                    } catch (Throwable ignored) {
+                    }
+                }
+                return false;
             } catch (Throwable t) {
                 Log.printStackTrace(TAG, t);
             }
@@ -257,9 +292,11 @@ public class FileUtil {
                 Thread.sleep(30);
             } catch (InterruptedException ignored) {
                 Thread.currentThread().interrupt();
-                return;
+                return true;
             }
         }
+        // 锁被其他进程占用或暂时无法判断时不阻断加载，避免正常的新宿主进程失去功能。
+        return true;
     }
     
     /**
@@ -310,6 +347,23 @@ public class FileUtil {
             File prevFile = new File(originalFile.getParentFile(), "config_v2.prev.json");
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 Files.copy(originalFile.toPath(), prevFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (Exception e) {
+            Log.printStackTrace(FileUtil.class.getSimpleName(), e);
+        }
+    }
+
+    /** 立即写一份滚动备份（忽略「每日一次」限制，供删除配置前强制留底） */
+    public static void backupConfigV2Force(String userId) {
+        try {
+            BACKUP_MAX_COUNT = getBackupMaxCountFromConfig();
+            File originalFile = StringUtil.isEmpty(userId) ? getDefaultConfigV2File() : getConfigV2File(userId);
+            if (!originalFile.exists()) {
+                return;
+            }
+            File targetFile = findNextBackupFileForUser(userId);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                Files.copy(originalFile.toPath(), targetFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
             }
         } catch (Exception e) {
             Log.printStackTrace(FileUtil.class.getSimpleName(), e);
@@ -405,7 +459,27 @@ public class FileUtil {
     }
     
     private static File getLogDirectoryFile() {
-        File logDir = new File(MAIN_DIRECTORY_FILE, "log");
+        // 本进程的日志目录一旦定下就不再改：Log 的 FilePrinter 是静态构造的，改字段只会让
+        // 「服务器读的目录」和「写入端实际写的目录」分叉，反而更难排查
+        File fixed = logDirectoryFixed;
+        if (fixed != null) {
+            return fixed;
+        }
+        File logDir = null;
+        boolean privateDir = false;
+        // 宿主进程 + 共享目录不可写：日志改到宿主内部私有目录（files/sesame-F/log）。
+        // 模块 App 读不到那里，日志页经 ModuleHttpServer 的 /logs/* 增量拉取后合并展示。
+        if (isHostProcess() && !isHostSharedLogWritable()) {
+            File privateLog = getHostPrivateLogDirectoryFile();
+            // 私有目录都建不出来就退回共享目录：宁可维持原来的坏状态，也不要凭空丢日志
+            if (privateLog != null && (privateLog.isDirectory() || privateLog.mkdirs() || privateLog.isDirectory())) {
+                logDir = privateLog;
+                privateDir = true;
+            }
+        }
+        if (logDir == null) {
+            logDir = new File(MAIN_DIRECTORY_FILE, "log");
+        }
         if (logDir.exists()) {
             if (logDir.isFile()) {
                 logDir.delete();
@@ -415,32 +489,99 @@ public class FileUtil {
         else {
             logDir.mkdirs();
         }
+        logDirectoryPrivate = privateDir;
+        logDirectoryFixed = logDir;
         return logDir;
     }
-    
-    /** 模块（支付宝侧）日志目录：供钉钉侧读取 energy.log 做能量对账 */
-    public static File getAlipayLogDirectory() {
-        return LOG_DIRECTORY_FILE;
+
+    /** 当前进程是否注入在宿主里：模块 App 进程创建的是自己的 Application，不是宿主进程 */
+    public static boolean isHostProcess() {
+        Boolean cached = hostProcess;
+        if (cached == null) {
+            cached = currentProcessName().startsWith(ClassUtil.PACKAGE_NAME);
+            hostProcess = cached;
+        }
+        return cached;
     }
 
-    /** 读取输入流全部字节；失败返回 null（钉钉配置导入用） */
-    public static byte[] readAllBytes(InputStream inputStream) {
-        if (inputStream == null) {
-            return null;
-        }
-        try (ByteArrayOutputStream out = new ByteArrayOutputStream()) {
-            byte[] buf = new byte[8192];
-            int n;
-            while ((n = inputStream.read(buf)) > 0) {
-                out.write(buf, 0, n);
+    /** 当前进程名；读不到时返回空串（按「模块 App 进程」处理，日志仍写共享目录） */
+    private static String currentProcessName() {
+        try {
+            byte[] raw = Files.readAllBytes(java.nio.file.Paths.get("/proc/self/cmdline"));
+            int end = 0;
+            while (end < raw.length && raw[end] != 0) {
+                end++;
             }
-            return out.toByteArray();
+            return new String(raw, 0, end, StandardCharsets.UTF_8);
         } catch (Throwable t) {
-            Log.printStackTrace(TAG, t);
+            return "";
+        }
+    }
+
+    /**
+     * 宿主进程里共享目录是否可写，只探测一次。
+     * <p>在 Log 的静态打印机构造之前就要有结果，否则降级发生在日志打印器建好之后，
+     * 本次进程的日志仍会写进不可用目录（表现为一堆 0 字节文件）。initSharedStorage
+     * 探测后会把结果写回这里，避免恢复可用后仍沿用旧结论。
+     */
+    private static boolean isHostSharedLogWritable() {
+        Boolean cached = hostSharedLogWritable;
+        if (cached == null) {
+            cached = canWriteQuietly(getMainDirectoryFile());
+            hostSharedLogWritable = cached;
+        }
+        return cached;
+    }
+
+    /**
+     * 不写日志的可写性探测。
+     * <p>{@link #probeWritable} 失败时会调 Log，而本方法在 FileUtil 类初始化阶段被调用，
+     * 此时 LOG_DIRECTORY_FILE 还没赋值：一旦触发 Log 的静态初始化就会拿到 null 而整类报废。
+     * 这里只做「建 → 写 → 删」，任何异常都只返回 false。
+     */
+    private static boolean canWriteQuietly(File dir) {
+        File probe = null;
+        try {
+            if (!dir.isDirectory() && !dir.mkdirs() && !dir.isDirectory()) {
+                return false;
+            }
+            probe = new File(dir, ".write_probe");
+            probe.delete();
+            if (!probe.createNewFile()) {
+                return false;
+            }
+            try (FileOutputStream out = new FileOutputStream(probe)) {
+                out.write(new byte[]{'o', 'k'});
+                out.flush();
+            }
+            return true;
+        } catch (Throwable t) {
+            return false;
+        } finally {
+            if (probe != null && probe.exists()) {
+                probe.delete();
+            }
+        }
+    }
+
+    /** 宿主内部私有目录下的日志目录；路径推不出来时返回 null（退回共享目录） */
+    private static File getHostPrivateLogDirectoryFile() {
+        try {
+            int userId = android.os.Process.myUid() / 100000;
+            File files = new File("/data/user/" + userId + File.separator + ClassUtil.PACKAGE_NAME + File.separator + "files");
+            return new File(new File(files, CONFIG_DIRECTORY_NAME), "log");
+        } catch (Throwable t) {
             return null;
         }
     }
 
+    /** 宿主日志是否已改写到私有目录（模块 App 需要经本地 HTTP 拉取才能看到） */
+    public static boolean isLogDirectoryPrivate() {
+        // 记录的是「当初为什么选这个目录」，而不是再拿路径去比：降级时主目录也可能落在
+        // 宿主自己的 files/sesame-F，路径比较会把「私有」误判成「共享」
+        return logDirectoryPrivate;
+    }
+    
     private static File getConfigDirectoryFile() {
         File configDir = new File(MAIN_DIRECTORY_FILE, "config");
         if (configDir.exists()) {
@@ -476,6 +617,15 @@ public class FileUtil {
     
     public static boolean setDefaultConfigV2File(String json) {
         return write2File(json, new File(MAIN_DIRECTORY_FILE, "config_v2.json"));
+    }
+
+    /** 全局配置覆盖层：只保存全局配置页改过的字段，与各账号 config_v2.json 互不整份覆盖。 */
+    public static File getGlobalConfigV2File() {
+        return new File(MAIN_DIRECTORY_FILE, "global_config_v2.json");
+    }
+
+    public static boolean setGlobalConfigV2File(String json) {
+        return write2File(json, getGlobalConfigV2File());
     }
     
     public static File getConfigV2File(String userId) {
@@ -513,12 +663,195 @@ public class FileUtil {
         if (privateDirectoryFile != null || context == null) {
             return;
         }
+        initSharedStorage(context);
         File dir = new File(context.getFilesDir(), CONFIG_DIRECTORY_NAME);
         if (!dir.isDirectory() && !dir.mkdirs()) {
             Log.error("私有目录创建失败：" + dir);
             return;
         }
         privateDirectoryFile = dir;
+    }
+
+    /** 共享目录是否可用（false=已降级到宿主私有目录，模块界面读不到宿主侧新数据） */
+    public static boolean isSharedStorageUsable() {
+        return sharedStorageUsable;
+    }
+
+    /**
+     * 探测共享目录可读写性，不可用时降级到宿主私有目录。
+     *
+     * <p>Android 17 上宿主进程拿不到「所有文件访问」时，{@code Android/media/<宿主>/sesame-F}
+     * 会被 MediaProvider 判为不可访问：能建出 0 字节占位文件，但读写既有文件全部抛
+     * {@code FileNotFoundException}（日志里表现为 config_common.json 没有读取权限）。
+     * 这里用「建目录 → 写探针 → 回读 → 删除」做一次真实探测：
+     * 失败就依次改用宿主的外部私有目录、内部私有目录，保证任务与日志至少能落盘。
+     */
+    public static void initSharedStorage(Context context) {
+        if (sharedStorageChecked) {
+            return;
+        }
+        synchronized (FileUtil.class) {
+            if (sharedStorageChecked) {
+                return;
+            }
+            sharedStorageChecked = true;
+            // 始终探测「真正的共享目录」：本进程可能已经因为上次降级而用着私有目录。
+            // 日志目录在类初始化时已经探测过一次，这里直接复用结论，避免开机时重复写盘
+            File shared = getMainDirectoryFile();
+            Boolean known = hostSharedLogWritable;
+            String reason = known == null
+                    ? probeWritable(shared)
+                    : (known ? null : "共享目录不可写");
+            hostSharedLogWritable = reason == null;
+            if (reason == null) {
+                // 共享目录恢复可用：清掉降级标记；本进程若是从标记的私有目录起步，这里切回去
+                deleteFallbackMarker();
+                if (!shared.equals(MAIN_DIRECTORY_FILE)) {
+                    useDirectory(shared);
+                    sharedStorageUsable = true;
+                    Log.record("共享目录已恢复，切回：" + shared);
+                }
+                return;
+            }
+            Log.error("共享目录不可读写：" + shared + "（" + reason + "）");
+
+            // 部分 ROM 的 Environment 路径带不可见字符，先用 Context 推出规范路径再试一次
+            File canonical = canonicalSharedDirectory(context);
+            if (canonical != null && !canonical.equals(shared) && probeWritable(canonical) == null) {
+                hostSharedLogWritable = true;
+                useDirectory(canonical);
+                sharedStorageUsable = true;
+                Log.record("共享目录已改用规范路径：" + canonical);
+                return;
+            }
+
+            File fallback = null;
+            try {
+                File ext = context == null ? null : context.getExternalFilesDir(null);
+                if (ext != null) {
+                    File candidate = new File(ext, CONFIG_DIRECTORY_NAME);
+                    if (probeWritable(candidate) == null) {
+                        fallback = candidate;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            if (fallback == null) {
+                try {
+                    File inner = context == null ? null : new File(context.getFilesDir(), CONFIG_DIRECTORY_NAME);
+                    if (inner != null && probeWritable(inner) == null) {
+                        fallback = inner;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            if (fallback == null) {
+                Log.error("私有目录也不可写，配置与日志将无法保存");
+                return;
+            }
+            hostSharedLogWritable = false;
+            useDirectory(fallback);
+            sharedStorageUsable = false;
+            writeFallbackMarker(fallback);
+            Log.record("已切换到宿主私有目录：" + fallback + "（共享目录不可用，模块界面将读不到宿主侧新数据）");
+        }
+    }
+
+    private static void useDirectory(File dir) {
+        MAIN_DIRECTORY_FILE = dir;
+        CONFIG_DIRECTORY_FILE = getConfigDirectoryFile();
+        LOG_DIRECTORY_FILE = getLogDirectoryFile();
+    }
+
+    /** 由 Context 的外部目录反推 /storage/emulated/0/Android，再拼出规范的共享目录 */
+    private static File canonicalSharedDirectory(Context context) {
+        try {
+            File ext = context == null ? null : context.getExternalFilesDir(null);
+            // …/Android/data/<包名>/files → …/Android/data → …/Android
+            File android = ext == null ? null : ext.getParentFile() == null ? null
+                    : ext.getParentFile().getParentFile() == null ? null
+                    : ext.getParentFile().getParentFile().getParentFile();
+            if (android == null) {
+                return null;
+            }
+            return new File(new File(new File(android, "media"), ClassUtil.PACKAGE_NAME), CONFIG_DIRECTORY_NAME);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** 降级标记：记录私有目录绝对路径，供下次启动在 Log 初始化前直接采用 */
+    private static File getFallbackMarkerFile() {
+        try {
+            int userId = android.os.Process.myUid() / 100000;
+            File dir = new File("/data/user/" + userId + "/" + ClassUtil.PACKAGE_NAME + "/files/" + CONFIG_DIRECTORY_NAME);
+            return new File(dir, "storage_fallback.txt");
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static void writeFallbackMarker(File dir) {
+        try {
+            File marker = getFallbackMarkerFile();
+            if (marker != null) {
+                write2File(dir.getAbsolutePath(), marker);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void deleteFallbackMarker() {
+        try {
+            File marker = getFallbackMarkerFile();
+            if (marker != null && marker.exists()) {
+                marker.delete();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 启动时确定主目录：有降级标记且目录可用就直接用私有目录，否则用共享目录 */
+    private static File resolveMainDirectory() {
+        try {
+            File marker = getFallbackMarkerFile();
+            if (marker != null && marker.exists()) {
+                String path = readFromFile(marker).trim();
+                if (!path.isEmpty()) {
+                    File dir = new File(path);
+                    if (dir.isDirectory() || dir.mkdirs()) {
+                        return dir;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return getMainDirectoryFile();
+    }
+
+    /** 返回 null 表示可读写，否则返回失败原因 */
+    private static String probeWritable(File dir) {
+        try {
+            if (!dir.isDirectory() && !dir.mkdirs() && !dir.isDirectory()) {
+                return "无法创建目录";
+            }
+            File probe = new File(dir, ".write_probe");
+            probe.delete();
+            if (!probe.createNewFile()) {
+                return "无法创建文件";
+            }
+            if (!write2File("ok", probe)) {
+                return "无法写入";
+            }
+            String back = readFromFile(probe);
+            probe.delete();
+            if (!"ok".equals(back.trim())) {
+                return "回读失败";
+            }
+            return null;
+        } catch (Throwable t) {
+            return t.getClass().getSimpleName() + ":" + t.getMessage();
+        }
     }
 
     /** 本地 HTTP 鉴权令牌：首次启动随机生成，之后复用（硬编码会随 APK 分发泄漏） */
@@ -570,6 +903,11 @@ public class FileUtil {
     
     public static File getGameCenterMallItemMap(String userId) {
         return getFile(getUserDataDirectoryFile(userId), "gameCenterMallItem.json");
+    }
+
+    /** 健康岛红包碎片兑换：自动抓取到的可兑换礼品 ID/名称（按账号保存） */
+    public static File getHealthIslandGiftMap(String userId) {
+        return getFile(getUserDataDirectoryFile(userId), "healthIslandGift.json");
     }
     
     public static File getFarmOrnamentsIdMapFile(String userId) {
@@ -642,6 +980,19 @@ public class FileUtil {
      */
     public static File getStatisticsFile(String userId) {
         return getFile(getUserDataDirectoryFile(userId), "statistics.json");
+    }
+
+    /**
+     * 账号维度的按日统计历史（首页趋势图用）；与 statistics.json 同目录。
+     * <p>纯增量文件：不存在时由写入方创建，读取方不建文件。
+     */
+    public static File getDailyStatsFile(String userId) {
+        return getFile(getUserDataDirectoryFile(userId), "daily_stats_history.json");
+    }
+
+    /** 会员积分按日流水与当前余额（参考版格式，供主题首页积分指标读取） */
+    public static File getMemberPointStatsFile(String userId) {
+        return getFile(getUserDataDirectoryFile(userId), "member_point_daily_statistics.json");
     }
 
     /** 未按账号分目录的旧统计文件：只作一次性迁移的来源，迁完不再使用 */
@@ -920,7 +1271,7 @@ public class FileUtil {
      */
     public static List<File> getLogFiles(String prefix) {
         List<File> result = new ArrayList<>();
-        File[] files = LOG_DIRECTORY_FILE.listFiles();
+        File[] files = RuntimeLogs.list(LOG_DIRECTORY_FILE);
         if (files == null) {
             return result;
         }
@@ -931,7 +1282,7 @@ public class FileUtil {
                 result.add(file);
             }
         }
-        result.sort(Comparator.comparing(File::getName));
+        result.sort(Comparator.comparing(f -> RuntimeLogs.chronological(f.getName())));
         return result;
     }
 
@@ -941,7 +1292,7 @@ public class FileUtil {
         return files.isEmpty() ? null : files.get(files.size() - 1);
     }
     public static void clearLog() {
-        File[] files = LOG_DIRECTORY_FILE.listFiles();
+        File[] files = RuntimeLogs.list(LOG_DIRECTORY_FILE);
         if (files == null) {
             return;
         }
@@ -967,7 +1318,7 @@ public class FileUtil {
             }
             // 分段名 forest.20261208-201012.345.log / 旧名 forest.2026-12-08.log：
             // 日期在第一个点之后。此前误把前缀当日期解析，导致所有非当天日志被直接删除
-            Date fileDate = parseLogFileDate(file.getName());
+            Date fileDate = parseLogFileDate(RuntimeLogs.chronological(file.getName()));
             if (fileDate == null || fileDate.getTime() >= cutoffMillis) {
                 // 解析不出日期的一律不删，避免误删同目录的其它文件
                 continue;
@@ -1043,6 +1394,72 @@ public class FileUtil {
         return result.toString();
     }
     
+    /** 读取输入流全部字节（替代各模块重复手写的 readAll(InputStream)）。 */
+    public static byte[] readAllBytes(InputStream in) throws IOException {
+        return readAllBytes(in, Integer.MAX_VALUE);
+    }
+
+    /** 读取输入流全部字节，超过 maxBytes 时抛异常以防超大响应撑爆内存。 */
+    public static byte[] readAllBytes(InputStream in, int maxBytes) throws IOException {
+        if (in == null) {
+            return new byte[0];
+        }
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        int len;
+        while ((len = in.read(buf)) != -1) {
+            if (len > maxBytes - out.size()) {
+                throw new IOException("输入流超过大小上限 " + maxBytes + " 字节");
+            }
+            out.write(buf, 0, len);
+        }
+        return out.toByteArray();
+    }
+
+    /** 写入原始字节（备份/还原 zip 内文件用），写入策略与 write2File 一致：先写临时文件再原子替换 */
+    public static boolean write2FileBytes(byte[] data, File f) {
+        if (data == null || f == null) {
+            return false;
+        }
+        if (f.exists() && !f.canWrite()) {
+            return false;
+        }
+        if (f.isDirectory()) {
+            f.delete();
+        }
+        File parent = f.getParentFile();
+        if (parent != null) {
+            parent.mkdirs();
+        }
+        File tmpFile = new File(parent, f.getName() + ".tmp"
+                + android.os.Process.myPid() + "-" + Thread.currentThread().getId() + "-" + System.nanoTime());
+        boolean written = false;
+        boolean success = false;
+        try (FileOutputStream out = new FileOutputStream(tmpFile)) {
+            out.write(data);
+            out.flush();
+            written = true;
+        } catch (Throwable t) {
+            Log.printStackTrace(TAG, t);
+        }
+        if (written) {
+            success = tmpFile.renameTo(f);
+            if (!success) {
+                try {
+                    java.nio.file.Files.move(tmpFile.toPath(), f.toPath(),
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    success = true;
+                } catch (Throwable t) {
+                    Log.printStackTrace(TAG, t);
+                }
+            }
+        }
+        if (!success && tmpFile.exists()) {
+            tmpFile.delete();
+        }
+        return success;
+    }
+
     public static boolean write2File(String s, File f) {
         // 只对"已存在"的文件做可写性检查：File.canWrite() 对不存在的路径恒为 false
         // （access() 返回 ENOENT），无条件检查会让所有新文件都写不出来并误报没有写入权限。
@@ -1266,7 +1683,7 @@ public class FileUtil {
      */
     public static void clearLog(String logName) {
         try {
-            File[] files = LOG_DIRECTORY_FILE.listFiles();
+            File[] files = RuntimeLogs.list(LOG_DIRECTORY_FILE);
             if (files == null) {
                 return;
             }

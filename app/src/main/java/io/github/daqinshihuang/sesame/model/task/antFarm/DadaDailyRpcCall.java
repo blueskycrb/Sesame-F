@@ -1,6 +1,5 @@
 package io.github.daqinshihuang.sesame.model.task.antFarm;
 
-import io.github.daqinshihuang.sesame.hook.ApplicationHook;
 import io.github.daqinshihuang.sesame.util.StringUtil;
 
 /**
@@ -10,13 +9,13 @@ import io.github.daqinshihuang.sesame.util.StringUtil;
 public class DadaDailyRpcCall {
     
     public static String home(String activityId) {
-        return ApplicationHook.requestString("com.alipay.reading.game.dadaDaily.home",
-                "[{\"activityId\":" + activityId + ",\"dadaVersion\":\"1.3.0\",\"version\":1}]");
+        return AntFarmRpcCall.call("com.alipay.reading.game.dadaDaily.home",
+                "[{\"activityId\":" + activityId + ",\"dadaVersion\":\"1.3.0\",\"version\":1}]", activityId);
     }
     
     public static String submit(String activityId, String answer, Long questionId) {
-        return ApplicationHook.requestString("com.alipay.reading.game.dadaDaily.submit",
+        return AntFarmRpcCall.call("com.alipay.reading.game.dadaDaily.submit",
                 "[{\"activityId\":" + activityId + ",\"answer\":\"" + StringUtil.escapeJson(answer) + "\",\"dadaVersion\":\"1.3.0\"," +
-                "\"questionId\":" + questionId + ",\"version\":1}]");
+                "\"questionId\":" + questionId + ",\"version\":1}]", activityId + "|" + questionId);
     }
 }

@@ -211,6 +211,9 @@ public class WhackMole {
             List<Long> allMoleIds = new ArrayList<>();
             List<Long> bubbleMoleIds = new ArrayList<>();
             for (int i = 0; i < moleInfoArray.length(); i++) {
+                if (ForestRequestGate.isStopped()) {
+                    break;
+                }
                 JSONObject mole = moleInfoArray.getJSONObject(i);
                 long moleId = mole.getLong("id");
                 allMoleIds.add(moleId);
@@ -224,6 +227,9 @@ public class WhackMole {
             int hitEnergy = 0;
             Random random = new Random();
             for (Long moleId : bubbleMoleIds) {
+                if (ForestRequestGate.isStopped()) {
+                    break;
+                }
                 try {
                     String whackRespStr = AntForestRpcCall.oldwhackMole(moleId, token, SOURCE);
                     JSONObject whackResp = new JSONObject(whackRespStr);
@@ -233,7 +239,7 @@ public class WhackMole {
                         hitEnergy += energy;
                         Log.forest("森林能量⚡️[兼容打地鼠:" + moleId + "+" + energy + "g]");
                         if (hitCount < bubbleMoleIds.size()) {
-                            Thread.sleep(100 + random.nextInt(201)); // 100-300ms 随机延迟
+                            ForestRequestGate.pause(100 + random.nextInt(201)); // 100-300ms 随机延迟
                         }
                     }
                 } catch (Throwable t) {
@@ -244,6 +250,9 @@ public class WhackMole {
             // 3. 计算剩余 ID 并结算 (使用 oldsettlementWhackMole)
             List<String> remainingIds = new ArrayList<>();
             for (Long moleId : allMoleIds) {
+                if (ForestRequestGate.isStopped()) {
+                    break;
+                }
                 if (!bubbleMoleIds.contains(moleId)) {
                     remainingIds.add(String.valueOf(moleId));
                     if (remainingIds.size() >= moleCount) {
@@ -256,7 +265,7 @@ public class WhackMole {
             long elapsedTime = System.currentTimeMillis() - startTs;
             long sleepTime = Math.max(0L, 6000L - elapsedTime - 200L);
             if (sleepTime > 0) {
-                Thread.sleep(sleepTime);
+                ForestRequestGate.pause(sleepTime);
             }
             
             // 执行结算
@@ -290,6 +299,9 @@ public class WhackMole {
         int playedRounds = 0;
         int hitTotal = 0;
         for (int roundNum = 1; roundNum <= totalGames; roundNum++) {
+            if (ForestRequestGate.isStopped()) {
+                break;
+            }
             GameSession session = startSingleRound(roundNum);
             if (session == null) {
                 // 开不了下一局（次数用尽/接口失败）：剩余轮次不再尝试
@@ -297,14 +309,12 @@ public class WhackMole {
             }
             List<Long> hitIds = whackRound(session);
             hitTotal += hitIds.size();
-            try {
-                // 结算要等本局时长走完：提前提交服务端会认为游戏未结束
-                long sleepTime = session.getSettlesAt() - System.currentTimeMillis();
-                if (sleepTime > 0) {
-                    Thread.sleep(sleepTime);
-                }
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
+            // 结算要等本局时长走完：提前提交服务端会认为游戏未结束
+            long sleepTime = session.getSettlesAt() - System.currentTimeMillis();
+            if (sleepTime > 0) {
+                ForestRequestGate.pause(sleepTime);
+            }
+            if (ForestRequestGate.isStopped()) {
                 break;
             }
             int roundEnergy = settleStandardRound(session);
@@ -368,6 +378,9 @@ public class WhackMole {
             Set<Long> bubbleIds = new HashSet<>();
             List<Long> settleIds = new ArrayList<>();
             for (int i = 0; i < moleInfo.length(); i++) {
+                if (ForestRequestGate.isStopped()) {
+                    break;
+                }
                 JSONObject mole = moleInfo.optJSONObject(i);
                 if (mole == null) {
                     continue;
@@ -405,12 +418,15 @@ public class WhackMole {
         long settlesAt = session.getSettlesAt();
         int attempts = 0;
         for (int i = 0; i < moleIds.size() && !bubbleIds.isEmpty(); i++) {
+            if (ForestRequestGate.isStopped()) {
+                break;
+            }
             // 按出现时点对齐：在地鼠出现前发送会被服务端判为无效击打
             long appearsAt = session.getStartedAt() + i * session.getIntervalMs();
             if (appearsAt >= settlesAt) {
                 break;
             }
-            TimeUtil.sleep(Math.max(0L, appearsAt - System.currentTimeMillis()));
+            ForestRequestGate.pause(Math.max(0L, appearsAt - System.currentTimeMillis()));
             if (System.currentTimeMillis() >= settlesAt) {
                 break;
             }
@@ -461,6 +477,9 @@ public class WhackMole {
         try {
             List<String> ids = new ArrayList<>(settleIds.size());
             for (Long id : settleIds) {
+                if (ForestRequestGate.isStopped()) {
+                    break;
+                }
                 ids.add(String.valueOf(id));
             }
             String respStr = AntForestRpcCall.settlementWhackMole(session.getToken(), ids, SOURCE);

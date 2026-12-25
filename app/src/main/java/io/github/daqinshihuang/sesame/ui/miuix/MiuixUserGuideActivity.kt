@@ -6,6 +6,7 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -15,17 +16,23 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import io.github.daqinshihuang.sesame.ui.settings.GuideExtensionPolicy
 import io.github.daqinshihuang.sesame.util.Log
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import top.yukonga.miuix.kmp.basic.Scaffold
+import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.basic.TextField
 import top.yukonga.miuix.kmp.theme.MiuixTheme
@@ -46,6 +53,11 @@ private fun UserGuideScreen(activity: MiuixUserGuideActivity) {
     // 文档 HTML 是否已加载完成；完成前收到的搜索请求缓存起来，加载完再应用。
     var pageReady by remember { mutableStateOf(false) }
     var pendingQuery by remember { mutableStateOf<String?>(null) }
+    // 内置说明 72 KB：读取、解析与整页 HTML 拼接都放到后台线程，组合期只等结果、不阻塞主线程
+    var guideHtml by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(Unit) {
+        guideHtml = withContext(Dispatchers.IO) { buildGuideHtml(activity) }
+    }
 
     Scaffold(
         topBar = { LogTopBar(title = "使用说明", onBack = { activity.finish() }) },
@@ -98,39 +110,52 @@ private fun UserGuideScreen(activity: MiuixUserGuideActivity) {
                 TextButton(text = "收起全部", onClick = { evaluate(webView, pageReady, "collapseAll()") })
             }
 
-            // 文档内容
-            AndroidView(
-                factory = { context ->
-                    WebView(context).apply {
-                        settings.javaScriptEnabled = true
-                        settings.defaultTextEncodingName = "utf-8"
-                        settings.cacheMode = WebSettings.LOAD_NO_CACHE
-                        setBackgroundColor(Color.parseColor("#F4F4F4"))
-                        webViewClient = object : WebViewClient() {
-                            override fun onPageFinished(view: WebView, url: String) {
-                                pageReady = true
-                                pendingQuery?.let {
-                                    pendingQuery = null
-                                    evaluate(webView, true, "render(${JSONObject.quote(it)})")
+            // 文档内容：HTML 就绪前显示占位，避免在组合期同步读资产、解析整份说明
+            val html = guideHtml
+            if (html == null) {
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = GuideExtensionPolicy.loadingText(),
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                    )
+                }
+            } else {
+                AndroidView(
+                    factory = { context ->
+                        WebView(context).apply {
+                            settings.javaScriptEnabled = true
+                            settings.defaultTextEncodingName = "utf-8"
+                            settings.cacheMode = WebSettings.LOAD_NO_CACHE
+                            setBackgroundColor(Color.parseColor("#F4F4F4"))
+                            webViewClient = object : WebViewClient() {
+                                override fun onPageFinished(view: WebView, url: String) {
+                                    pageReady = true
+                                    pendingQuery?.let {
+                                        pendingQuery = null
+                                        evaluate(webView, true, "render(${JSONObject.quote(it)})")
+                                    }
                                 }
                             }
-                        }
-                        val markdown = readGuideAsset(activity)
-                        val data = parseMarkdown(markdown)
-                        loadDataWithBaseURL(null, buildHtml(data), "text/html", "UTF-8", null)
-                    }.also { webView = it }
-                },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-            )
+                            loadDataWithBaseURL(null, html, "text/html", "UTF-8", null)
+                        }.also { webView = it }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                )
+            }
         }
     }
 }
 
 private fun applyQuery(webView: WebView?, ready: Boolean, query: String, cache: (String?) -> Unit) {
-    if (webView == null) return
-    if (!ready) {
+    // WebView 还没创建（说明仍在后台加载）或页面未就绪时都先缓存，等 onPageFinished 后统一应用
+    if (webView == null || !ready) {
         cache(query)
         return
     }
@@ -149,8 +174,14 @@ private fun readGuideAsset(activity: MiuixUserGuideActivity): String {
         activity.assets.open(GUIDE_ASSET_NAME).bufferedReader(Charsets.UTF_8).use { it.readText() }
     } catch (t: Throwable) {
         Log.printStackTrace("UserGuide", t)
-        "一、使用说明\n（一）加载失败\n1. 原因\n（1）未找到使用说明文件，请确认安装包完整。"
+        GuideExtensionPolicy.fallbackMarkdown()
     }
+}
+
+/** 后台线程调用：读取内置说明、解析结构并生成整页 HTML。 */
+private fun buildGuideHtml(activity: MiuixUserGuideActivity): String {
+    val markdown = readGuideAsset(activity)
+    return buildHtml(parseMarkdown(markdown))
 }
 
 /**

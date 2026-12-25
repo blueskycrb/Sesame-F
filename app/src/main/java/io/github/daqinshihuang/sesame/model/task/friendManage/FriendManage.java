@@ -36,6 +36,7 @@ import androidx.core.content.ContextCompat;
 import io.github.daqinshihuang.sesame.data.ModelFields;
 import io.github.daqinshihuang.sesame.data.ModelGroup;
 import io.github.daqinshihuang.sesame.data.modelFieldExt.BooleanModelField;
+import io.github.daqinshihuang.sesame.data.modelFieldExt.IntegerModelField;
 import io.github.daqinshihuang.sesame.data.modelFieldExt.SelectModelField;
 import io.github.daqinshihuang.sesame.data.task.ModelTask;
 import io.github.daqinshihuang.sesame.entity.AlipayUser;
@@ -75,6 +76,9 @@ public class FriendManage extends ModelTask {
     private static final String ACTION_RESULT = "io.github.daqinshihuang.sesame.friendManageResult";
 
     private BooleanModelField delSingleDeleted;
+    /** 好友检测宽限期(天)：本地首次记录到的好友满 N 天才纳入检测，0 表示不限制。 */
+    private IntegerModelField detectGraceDays;
+    private static final long DAY_MS = 24L * 60 * 60 * 1000;
     /** 单删好友列表（用户勾选的 userId 集合），run() 中读取以决定实际删除范围。 */
     private SelectModelField singleDeletedList;
 
@@ -99,6 +103,9 @@ public class FriendManage extends ModelTask {
                 }));
         modelFields.addField(singleDeletedList);
         modelFields.addField(delSingleDeleted = new BooleanModelField("delSingleDeleted", "删除单删好友", false));
+        modelFields.addField(detectGraceDays = new IntegerModelField("detectGraceDays", "好友检测宽限期(天)", 0, 0, 365)
+                .setDescription("0 表示立即检测；设为 N 天后，本地首次记录到的好友需满 N 天才纳入检测，"
+                        + "避免刚加的好友因关系状态未同步被误判为单向好友"));
         return modelFields;
     }
 
@@ -109,18 +116,65 @@ public class FriendManage extends ModelTask {
 
     @Override
     public void run() {
-        // ---------- 1. 读本地好友列表 + friendStatus（每轮都读） ----------
+        // 每轮重置统一节拍与守卫，并校验业务日预算
+        FriendManageRequestGate.beginRound();
+        // ---------- 0. 读本地好友列表 + friendStatus（每轮都读） ----------
         // 删除决策每轮都做：用户在配置页勾选后，下一轮（或手动触发）就能立即删除，
         // 不必等到第二天。探测日志则每日只写一次，避免刷屏。
         UserIdMap.initUser(UserIdMap.getCurrentUid());
         List<UserEntity> allFriends = new ArrayList<>(UserIdMap.getUserEntityCollection());
 
+        // ---------- 0.5 检测宽限期 ----------
+        // friendStatus 来自支付宝本地社交缓存，刚加的好友短期内可能还没同步成双向，
+        // 立即检测会把它筛进「待删名单」。按好友首次被记录到的日期算宽限期，
+        // 满 N 天后才纳入检测；首次启用时把现有好友视为老好友，避免整体冻结。
+        int graceDays = detectGraceDays == null || detectGraceDays.getValue() == null ? 0 : detectGraceDays.getValue();
+        Set<String> inGrace = new java.util.HashSet<>();
+        if (graceDays > 0) {
+            try {
+                org.json.JSONObject seen = loadDetectSeen();
+                long todayDay = System.currentTimeMillis() / DAY_MS;
+                boolean firstRun = seen.length() == 0;
+                java.util.Iterator<String> keys = seen.keys();
+                java.util.HashSet<String> knownIds = new java.util.HashSet<>();
+                while (keys.hasNext()) {
+                    knownIds.add(keys.next());
+                }
+                java.util.HashSet<String> currentIds = new java.util.HashSet<>();
+                for (UserEntity ue : allFriends) {
+                    String id = ue.getUserId();
+                    if (StringUtil.isEmpty(id)) {
+                        continue;
+                    }
+                    currentIds.add(id);
+                    if (!knownIds.contains(id)) {
+                        seen.put(id, firstRun ? todayDay - graceDays : todayDay);
+                    }
+                    long firstDay = seen.optLong(id, todayDay);
+                    if (todayDay - firstDay < graceDays) {
+                        inGrace.add(id);
+                    }
+                }
+                for (String id : knownIds) {
+                    if (!currentIds.contains(id)) {
+                        seen.remove(id);
+                    }
+                }
+                saveDetectSeen(seen);
+            } catch (Throwable t) {
+                Log.i("FriendManage 宽限期计算失败，本轮按无宽限期处理");
+            }
+        }
+
         List<UserEntity> singleDeletedList = new ArrayList<>();
         int validCount = 0;
+        int graceCount = 0;
         for (UserEntity ue : allFriends) {
             Integer fs = ue.getFriendStatus();
             if (fs != null && fs == 1) {
                 validCount++;
+            } else if (ue.getUserId() != null && inGrace.contains(ue.getUserId())) {
+                graceCount++;
             } else {
                 singleDeletedList.add(ue);
             }
@@ -131,7 +185,8 @@ public class FriendManage extends ModelTask {
         if (!probeLogged) {
             Status.flagToday("FriendManage::dailyProbeDone");
             Log.record("好友管理👋单向好友检测: 本地[" + allFriends.size()
-                    + "]#双向[" + validCount + "]#单向[" + singleDeletedList.size() + "]");
+                    + "]#双向[" + validCount + "]#单向[" + singleDeletedList.size() + "]"
+                    + (graceCount > 0 ? "#宽限期内[" + graceCount + "]" : ""));
             String probeHeader = timePrefix() + "🔎 单向好友检测: 本地" + allFriends.size()
                     + "人#双向" + validCount + "#单向" + singleDeletedList.size() + "\n";
             FileUtil.append2File(probeHeader, DELETE_LOG_FILE);
@@ -270,6 +325,29 @@ public class FriendManage extends ModelTask {
         Status.setIntFlagToday("FriendManage::delSingleDeleted", todayCount + 1);
     }
 
+    /** 宽限期基准文件：按账号记录每个好友首次出现的日期(天)。 */
+    private static File detectSeenFile() {
+        String uid = UserIdMap.getCurrentUid();
+        return new File(FileUtil.MAIN_DIRECTORY_FILE,
+                "friendDetectSeen_" + (StringUtil.isEmpty(uid) ? "default" : uid) + ".json");
+    }
+
+    private static org.json.JSONObject loadDetectSeen() {
+        try {
+            String content = FileUtil.readFromFile(detectSeenFile());
+            return StringUtil.isEmpty(content) ? new org.json.JSONObject() : new org.json.JSONObject(content);
+        } catch (Throwable t) {
+            Log.i("FriendManage 读取宽限期记录失败");
+            return new org.json.JSONObject();
+        }
+    }
+
+    private static void saveDetectSeen(org.json.JSONObject seen) {
+        if (!FileUtil.write2File(seen.toString(), detectSeenFile())) {
+            Log.i("FriendManage 保存宽限期记录失败");
+        }
+    }
+
     private static String timePrefix() {
         // 好友记录长期累积,必须带日期;同时带毫秒以满足 LogScreen 正则
         return new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.getDefault()).format(new Date());
@@ -280,9 +358,17 @@ public class FriendManage extends ModelTask {
         int successCount = 0;
         int failCount = 0;
         for (UserEntity ue : toDelete) {
+            if (FriendManageRequestGate.isStopped()) {
+                Log.record(TAG + "：本轮已熔断，停止继续删除（已处理 " + (successCount + failCount) + "/" + toDelete.size() + "）");
+                break;
+            }
             try {
                 String account = ue.getAccount() != null ? ue.getAccount() : "";
                 String res = FriendManageRpcCall.handleFriendship(ue.getUserId(), account);
+                if (res == null || res.isEmpty()) {
+                    Log.record(TAG + "：删除请求被闸门拒绝或空响应，停止本轮");
+                    break;
+                }
                 JSONObject jo = new JSONObject(res);
                 String time = timePrefix();
 
@@ -324,7 +410,7 @@ public class FriendManage extends ModelTask {
                             + " | userId=" + ue.getUserId() + " | err=" + err + " | msg=" + msg + " | 自动\n", DELETE_LOG_FILE);
                     Log.record(TAG + ".删除单向好友失败[" + ue.getShowName() + "]#" + err + " " + msg);
                 }
-                Thread.sleep(500 + (long) (Math.random() * 500));
+                FriendManageRequestGate.pause(500 + (long) (Math.random() * 500));
             } catch (Throwable t) {
                 failCount++;
                 Log.printStackTrace(TAG + ".doDelete." + ue.getShowName(), t);

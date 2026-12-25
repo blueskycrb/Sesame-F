@@ -19,7 +19,36 @@ import org.json.JSONObject;
 public class AntInsurance {
     private static final String TAG = "AntInsurance";
 
+    /**
+     * 蚂蚁保障请求闸门：独立于会员主轮，共享每日预算；
+     * 节拍 500ms + 0~350ms 抖动，单轮 60 次、12 轮、单 key 3 次。
+     * 底层仍走 {@link ThrottleRetry}（限流 1009 的退避与全局 suspend 保留）。
+     */
+    private static final MemberRequestGate GATE = new MemberRequestGate("insurance",
+            new MemberActionPacer(60, 500L, 350L, 3), new MemberLoopGuard(60, 12, 3, 3, 3),
+            BaseAntMember::consumeBudget);
+
+    /** 统一请求封装：预算 / 尝试上限 → ThrottleRetry 退避调用 → 结果登记 → 节拍等待。 */
+    private static JSONObject call(String category, String key, int maxAttempts,
+                                   ThrottleRetry.RawCall raw) {
+        if (GATE.isStopped() || !GATE.tryRequest(key, maxAttempts)
+                || !GATE.consumeBudget(category)) {
+            return null;
+        }
+        JSONObject jo = null;
+        try {
+            jo = ThrottleRetry.call(TAG + " " + key, raw);
+        } catch (Throwable t) {
+            Log.i(TAG, key + " err:");
+            Log.printStackTrace(TAG, t);
+        }
+        GATE.record(jo);
+        GATE.sleep();
+        return jo;
+    }
+
     public static void executeTask(Set<String> set) {
+        GATE.beginRound();
         if (set.contains("beanSignIn")) {
             beanSignIn();
         }
@@ -37,15 +66,25 @@ public class AntInsurance {
 
     private static void gainSumInsured() {
         try {
-            JSONObject jSONObject = new JSONObject(AntInsuranceRpcCall.queryMultiSceneWaitToGainList());
-            if (MessageUtil.checkSuccess(TAG, jSONObject).booleanValue()) {
-                JSONObject jSONObject2 = jSONObject.getJSONObject("data");
-                Iterator<String> itKeys = jSONObject2.keys();
+            JSONObject jSONObject = call(MemberActionBudget.CAT_INSURANCE_QUERY, "gainList", 2,
+                    AntInsuranceRpcCall::queryMultiSceneWaitToGainList);
+            if (jSONObject != null && MessageUtil.checkSuccess(TAG, jSONObject).booleanValue()) {
+                JSONObject data = jSONObject.optJSONObject("data");
+                if (data == null) {
+                    return;
+                }
+                Iterator<String> itKeys = data.keys();
                 while (itKeys.hasNext()) {
-                    Object obj = jSONObject2.get(itKeys.next());
+                    if (GATE.isStopped()) {
+                        break;
+                    }
+                    Object obj = data.get(itKeys.next());
                     if (obj instanceof JSONArray) {
                         JSONArray jSONArray = (JSONArray) obj;
                         for (int i = 0; i < jSONArray.length(); i++) {
+                            if (GATE.isStopped()) {
+                                break;
+                            }
                             gainMyAndFamilySumInsured(jSONArray.getJSONObject(i));
                         }
                     } else if (obj instanceof JSONObject) {
@@ -69,10 +108,13 @@ public class AntInsurance {
         }
         try {
             jSONObject.put("entrance", "jkj_zhima_dairy66");
-            JSONObject jSONObject2 = ThrottleRetry.call(TAG + " gainMyAndFamilySumInsured",
+            JSONObject jSONObject2 = call(MemberActionBudget.CAT_INSURANCE_ACTION, "gain", 30,
                     () -> AntInsuranceRpcCall.gainMyAndFamilySumInsured(jSONObject));
             if (jSONObject2 != null && MessageUtil.checkSuccess(TAG, jSONObject2).booleanValue()) {
-                Log.other("蚂蚁保障🛡️领取保障金#获得[" + jSONObject2.getJSONObject("data").getJSONObject("gainSumInsuredDTO").optString("gainSumInsuredYuan") + "元保额]");
+                JSONObject data = jSONObject2.optJSONObject("data");
+                JSONObject gain = data == null ? null : data.optJSONObject("gainSumInsuredDTO");
+                Log.other("蚂蚁保障🛡️领取保障金#获得["
+                        + (gain == null ? "" : gain.optString("gainSumInsuredYuan")) + "元保额]");
             }
         } catch (Throwable th) {
             String str = TAG;
@@ -86,17 +128,26 @@ public class AntInsurance {
             return;
         }
         try {
-            JSONObject jSONObject = new JSONObject(AntInsuranceRpcCall.queryAvailableNum());
+            JSONObject jSONObject = call(MemberActionBudget.CAT_INSURANCE_QUERY, "lotteryNum", 2,
+                    AntInsuranceRpcCall::queryAvailableNum);
             String str = TAG;
-            if (MessageUtil.checkSuccess(str, jSONObject).booleanValue()) {
-                if (jSONObject.getJSONObject("result").getInt("num") == 3) {
-                    JSONObject jSONObject2 = new JSONObject(AntInsuranceRpcCall.lotteryDraw());
-                    if (!MessageUtil.checkSuccess(str, jSONObject2).booleanValue()) {
+            if (jSONObject != null && MessageUtil.checkSuccess(str, jSONObject).booleanValue()) {
+                JSONObject result = jSONObject.optJSONObject("result");
+                if (result != null && result.optInt("num", 0) == 3) {
+                    JSONObject jSONObject2 = call(MemberActionBudget.CAT_INSURANCE_ACTION,
+                            "lotteryDraw", 1, AntInsuranceRpcCall::lotteryDraw);
+                    if (jSONObject2 == null || !MessageUtil.checkSuccess(str, jSONObject2).booleanValue()) {
                         return;
                     }
-                    JSONArray jSONArray = jSONObject2.getJSONArray("result");
-                    for (int i = 0; i < jSONArray.length(); i++) {
-                        Log.other("蚂蚁保障🛡️天天领取保障福利#获得[" + jSONArray.getJSONObject(i).getString("prizeName") + "]");
+                    JSONArray jSONArray = jSONObject2.optJSONArray("result");
+                    if (jSONArray != null) {
+                        for (int i = 0; i < jSONArray.length(); i++) {
+                            JSONObject prize = jSONArray.optJSONObject(i);
+                            if (prize != null) {
+                                Log.other("蚂蚁保障🛡️天天领取保障福利#获得["
+                                        + prize.optString("prizeName") + "]");
+                            }
+                        }
                     }
                 }
                 Status.flagToday("insurance::lotteryDraw");
@@ -110,12 +161,20 @@ public class AntInsurance {
 
     private static void beanSignIn() {
         try {
-            JSONObject jSONObject = new JSONObject(AntInsuranceRpcCall.beanQuerySignInProcess());
+            JSONObject jSONObject = call(MemberActionBudget.CAT_INSURANCE_QUERY, "beanSignQuery", 2,
+                    AntInsuranceRpcCall::beanQuerySignInProcess);
             String str = TAG;
-            if (MessageUtil.checkSuccess(str, jSONObject).booleanValue() && jSONObject.getJSONObject("result").getBoolean("canPush")) {
-                JSONObject jSONObject2 = new JSONObject(AntInsuranceRpcCall.beanSignInTrigger());
-                if (MessageUtil.checkSuccess(str, jSONObject2).booleanValue()) {
-                    Log.other("蚂蚁保障🛡️安心豆签到#获得[" + jSONObject2.getJSONObject("result").getJSONArray("prizeSendOrderDTOList").getJSONObject(0).getString("prizeName") + "]");
+            JSONObject result = jSONObject == null ? null : jSONObject.optJSONObject("result");
+            if (jSONObject != null && MessageUtil.checkSuccess(str, jSONObject).booleanValue()
+                    && result != null && result.optBoolean("canPush")) {
+                JSONObject jSONObject2 = call(MemberActionBudget.CAT_INSURANCE_ACTION,
+                        "beanSignIn", 1, AntInsuranceRpcCall::beanSignInTrigger);
+                if (jSONObject2 != null && MessageUtil.checkSuccess(str, jSONObject2).booleanValue()) {
+                    JSONObject result2 = jSONObject2.optJSONObject("result");
+                    JSONArray prizes = result2 == null ? null : result2.optJSONArray("prizeSendOrderDTOList");
+                    JSONObject first = prizes == null ? null : prizes.optJSONObject(0);
+                    Log.other("蚂蚁保障🛡️安心豆签到#获得["
+                            + (first == null ? "" : first.optString("prizeName")) + "]");
                 }
             }
         } catch (Throwable th) {
@@ -127,19 +186,50 @@ public class AntInsurance {
 
     private static void beanExchange(String str) {
         try {
-            JSONObject jSONObject = new JSONObject(AntInsuranceRpcCall.queryUserAccountInfo("INS_BLUE_BEAN"));
+            JSONObject jSONObject = call(MemberActionBudget.CAT_INSURANCE_QUERY, "beanAccount", 4,
+                    () -> AntInsuranceRpcCall.queryUserAccountInfo("INS_BLUE_BEAN"));
             String str2 = TAG;
-            if (MessageUtil.checkSuccess(str2, jSONObject).booleanValue()) {
-                int i = jSONObject.getJSONObject("result").getInt("userCurrentPoint");
-                JSONObject jSONObject2 = new JSONObject(AntInsuranceRpcCall.beanExchangeDetail(str));
-                if (MessageUtil.checkSuccess(str2, jSONObject2).booleanValue()) {
-                    JSONObject jSONObject3 = jSONObject2.getJSONObject("result").getJSONObject("rspContext").getJSONObject("params").getJSONObject("exchangeDetail");
-                    String string = jSONObject3.getString("itemName");
-                    JSONObject jSONObject4 = jSONObject3.getJSONObject("itemExchangeConsultDTO");
-                    int i2 = jSONObject4.getInt("realConsumePointAmount");
-                    if (jSONObject4.getBoolean("canExchange") && i2 <= i && MessageUtil.checkSuccess(str2, new JSONObject(AntInsuranceRpcCall.beanExchange(str, i2))).booleanValue()) {
-                        Log.other("蚂蚁保障🛡️安心豆兑换[" + string + "]#消耗[" + i2 + "安心豆]");
-                    }
+            if (jSONObject == null || !MessageUtil.checkSuccess(str2, jSONObject).booleanValue()) {
+                return;
+            }
+            JSONObject result = jSONObject.optJSONObject("result");
+            /*
+             * 服务端并非所有账号都带 userCurrentPoint：缺字段是正常的业务差异，
+             * 以前直接 getInt 会抛 JSONException 并写一条异常栈，日志里看着像崩溃，这里静默跳过。
+             */
+            if (result == null || !result.has("userCurrentPoint")) {
+                return;
+            }
+            int i = result.optInt("userCurrentPoint", 0);
+            if (i <= 0) {
+                return;
+            }
+            JSONObject jSONObject2 = call(MemberActionBudget.CAT_INSURANCE_QUERY,
+                    "beanDetail:" + str, 2, () -> AntInsuranceRpcCall.beanExchangeDetail(str));
+            if (jSONObject2 != null && MessageUtil.checkSuccess(str2, jSONObject2).booleanValue()) {
+                /*
+                 * result → rspContext → params → exchangeDetail → itemExchangeConsultDTO 逐层 opt：
+                 * 服务端改结构或不下发某层都是正常业务差异，直取会抛 JSONException 写一整段栈，
+                 * 缺任何一层就静默跳过，日志里只留真正需要排查的异常。
+                 */
+                JSONObject result2 = jSONObject2.optJSONObject("result");
+                JSONObject rspContext = result2 == null ? null : result2.optJSONObject("rspContext");
+                JSONObject params = rspContext == null ? null : rspContext.optJSONObject("params");
+                JSONObject exchangeDetail = params == null ? null : params.optJSONObject("exchangeDetail");
+                JSONObject consult = exchangeDetail == null
+                        ? null : exchangeDetail.optJSONObject("itemExchangeConsultDTO");
+                if (consult == null) {
+                    return;
+                }
+                String itemName = exchangeDetail.optString("itemName", "");
+                int cost = consult.optInt("realConsumePointAmount", 0);
+                if (!consult.optBoolean("canExchange", false) || cost <= 0 || cost > i) {
+                    return;
+                }
+                JSONObject exchangeJo = call(MemberActionBudget.CAT_INSURANCE_ACTION,
+                        "beanExchange:" + str, 2, () -> AntInsuranceRpcCall.beanExchange(str, cost));
+                if (exchangeJo != null && MessageUtil.checkSuccess(str2, exchangeJo).booleanValue()) {
+                    Log.other("蚂蚁保障🛡️安心豆兑换[" + itemName + "]#消耗[" + cost + "安心豆]");
                 }
             }
         } catch (Throwable th) {

@@ -25,6 +25,7 @@ import io.github.daqinshihuang.sesame.util.StringUtil;
 import io.github.daqinshihuang.sesame.util.TimeUtil;
 import io.github.daqinshihuang.sesame.util.XHelpers;
 import io.github.daqinshihuang.sesame.util.idMap.UserIdMap;
+import io.github.daqinshihuang.sesame.ui.settings.WriteResultPolicy;
 
 /**
  * 好友清理：按保护罩剩余时间、周偷取能量、好友总能量三个条件删除好友。
@@ -72,6 +73,8 @@ public final class FriendCleanup {
                            int retryIntervalMin, int retryCount,
                            boolean force, ShieldQuery shieldQuery) {
         try {
+            // 独立入口（好友清理）：先重置本轮请求闸门与当日预算
+            ForestRequestGate.beginRound();
             String selfId = UserIdMap.getCurrentUid();
             if (StringUtil.isEmpty(selfId)) {
                 Log.record("好友清理⏭当前账号未识别，跳过");
@@ -116,18 +119,12 @@ public final class FriendCleanup {
                 state.remove(STATE_PENDING);
             }
 
-            List<UserEntity> friends = new ArrayList<>();
-            for (UserEntity user : UserIdMap.getUserEntityCollection()) {
-                if (user == null || StringUtil.isEmpty(user.getUserId())) {
-                    continue;
-                }
-                if (selfId.equals(user.getUserId())) {
-                    continue;
-                }
-                friends.add(user);
+            List<UserEntity> friends = collectFriends(selfId);
+            if (friends.isEmpty()) {
+                friends = awaitFriendList(selfId);
             }
             if (friends.isEmpty()) {
-                // 好友表可能还没加载完：不写扫描标记，下一轮再试
+                // 等过仍然为空：不写扫描标记，下一轮再试
                 Log.record("好友清理⏭好友列表为空，跳过（不标记为已完成）");
                 return;
             }
@@ -143,6 +140,9 @@ public final class FriendCleanup {
 
             Map<String, FriendWatch> watchMap = new HashMap<>();
             for (FriendWatch watch : FriendWatch.getList(selfId)) {
+                if (ForestRequestGate.isStopped()) {
+                    break;
+                }
                 watchMap.put(watch.id, watch);
             }
             boolean watchDataReliable = FriendWatch.hasWeekData(selfId);
@@ -168,6 +168,9 @@ public final class FriendCleanup {
             int avgNoData = 0;
             int weekNoData = 0;
             for (UserEntity friend : friends) {
+                if (ForestRequestGate.isStopped()) {
+                    break;
+                }
                 if (!selfId.equals(UserIdMap.getCurrentUid())) {
                     Log.record("好友清理⏹账号已切换，停止扫描且不写入完成标记");
                     saveState(state);
@@ -205,7 +208,7 @@ public final class FriendCleanup {
                                 + shieldHours + "h");
                     }
                     // 好友主页查询有节流，逐个之间留一点间隔，避免整轮被限流拖死
-                    TimeUtil.sleep(300L + RandomUtil.nextInt(0, 300));
+                    ForestRequestGate.pause(300L + RandomUtil.nextInt(0, 300));
                     if (shieldQueried % 20 == 0) {
                         Log.record("好友清理🧹保护罩查询进度 " + shieldQueried + "/" + friends.size());
                     }
@@ -305,6 +308,9 @@ public final class FriendCleanup {
                     + (dryRun ? "（预演）" : "，准备删除"));
             int shown = 0;
             for (Candidate c : candidates) {
+                if (ForestRequestGate.isStopped()) {
+                    break;
+                }
                 if (shown++ >= 50) {
                     Log.forest("好友清理🧹……其余" + (candidates.size() - 50) + "人未逐条打印");
                     break;
@@ -327,6 +333,9 @@ public final class FriendCleanup {
             // 周条件被每日上限截断时不写"本周已完成"，周日还能继续处理剩余候选
             boolean weekScanCompleted = true;
             for (Candidate c : candidates) {
+                if (ForestRequestGate.isStopped()) {
+                    break;
+                }
                 if (dryRun) {
                     continue;
                 }
@@ -353,12 +362,12 @@ public final class FriendCleanup {
                 if (ok) {
                     success++;
                     FriendOperationBus.onRealDeletion(selfId, c.userId);
-                    Log.forest("好友清理🗑已删除[" + c.name + "]#" + String.join("；", c.reasons));
+                    Log.forest("好友清理🗑️已删除[" + c.name + "]#" + String.join("；", c.reasons));
                 } else {
                     failed++;
                     failedToday.add(c.userId);
                 }
-                TimeUtil.sleep(1200L + RandomUtil.nextInt(0, 800));
+                ForestRequestGate.pause(1200L + RandomUtil.nextInt(0, 800));
             }
             saveFailedToday(state, today, failedToday);
 
@@ -383,6 +392,63 @@ public final class FriendCleanup {
         } catch (Throwable t) {
             Log.err(TAG, "friendCleanup err:", t);
         }
+    }
+
+    /** 取内存中的好友表，排除自己与空 id。 */
+    private static List<UserEntity> collectFriends(String selfId) {
+        List<UserEntity> friends = new ArrayList<>();
+        for (UserEntity user : UserIdMap.getUserEntityCollection()) {
+            if (ForestRequestGate.isStopped()) {
+                break;
+            }
+            if (user == null || StringUtil.isEmpty(user.getUserId())) {
+                continue;
+            }
+            if (selfId.equals(user.getUserId())) {
+                continue;
+            }
+            friends.add(user);
+        }
+        return friends;
+    }
+
+    /**
+     * 好友表由 {@link UserIdMap#initUser(String)} 异步载入（先 unload 清表、再在主线程反射读取），
+     * 任务抢在载入完成前取到的就是空表——用户看到的现象是「第一次空跑、第二次才成功」。
+     * 这里短暂轮询等待载入完成；仍为空时退回已落盘的好友表快照，
+     * 避免反射取好友失败（部分支付宝版本）的用户永远扫不到人。
+     */
+    private static List<UserEntity> awaitFriendList(String selfId) {
+        long deadline = System.currentTimeMillis() + 10_000L;
+        while (System.currentTimeMillis() < deadline) {
+            if (ForestRequestGate.isStopped()) {
+                break;
+            }
+            if (UserIdMap.isFriendListLoaded()) {
+                // 已明确载入完成：再等也不会有人
+                break;
+            }
+            ForestRequestGate.pause(400L);
+            List<UserEntity> friends = collectFriends(selfId);
+            if (!friends.isEmpty()) {
+                Log.record("好友清理⏳好友表载入完成：" + friends.size() + "人");
+                return friends;
+            }
+        }
+        List<UserEntity> saved = new ArrayList<>();
+        for (UserEntity user : UserIdMap.peekSavedFriends(selfId)) {
+            if (ForestRequestGate.isStopped()) {
+                break;
+            }
+            if (user == null || StringUtil.isEmpty(user.getUserId()) || selfId.equals(user.getUserId())) {
+                continue;
+            }
+            saved.add(user);
+        }
+        if (!saved.isEmpty()) {
+            Log.record("好友清理⏳内存好友表为空，改用本地已保存的好友表：" + saved.size() + "人");
+        }
+        return saved;
     }
 
     private static boolean refreshTotalEnergy(String selfId) {
@@ -414,6 +480,9 @@ public final class FriendCleanup {
         JSONArray array = new JSONArray();
         long now = System.currentTimeMillis();
         for (Candidate c : candidates) {
+            if (ForestRequestGate.isStopped()) {
+                break;
+            }
             JSONObject item = new JSONObject();
             item.put("userId", c.userId);
             item.put("name", c.name);
@@ -448,13 +517,16 @@ public final class FriendCleanup {
         int max = Math.max(1, Math.min(5, retryCount));
         int minutes = Math.max(1, Math.min(10, intervalMin));
         for (int attempt = 1; attempt <= max; attempt++) {
+            if (ForestRequestGate.isStopped()) {
+                break;
+            }
             if (deleteFriend(candidate)) {
                 return true;
             }
             if (attempt < max) {
                 Log.record("好友清理🔁[" + candidate.name + "]删除失败，"
                         + minutes + "分钟后第" + (attempt + 1) + "次重试");
-                TimeUtil.sleep(minutes * 60_000L);
+                ForestRequestGate.pause(minutes * 60_000L);
             }
         }
         return false;
@@ -469,6 +541,9 @@ public final class FriendCleanup {
             JSONArray array = state.optJSONArray(STATE_FAILED_USERS);
             if (array != null) {
                 for (int i = 0; i < array.length(); i++) {
+                    if (ForestRequestGate.isStopped()) {
+                        break;
+                    }
                     String uid = array.optString(i, "");
                     if (!StringUtil.isEmpty(uid)) {
                         set.add(uid);
@@ -489,6 +564,9 @@ public final class FriendCleanup {
             }
             JSONArray array = new JSONArray();
             for (String uid : failed) {
+                if (ForestRequestGate.isStopped()) {
+                    break;
+                }
                 array.put(uid);
             }
             state.put(STATE_FAILED_USERS, array);
@@ -611,7 +689,9 @@ public final class FriendCleanup {
         try {
             File file = FileUtil.getFriendCleanupFile(
                     state.optString(STATE_UID, FileUtil.getCurrentDataUserId()));
-            FileUtil.write2File(state.toString(), file);
+            if (!WriteResultPolicy.isSaved(FileUtil.write2File(state.toString(), file))) {
+                Log.err(TAG, WriteResultPolicy.failedText("好友清理状态"));
+            }
         } catch (Throwable t) {
             Log.err(TAG, "saveState err:", t);
         }

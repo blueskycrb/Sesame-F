@@ -11,6 +11,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.util.Objects;
+import java.util.function.Supplier;
 
 import io.github.daqinshihuang.sesame.model.extensions.ExtensionsHandle;
 import io.github.daqinshihuang.sesame.util.Log;
@@ -21,37 +22,88 @@ import io.github.daqinshihuang.sesame.util.TimeUtil;
 public class MerchantService {
     private static final String TAG = MerchantService.class.getSimpleName();
 
-    public static Boolean transcodeCheck() {
+    /**
+     * 商家服务请求闸门：独立于会员主轮（由会员轮内按开关调用），共享每日预算；
+     * 节拍 1000ms + 0~400ms 抖动，单轮 60 次、12 轮、单 key 3 次。
+     * <p>原来 taskActionProduce 每次固定 sleep 5000ms，KMDK 循环 sleep 500ms；
+     * 统一改由闸门按「最小间隔 + 抖动」控制，并在风控 / 上限 / 繁忙 / 连续失败时熔断。
+     */
+    private static final MemberRequestGate GATE = new MemberRequestGate("merchantService",
+            new MemberActionPacer(60, 1000L, 400L, 3), new MemberLoopGuard(60, 12, 3, 3, 3),
+            BaseAntMember::consumeBudget);
+
+    /** 统一请求封装：预算 / 尝试上限 → 发请求 → 结果分级登记 → 节拍等待。被闸门拒绝时返回 null。 */
+    private static JSONObject rpc(String category, String key, int maxAttempts,
+                                  Supplier<String> call) {
+        if (GATE.isStopped() || !GATE.tryRequest(key, maxAttempts)
+                || !GATE.consumeBudget(category)) {
+            return null;
+        }
+        JSONObject jo = null;
         try {
-            JSONObject jo = new JSONObject(MerchantServiceRpcCall.transcodeCheck());
-            if (!MessageUtil.checkSuccess(TAG, jo)) {
+            String raw = call.get();
+            if (raw != null && !raw.isEmpty()) {
+                jo = new JSONObject(raw);
+            }
+        } catch (Throwable t) {
+            Log.err(TAG, key + " err:", t);
+        }
+        GATE.record(jo);
+        GATE.sleep();
+        return jo;
+    }
+
+    public static Boolean transcodeCheck() {
+        // 独立入口：跨调用保留当日熔断与计数，跨天自动重置
+        GATE.beginDayIfNeeded();
+        try {
+            JSONObject jo = rpc(MemberActionBudget.CAT_MERCHANT_CHECK, "transcodeCheck", 2,
+                    MerchantServiceRpcCall::transcodeCheck);
+            if (jo == null || !MessageUtil.checkSuccess(TAG, jo)) {
                 return false;
-            } jo = jo.getJSONObject("data"); if (jo.optBoolean("isOpened")) {
+            }
+            JSONObject data = jo.optJSONObject("data");
+            if (data != null && data.optBoolean("isOpened")) {
                 return true;
-            } Log.record("商家服务🏪未开通");
+            }
+            Log.record("商家服务🏪未开通");
         } catch (Throwable t) {
             Log.err(TAG, "transcodeCheck err:", t);
-        } return false;
+        }
+        return false;
     }
 
     private static void zcjSignIn() {
         if (Status.hasFlagToday("zcj::signIn")) {
             return;
-        } try {
-            JSONObject jo = new JSONObject(MerchantServiceRpcCall.zcjSignInQuery());
-            if (!MessageUtil.checkSuccess(TAG, jo)) {
+        }
+        try {
+            JSONObject jo = rpc(MemberActionBudget.CAT_MERCHANT_SIGN, "zcjSignQuery", 2,
+                    MerchantServiceRpcCall::zcjSignInQuery);
+            if (jo == null || !MessageUtil.checkSuccess(TAG, jo)) {
                 return;
-            } jo = jo.getJSONObject("data").getJSONObject("button");
+            }
+            JSONObject data = jo.optJSONObject("data");
+            JSONObject button = data == null ? null : data.optJSONObject("button");
+            if (button == null) {
+                return;
+            }
             // status: UNRECEIVED RECEIVED
-            boolean signed = Objects.equals("RECEIVED", jo.getString("status")); if (!signed) {
-                jo = new JSONObject(MerchantServiceRpcCall.zcjSignInExecute());
-                if (MessageUtil.checkSuccess(TAG, jo)) {
-                    jo = jo.getJSONObject("data"); int todayReward = jo.getInt("todayReward");
-                    String widgetName = jo.getString("widgetName");
-                    Log.other("商家服务🏪完成[" + widgetName + "]#获得[" + todayReward + "商家积分]");
-                    signed = true;
+            boolean signed = Objects.equals("RECEIVED", button.optString("status"));
+            if (!signed) {
+                JSONObject exec = rpc(MemberActionBudget.CAT_MERCHANT_SIGN, "zcjSignExecute", 2,
+                        MerchantServiceRpcCall::zcjSignInExecute);
+                if (exec != null && MessageUtil.checkSuccess(TAG, exec)) {
+                    JSONObject execData = exec.optJSONObject("data");
+                    if (execData != null) {
+                        int todayReward = execData.optInt("todayReward", 0);
+                        String widgetName = execData.optString("widgetName", "");
+                        Log.other("商家服务🏪完成[" + widgetName + "]#获得[" + todayReward + "商家积分]");
+                        signed = true;
+                    }
                 }
-            } if (signed) {
+            }
+            if (signed) {
                 Status.flagToday("zcj::signIn");
             }
         } catch (Throwable t) {
@@ -60,38 +112,63 @@ public class MerchantService {
     }
 
     public static void taskListQueryV2() {
-        zcjSignIn(); ExtensionsHandle.handleAlphaRequest("merchantService", "doHideTask", null);
+        GATE.beginRound();
+        zcjSignIn();
+        ExtensionsHandle.handleAlphaRequest("merchantService", "doHideTask", null);
         try {
-            JSONObject jo = new JSONObject(MerchantServiceRpcCall.taskListQueryV2());
-            if (!MessageUtil.checkSuccess(TAG, jo)) {
+            JSONObject jo = rpc(MemberActionBudget.CAT_MERCHANT_QUERY, "taskListQueryV2", 2,
+                    MerchantServiceRpcCall::taskListQueryV2);
+            if (jo == null || !MessageUtil.checkSuccess(TAG, jo)) {
                 return;
-            } jo = jo.getJSONObject("data"); JSONArray ja = jo.getJSONArray("moduleList");
-            for (int i = 0; i < ja.length(); i++) {
-                jo = ja.getJSONObject(i); if (!Objects.equals("MORE", jo.getString("planCode"))) {
+            }
+            JSONObject data = jo.optJSONObject("data");
+            JSONArray modules = data == null ? null : data.optJSONArray("moduleList");
+            if (modules == null) {
+                return;
+            }
+            for (int i = 0; i < modules.length(); i++) {
+                if (GATE.isStopped()) {
+                    break;
+                }
+                JSONObject module = modules.optJSONObject(i);
+                if (module == null || !Objects.equals("MORE", module.optString("planCode"))) {
                     // planCode: SERVICE MORE
                     continue;
-                } taskListProcessing(jo.getJSONArray("taskList"));
+                }
+                JSONArray taskList = module.optJSONArray("taskList");
+                if (taskList != null) {
+                    taskListProcessing(taskList);
+                }
             }
         } catch (Throwable t) {
             Log.err(TAG, "taskListQueryV2 err:", t);
-        } ballQueryV1();
+        }
+        ballQueryV1();
     }
 
     private static void taskListProcessing(JSONArray taskList) {
         try {
             for (int i = 0; i < taskList.length(); i++) {
-                JSONObject task = taskList.getJSONObject(i);
-                String status = task.getString("status");
+                if (GATE.isStopped()) {
+                    break;
+                }
+                JSONObject task = taskList.optJSONObject(i);
+                if (task == null) {
+                    continue;
+                }
+                String status = task.optString("status", "");
                 // UNRECEIVED PROCESSING NEED_RECEIVE
                 if (Objects.equals("NEED_RECEIVE", status)) {
                     continue;
-                } if (task.has("extendLog")) {
+                }
+                if (task.has("extendLog")) {
                     taskFinish(task);
                 } else {
                     String actionCode = getActionCode(task);
                     if (!taskQueryByActionCode(actionCode)) {
                         continue;
-                    } if (Objects.equals("UNRECEIVED", status)) {
+                    }
+                    if (Objects.equals("UNRECEIVED", status)) {
                         if (!taskReceive(task)) {
                             continue;
                         }
@@ -107,60 +184,74 @@ public class MerchantService {
 
     private static void taskFinish(JSONObject task) {
         try {
-            String bizId = task.getJSONObject("extendLog").getJSONObject("bizExtMap").getString("bizId");
-            JSONObject jo = new JSONObject(MerchantServiceRpcCall.taskFinish(bizId));
-            if (MessageUtil.checkSuccess(TAG, jo)) {
-                String title = task.getString("title"); String reward = task.getString("reward");
+            JSONObject extendLog = task.getJSONObject("extendLog");
+            JSONObject bizExtMap = extendLog.getJSONObject("bizExtMap");
+            String bizId = bizExtMap.getString("bizId");
+            JSONObject jo = rpc(MemberActionBudget.CAT_MERCHANT_ACTION, "taskFinish:" + bizId, 2,
+                    () -> MerchantServiceRpcCall.taskFinish(bizId));
+            if (jo != null && MessageUtil.checkSuccess(TAG, jo)) {
+                String title = task.optString("title", "");
+                String reward = task.optString("reward", "");
                 Log.other("商家服务🏪[" + title + "]#获得[" + reward + "商家积分]");
             }
         } catch (Throwable t) {
-            Log.err(TAG, "taskListProcessing err:", t);
+            Log.err(TAG, "taskFinish err:", t);
         }
     }
 
     private static String getActionCode(JSONObject task) {
-        String actionCode = null; try {
-            JSONObject extInfo = task.getJSONObject("button").optJSONObject("extInfo");
+        String actionCode = null;
+        try {
+            JSONObject button = task.optJSONObject("button");
+            JSONObject extInfo = button == null ? null : button.optJSONObject("extInfo");
             if (extInfo != null && extInfo.has("actionCode")) {
-                actionCode = extInfo.getString("actionCode") + "_VIEWED"; ;
+                actionCode = extInfo.getString("actionCode") + "_VIEWED";
             } else if (task.has("sendPointImmediately")) {
                 actionCode = task.getString("taskCode") + "_VIEWED";
             }
         } catch (Throwable t) {
             Log.err(TAG, "getActionCode err:", t);
-        } return actionCode;
+        }
+        return actionCode;
     }
 
-    private static Boolean taskQueryByActionCode(String actionCode) {
+    private static boolean taskQueryByActionCode(String actionCode) {
         if (actionCode == null) {
             return false;
-        } try {
-            JSONObject jo = new JSONObject(MerchantServiceRpcCall.taskQueryByActionCode(actionCode));
-            return MessageUtil.checkSuccess(TAG, jo);
-        } catch (Throwable t) {
-            Log.err(TAG, "taskQueryByActionCode err:", t);
-        } return false;
+        }
+        JSONObject jo = rpc(MemberActionBudget.CAT_MERCHANT_QUERY, "queryAction:" + actionCode, 2,
+                () -> MerchantServiceRpcCall.taskQueryByActionCode(actionCode));
+        return jo != null && MessageUtil.checkSuccess(TAG, jo);
     }
 
-    private static Boolean taskReceive(JSONObject task) {
+    private static boolean taskReceive(JSONObject task) {
         try {
             String taskCode = task.getString("taskCode");
-            JSONObject jo = new JSONObject(MerchantServiceRpcCall.taskReceive(taskCode));
-            return MessageUtil.checkSuccess(TAG, jo);
+            JSONObject jo = rpc(MemberActionBudget.CAT_MERCHANT_ACTION, "taskReceive:" + taskCode, 2,
+                    () -> MerchantServiceRpcCall.taskReceive(taskCode));
+            return jo != null && MessageUtil.checkSuccess(TAG, jo);
         } catch (Throwable t) {
             Log.err(TAG, "taskReceive err:", t);
-        } return false;
+        }
+        return false;
     }
 
     private static void taskActionProduce(JSONObject task, String actionCode) {
         try {
             int count = task.getInt("target") - task.getInt("current");
+            if (count <= 0) {
+                return;
+            }
+            String title = task.optString("title", "");
             for (int i = 0; i < count; i++) {
-                JSONObject jo = new JSONObject(MerchantServiceRpcCall.taskActionProduce(actionCode));
-                if (MessageUtil.checkSuccess(TAG, jo)) {
-                    String title = task.getString("title");
+                if (GATE.isStopped()) {
+                    break;
+                }
+                JSONObject jo = rpc(MemberActionBudget.CAT_MERCHANT_ACTION, "produce:" + actionCode, 12,
+                        () -> MerchantServiceRpcCall.taskActionProduce(actionCode));
+                if (jo != null && MessageUtil.checkSuccess(TAG, jo)) {
                     Log.other("商家服务🏪完成[" + title + "]");
-                } TimeUtil.sleep(5000);
+                }
             }
         } catch (Throwable t) {
             Log.err(TAG, "taskActionProduce err:", t);
@@ -168,16 +259,33 @@ public class MerchantService {
     }
 
     private static void ballQueryV1() {
+        if (GATE.isStopped()) {
+            return;
+        }
         try {
-            JSONObject jo = new JSONObject(MerchantServiceRpcCall.ballQueryV1());
-            if (!MessageUtil.checkSuccess(TAG, jo)) {
+            JSONObject jo = rpc(MemberActionBudget.CAT_MERCHANT_QUERY, "ballQueryV1", 2,
+                    MerchantServiceRpcCall::ballQueryV1);
+            if (jo == null || !MessageUtil.checkSuccess(TAG, jo)) {
                 return;
-            } jo = jo.getJSONObject("data"); if (!jo.has("pointBalls")) {
+            }
+            JSONObject data = jo.optJSONObject("data");
+            JSONArray pointBalls = data == null ? null : data.optJSONArray("pointBalls");
+            if (pointBalls == null) {
                 return;
-            } JSONArray pointBalls = jo.getJSONArray("pointBalls");
+            }
             for (int i = 0; i < pointBalls.length(); i++) {
-                jo = pointBalls.getJSONObject(i);
-                ballReceive(jo.getString("id"), jo.getString("name"));
+                if (GATE.isStopped()) {
+                    break;
+                }
+                JSONObject ball = pointBalls.optJSONObject(i);
+                if (ball == null) {
+                    continue;
+                }
+                String id = ball.optString("id", "");
+                if (id.isEmpty()) {
+                    continue;
+                }
+                ballReceive(id, ball.optString("name", ""));
             }
         } catch (Throwable t) {
             Log.err(TAG, "ballQueryV1 err:", t);
@@ -185,62 +293,84 @@ public class MerchantService {
     }
 
     private static void ballReceive(String ballId, String ballName) {
-        try {
-            JSONObject jo = new JSONObject(MerchantServiceRpcCall.ballReceive(ballId));
-            if (MessageUtil.checkSuccess(TAG, jo)) {
-                jo = jo.getJSONObject("data"); String pointReceived = jo.getString("pointReceived");
-                Log.other("商家服务🏪领取[" + ballName + "]#获得[" + pointReceived + "商家积分]");
-            }
-        } catch (Throwable t) {
-            Log.err(TAG, "ballReceive err:", t);
+        JSONObject jo = rpc(MemberActionBudget.CAT_MERCHANT_ACTION, "ballReceive:" + ballId, 1,
+                () -> MerchantServiceRpcCall.ballReceive(ballId));
+        if (jo != null && MessageUtil.checkSuccess(TAG, jo)) {
+            JSONObject data = jo.optJSONObject("data");
+            String pointReceived = data == null ? "" : data.optString("pointReceived", "");
+            Log.other("商家服务🏪领取[" + ballName + "]#获得[" + pointReceived + "商家积分]");
         }
     }
 
     public static void merchantKMDK() {
+        GATE.beginRound();
         if (TimeUtil.isNowAfterTimeStr("0600") && TimeUtil.isNowBeforeTimeStr("1200")) {
             merchantKMDKSignIn();
-        } merchantKMDKSignUp();
+        }
+        merchantKMDKSignUp();
     }
 
     private static void merchantKMDKSignIn() {
-        try {
-            JSONObject jo = new JSONObject(MerchantServiceRpcCall.KMDKQueryActivity());
-            if (!MessageUtil.checkSuccess(TAG, jo)) {
+        JSONObject jo = rpc(MemberActionBudget.CAT_MERCHANT_SIGN, "kmdkSignInQuery", 2,
+                MerchantServiceRpcCall::KMDKQueryActivity);
+        if (jo == null || !MessageUtil.checkSuccess(TAG, jo)) {
+            return;
+        }
+        if (Objects.equals("SIGN_IN_ENABLE", jo.optString("signInStatus", ""))) {
+            // 接口结构会变：部分账号/活动期不返回 activityNo，按缺省跳过，不抛异常刷屏
+            String activityNo = jo.optString("activityNo", "");
+            if (activityNo.isEmpty()) {
                 return;
-            } if (Objects.equals("SIGN_IN_ENABLE", jo.getString("signInStatus"))) {
-                String activityNo = jo.getString("activityNo");
-                jo = new JSONObject(MerchantServiceRpcCall.KMDKSignIn(activityNo));
-                if (MessageUtil.checkResultCode(TAG, jo)) {
-                    Log.other("商家服务🏪[开门打卡签到成功]");
-                }
             }
-        } catch (Throwable t) {
-            Log.err(TAG, "merchantKMDKSignIn err:", t);
+            JSONObject exec = rpc(MemberActionBudget.CAT_MERCHANT_SIGN, "kmdkSignIn:" + activityNo, 1,
+                    () -> MerchantServiceRpcCall.KMDKSignIn(activityNo));
+            if (exec != null && MessageUtil.checkResultCode(TAG, exec)) {
+                Log.other("商家服务🏪[开门打卡签到成功]");
+            }
         }
     }
 
     private static void merchantKMDKSignUp() {
         if (Status.hasFlagToday("kmdk::signUp")) {
             return;
-        } try {
-            boolean hasSignUp = false; for (int i = 0; i < 5; i++) {
-                JSONObject jo = new JSONObject(MerchantServiceRpcCall.KMDKQueryActivity());
-                if (!MessageUtil.checkSuccess(TAG, jo)) {
-                    continue;
-                } String activityNo = jo.getString("activityNo");
-                if (!Log.getFormatDate().replace("-", "").equals(activityNo.split("_")[2])) {
+        }
+        try {
+            String today = Log.getFormatDate().replace("-", "");
+            boolean hasSignUp = false;
+            for (int i = 0; i < 5; i++) {
+                if (GATE.isStopped()) {
                     break;
-                } else if (Objects.equals("SIGN_UP", jo.getString("signUpStatus"))) {
-                    Log.record("开门打卡今日已报名！"); hasSignUp = true; break;
-                } else if (Objects.equals("UN_SIGN_UP", jo.getString("signUpStatus"))) {
-                    String activityPeriodName = jo.getString("activityPeriodName");
-                    jo = new JSONObject(MerchantServiceRpcCall.KMDKSignUp(activityNo));
-                    if (MessageUtil.checkSuccess(TAG, jo)) {
+                }
+                JSONObject jo = rpc(MemberActionBudget.CAT_MERCHANT_SIGN, "kmdkSignUpQuery", 5,
+                        MerchantServiceRpcCall::KMDKQueryActivity);
+                if (jo == null || !MessageUtil.checkSuccess(TAG, jo)) {
+                    continue;
+                }
+                String activityNo = jo.optString("activityNo", "");
+                // 字段缺失或格式变化（如没有 "日期" 段）时直接结束，避免 IndexOutOfBounds / JSONException
+                String[] activityParts = activityNo.split("_");
+                if (activityParts.length < 3) {
+                    break;
+                }
+                if (!today.equals(activityParts[2])) {
+                    break;
+                } else if (Objects.equals("SIGN_UP", jo.optString("signUpStatus", ""))) {
+                    Log.record("开门打卡今日已报名！");
+                    hasSignUp = true;
+                    break;
+                } else if (Objects.equals("UN_SIGN_UP", jo.optString("signUpStatus", ""))) {
+                    String activityPeriodName = jo.optString("activityPeriodName", "开门打卡");
+                    JSONObject signUpJo = rpc(MemberActionBudget.CAT_MERCHANT_SIGN,
+                            "kmdkSignUp:" + activityNo, 1,
+                            () -> MerchantServiceRpcCall.KMDKSignUp(activityNo));
+                    if (signUpJo != null && MessageUtil.checkSuccess(TAG, signUpJo)) {
                         Log.other("商家服务🏪报名[" + activityPeriodName + "开门打卡]");
-                        hasSignUp = true; break;
+                        hasSignUp = true;
+                        break;
                     }
-                } TimeUtil.sleep(500);
-            } if (hasSignUp) {
+                }
+            }
+            if (hasSignUp) {
                 Status.flagToday("kmdk::signUp");
             }
         } catch (Throwable t) {

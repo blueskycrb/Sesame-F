@@ -27,12 +27,23 @@ import javax.crypto.spec.IvParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 
 import io.github.daqinshihuang.sesame.data.task.TaskExecutionPolicy;
+import io.github.daqinshihuang.sesame.model.task.antMember.MemberActionBudget;
 import io.github.daqinshihuang.sesame.hook.AuthCodeHelper;
 import io.github.daqinshihuang.sesame.util.Log;
+import io.github.daqinshihuang.sesame.util.Status;
 
 public class PlantingFlowersRpcCall {
 
     private static final String TAG = PlantingFlowersRpcCall.class.getSimpleName();
+
+    /** 服务端返回「立即停止任何形式的非法访问」后的当日停止标记 */
+    private static final String FLAG_ILLEGAL_ACCESS = "PlantingFlowers::illegalAccess";
+    private static final String ILLEGAL_ACCESS_TEXT = "立即停止任何形式的非法访问";
+
+    /** 当天是否已触发非法访问提示（触发后当天不再请求） */
+    public static boolean isIllegalStopped() {
+        return Status.hasFlagToday(FLAG_ILLEGAL_ACCESS);
+    }
 
     /** 支付宝小程序 AppID */
     public static final String APP_ID = "2021005162668238";
@@ -174,6 +185,14 @@ public class PlantingFlowersRpcCall {
      * 原始 HTTP 请求
      */
     public static String requestRaw(String url, String method, String body, JSONObject headers) {
+        if (isIllegalStopped()) {
+            return null;
+        }
+        String category = categoryOf(url, method, body);
+        if (!PlantingFlowersRequestGate.allow(requestKey(url, method, body), category)) {
+            Log.i(TAG, "种花大作战请求被闸门拦截[" + method + " " + url + "]");
+            return null;
+        }
         HttpURLConnection conn = null;
         try {
             URL target = new URL(url);
@@ -205,12 +224,26 @@ public class PlantingFlowersRpcCall {
                     responseText.append(line);
                 }
             }
-            return responseText.toString();
+            String text = responseText.toString();
+            if (text.contains(ILLEGAL_ACCESS_TEXT)) {
+                Status.flagToday(FLAG_ILLEGAL_ACCESS);
+                Log.record("种花大作战：服务端提示「立即停止任何形式的非法访问」，今日停止执行该任务");
+                PlantingFlowersRequestGate.record(text);
+                PlantingFlowersRequestGate.sleep();
+                return null;
+            }
+            PlantingFlowersRequestGate.record(text);
+            PlantingFlowersRequestGate.sleep();
+            return text;
         } catch (IOException e) {
             Log.err(TAG, "请求网络异常(" + url + "):", e);
+            PlantingFlowersRequestGate.recordFailure();
+            PlantingFlowersRequestGate.sleep();
             return null;
         } catch (Throwable t) {
             Log.err(TAG, "请求异常(" + url + "):", t);
+            PlantingFlowersRequestGate.recordFailure();
+            PlantingFlowersRequestGate.sleep();
             return null;
         } finally {
             if (conn != null) {
@@ -455,5 +488,64 @@ public class PlantingFlowersRpcCall {
                     + Character.digit(hex.charAt(i + 1), 16));
         }
         return data;
+    }
+
+    /** 接口 URL/方法 → 种花大作战每日预算分类。 */
+    static String categoryOf(String url, String method, String body) {
+        String u = url == null ? "" : url.trim();
+        String m = method == null ? "" : method.trim().toUpperCase();
+        if (u.contains("/apiLogin/") || u.toLowerCase().contains("login")) {
+            return MemberActionBudget.CAT_PLANTING_AUTH;
+        }
+        // 非智三兆域名的请求（口令池列表/上传/记录等用户自定义 URL）归其它
+        if (u.startsWith("http") && !u.contains("zhisanzhao.com")) {
+            return MemberActionBudget.CAT_PLANTING_OTHER;
+        }
+        String low = u.toLowerCase();
+        if ("GET".equals(m) && (low.contains("query") || low.contains("info")
+                || low.contains("config") || low.contains("status")
+                || low.contains("develop") || low.contains("list"))) {
+            return MemberActionBudget.CAT_PLANTING_QUERY;
+        }
+        if ("POST".equals(m) || low.contains("reward") || low.contains("finish")
+                || low.contains("receive") || low.contains("lottery")
+                || low.contains("water") || low.contains("addfriend")
+                || low.contains("click") || low.contains("record")
+                || low.contains("use/") || low.contains("collect")) {
+            return MemberActionBudget.CAT_PLANTING_ACTION;
+        }
+        return MemberActionBudget.CAT_PLANTING_OTHER;
+    }
+
+    /** 同 key 去重键：方法 + 路径（去掉协议与域名）+ 请求体前 80 字符。 */
+    static String requestKey(String url, String method, String body) {
+        String u = url == null ? "" : url.trim();
+        int scheme = u.indexOf("://");
+        if (scheme >= 0) {
+            int slash = u.indexOf('/', scheme + 3);
+            u = slash >= 0 ? u.substring(slash) : u;
+        }
+        String m = method == null ? "" : method.trim().toUpperCase();
+        String b = body == null ? "" : body.trim();
+        String base = m + " " + u;
+        if (b.isEmpty()) {
+            return base;
+        }
+        return base + "|" + (b.length() > 80 ? b.substring(0, 80) : b);
+    }
+
+    /** 从 URL 提取路径（去掉协议、域名与查询串），取不到返回空串。 */
+    static String pathOf(String url) {
+        String u = url == null ? "" : url.trim();
+        int scheme = u.indexOf("://");
+        if (scheme >= 0) {
+            int slash = u.indexOf('/', scheme + 3);
+            u = slash >= 0 ? u.substring(slash) : "";
+        }
+        int q = u.indexOf('?');
+        if (q >= 0) {
+            u = u.substring(0, q);
+        }
+        return u;
     }
 }

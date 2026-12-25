@@ -74,7 +74,7 @@ public class GreenPlantBrowse {
             }
             browseFeeds();
             // 页面倒计时（30 秒）走完才可领奖，照官方停留节奏
-            TimeUtil.sleep(STAY_BEFORE_AWARD_MS);
+            ForestRequestGate.pause(STAY_BEFORE_AWARD_MS);
             if (receiveAward()) {
                 Status.flagToday(FLAG_DONE);
             } else {
@@ -92,6 +92,9 @@ public class GreenPlantBrowse {
                 "[{\"bizType\":\"forestMemberCorp\",\"chInfo\":\"forestWater\"}]"));
         JSONArray list = jo == null ? null : jo.optJSONArray("taskList");
         for (int i = 0; list != null && i < list.length(); i++) {
+            if (ForestRequestGate.isStopped()) {
+                break;
+            }
             JSONObject task = list.optJSONObject(i);
             if (task != null && TASK_CODE.equals(task.optString("taskCode"))) {
                 return task;
@@ -107,6 +110,9 @@ public class GreenPlantBrowse {
      */
     private static void browseFeeds() {
         for (int page = FIRST_PAGE; page <= LAST_PAGE; page++) {
+            if (ForestRequestGate.isStopped()) {
+                break;
+            }
             JSONObject jo = parse(rpc("com.alipay.ugshopping.biz.service.rpc.plant.PlantFacade.queryPlantFeedsItemList",
                     "[{\"bizType\":\"forestMemberCorp\",\"blackItemIds\":[],\"chInfo\":\"forestWater\","
                             + "\"pageNum\":" + page + ",\"pageSize\":" + PAGE_SIZE + ","
@@ -115,8 +121,32 @@ public class GreenPlantBrowse {
             if (items == null || items.length() == 0) {
                 break;
             }
-            TimeUtil.sleep(PAGE_INTERVAL_MS);
+            ForestRequestGate.pause(PAGE_INTERVAL_MS);
         }
+    }
+
+    /**
+     * 给绿植浇一次水（森林活力值任务「每日浇水免费拿绿植」的真实完成动作）。
+     * <p>依据 2026-11-20 抓包：进绿植页先拉第 1 页商品流（页面初始化请求），随后
+     * {@code plantAward(awardType=WATER, awardSpeed=ten)} 即那次浇水本身——响应成功的那一秒，
+     * 森林任务列表里该任务随即翻成 FINISHED（finishedTime 与浇水时间一致），返回森林点领取
+     * 得 30g 能量。与「给好友浇水」不是一回事，不能走 transferEnergy。
+     *
+     * @return 浇水接口是否回成功；任务是否真完成仍由调用方按森林任务列表探针确认
+     */
+    public static boolean waterOnce() {
+        rpc("com.alipay.ugshopping.biz.service.rpc.plant.PlantFacade.queryPlantFeedsItemList",
+                "[{\"bizType\":\"forestMemberCorp\",\"blackItemIds\":[],\"chInfo\":\"forestWater\","
+                        + "\"pageNum\":1,\"pageSize\":" + PAGE_SIZE + ","
+                        + "\"sessionId\":\"forestWater\",\"version\":\"forest_oasis_v2\"}]");
+        JSONObject jo = parse(rpc("com.alipay.ugshopping.biz.service.rpc.plant.PlantFacade.plantAward",
+                "[{\"awardSpeed\":\"ten\",\"awardType\":\"WATER\",\"source\":\"forestWater\"}]"));
+        if (jo != null && (jo.optBoolean("success") || "SUCCESS".equals(jo.optString("resultCode")))) {
+            Log.forest("绿植浇水💧已浇水#awardWater[" + jo.optString("awardWater", "?") + "]");
+            return true;
+        }
+        Log.forest("绿植浇水⚠️浇水未成功#下次重试");
+        return false;
     }
 
     /** 领奖：{@code awardType} 传任务类型，响应里的 {@code awardResult} 即本次奖励数 */
@@ -131,7 +161,7 @@ public class GreenPlantBrowse {
     }
 
     private static String rpc(String operationType, String requestData) {
-        return ApplicationHook.requestString(operationType, requestData);
+        return AntForestRpcCall.call(operationType, requestData);
     }
 
     /** 这族接口回 {@code resultCode:SUCCESS} 且不带 desc，故按 resultCode 判定；解析失败返回 null */

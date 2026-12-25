@@ -16,6 +16,7 @@ import io.github.daqinshihuang.sesame.util.FileUtil;
 import io.github.daqinshihuang.sesame.util.Log;
 import io.github.daqinshihuang.sesame.util.StringUtil;
 import io.github.daqinshihuang.sesame.util.XHelpers;
+import io.github.daqinshihuang.sesame.ui.settings.WriteResultPolicy;
 
 /**
  * 支付宝群好友数据源：读取本机的群列表与群成员，供「自动加好友 - 群好友来源」使用。
@@ -103,7 +104,9 @@ public final class FriendGroupRpcCall {
             root.put("time", now);
             root.put("count", array.length());
             root.put("groups", array);
-            FileUtil.write2File(root.toString(), FileUtil.getFriendGroupListFile(uid));
+            if (!WriteResultPolicy.isSaved(FileUtil.write2File(root.toString(), FileUtil.getFriendGroupListFile(uid)))) {
+                Log.err(TAG, WriteResultPolicy.failedText("好友群列表"));
+            }
             Log.record("自动加好友📚已抓取群列表 " + array.length() + " 个");
             return array.length();
         } catch (Throwable t) {
@@ -163,10 +166,10 @@ public final class FriendGroupRpcCall {
                 if (acc == null) {
                     continue;
                 }
-                String userId = str(XHelpers.getObjectField(acc, "userId"));
-                String account = str(XHelpers.getObjectField(acc, "account"));
+                String userId = StringUtil.str(XHelpers.getObjectField(acc, "userId"));
+                String account = StringUtil.str(XHelpers.getObjectField(acc, "account"));
                 if (StringUtil.isEmpty(userId)) {
-                    userId = str(XHelpers.getObjectField(acc, "userIdStr"));
+                    userId = StringUtil.str(XHelpers.getObjectField(acc, "userIdStr"));
                 }
                 if (!StringUtil.isEmpty(userId) && !StringUtil.isEmpty(account)) {
                     map.put(userId, account);
@@ -219,13 +222,13 @@ public final class FriendGroupRpcCall {
             return;
         }
         try {
-            String groupId = str(XHelpers.getObjectField(group, "groupId"));
+            String groupId = StringUtil.str(XHelpers.getObjectField(group, "groupId"));
             if (StringUtil.isEmpty(groupId) || seen.contains(groupId)) {
                 return;
             }
-            String groupName = str(XHelpers.getObjectField(group, "groupName"));
+            String groupName = StringUtil.str(XHelpers.getObjectField(group, "groupName"));
             if (StringUtil.isEmpty(groupName)) {
-                groupName = str(XHelpers.getObjectField(group, "aliasGroupName"));
+                groupName = StringUtil.str(XHelpers.getObjectField(group, "aliasGroupName"));
             }
             Object memberIds = XHelpers.getObjectField(group, "groupMemberIds");
             int count = memberIds instanceof List ? ((List<?>) memberIds).size() : 0;
@@ -248,7 +251,4 @@ public final class FriendGroupRpcCall {
         return XHelpers.callStaticMethod(helper, "getCacheObj", uid, daoClass);
     }
 
-    private static String str(Object v) {
-        return v == null ? "" : String.valueOf(v);
-    }
 }

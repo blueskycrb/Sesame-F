@@ -38,11 +38,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import androidx.lifecycle.lifecycleScope
 import io.github.daqinshihuang.sesame.data.ConfigPreload
 import io.github.daqinshihuang.sesame.data.ConfigV2
 import io.github.daqinshihuang.sesame.data.Model
 import io.github.daqinshihuang.sesame.data.ModelGroup
 import io.github.daqinshihuang.sesame.model.normal.answerAI.AnswerAI
+import io.github.daqinshihuang.sesame.ui.settings.AiChatPolicy
 import io.github.daqinshihuang.sesame.util.FileUtil
 import io.github.daqinshihuang.sesame.util.Log
 import io.github.daqinshihuang.sesame.util.Statistics
@@ -50,6 +52,9 @@ import io.github.daqinshihuang.sesame.util.ToastUtil
 import io.github.daqinshihuang.sesame.util.idMap.UserIdMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.Scaffold
@@ -76,9 +81,11 @@ class MiuixAIChatActivity : MiuixBaseActivity() {
     internal var userId by mutableStateOf<String?>("")
     internal var busy by mutableStateOf(false)
     internal var showAccountDialog by mutableStateOf(false)
+    internal var accountsLoaded by mutableStateOf(false)
 
     private val executor = Executors.newSingleThreadExecutor()
     private var nextMessageId = 0L
+    private var loadGeneration = 0
     private var sessionId = 0L
     private var skipNextResume = true
 
@@ -91,7 +98,7 @@ class MiuixAIChatActivity : MiuixBaseActivity() {
             Model.initAllModel()
             ConfigPreload.prepare(userId)
         }
-        appendMessage("你好，我是 AI 助手。可以问我问题，也可以说“开启森林收集能量”。", false)
+        appendMessage(AiChatPolicy.WELCOME_TEXT, false)
         setAppContent {
             AIChatScreen(this)
         }
@@ -135,38 +142,52 @@ class MiuixAIChatActivity : MiuixBaseActivity() {
     }
 
     internal fun selectedAccountTitle(): String {
-        return accounts.firstOrNull { it.userId == userId }?.title ?: "默认"
+        if (!accountsLoaded) return AiChatPolicy.LOADING_TITLE
+        return accounts.firstOrNull { it.userId == userId }?.title ?: AiChatPolicy.DEFAULT_TITLE
     }
 
     internal fun reloadAccounts() {
-        val list = mutableListOf(AIChatAccount("", "默认", "使用默认配置，不对应具体账号"))
-        try {
-            FileUtil.CONFIG_DIRECTORY_FILE.listFiles()?.sortedBy { it.name }?.forEach { dir ->
-                if (!dir.isDirectory) return@forEach
-                val uid = dir.name
-                UserIdMap.loadSelf(uid)
-                val entity = UserIdMap.get(uid)
-                val title = UserIdMap.getAccountLabel(uid) ?: uid
-                val summary = entity?.let { user ->
-                    user.showName?.takeIf { it.isNotBlank() }?.let { "$it：${user.account ?: uid}" }
-                        ?: user.account
-                } ?: uid
-                list.add(AIChatAccount(uid, title, summary))
+        val generation = ++loadGeneration
+        lifecycleScope.launch {
+            val list = withContext(Dispatchers.IO) {
+                val result = mutableListOf(
+                    AIChatAccount("", AiChatPolicy.DEFAULT_TITLE, AiChatPolicy.DEFAULT_SUMMARY)
+                )
+                try {
+                    FileUtil.CONFIG_DIRECTORY_FILE.listFiles()?.sortedBy { it.name }?.forEach { dir ->
+                        if (!dir.isDirectory) return@forEach
+                        val uid = dir.name
+                        // 只读读取 self.json：不触碰全局 userMap，避免遍历账号时把其它账号的数据清掉
+                        val entity = UserIdMap.peekSelf(uid)
+                        val title = UserIdMap.getAccountLabel(uid) ?: uid
+                        result.add(
+                            AIChatAccount(
+                                uid,
+                                title,
+                                AiChatPolicy.accountSummary(entity?.showName, entity?.account, uid)
+                            )
+                        )
+                    }
+                } catch (t: Throwable) {
+                    Log.printStackTrace(t)
+                }
+                result
             }
-        } catch (t: Throwable) {
-            Log.printStackTrace(t)
-        }
-        accounts.clear()
-        accounts.addAll(list)
-        if (accounts.none { it.userId == userId }) {
-            userId = ""
-            saveSelectedAccount()
+            // 期间又刷新过（例如从其它页面返回）：丢弃过期结果，避免旧列表覆盖新列表
+            if (AiChatPolicy.isStale(generation, loadGeneration)) return@launch
+            accounts.clear()
+            accounts.addAll(list)
+            accountsLoaded = true
+            if (AiChatPolicy.shouldResetSelection(list.mapNotNull { it.userId }, userId)) {
+                userId = ""
+                saveSelectedAccount()
+            }
         }
     }
 
     internal fun selectAccount(target: AIChatAccount) {
         if (busy) {
-            ToastUtil.show(this, "请等待当前请求完成")
+            ToastUtil.show(this, AiChatPolicy.busyToast())
             return
         }
         showAccountDialog = false
@@ -177,11 +198,11 @@ class MiuixAIChatActivity : MiuixBaseActivity() {
             }
             userId = target.userId
             saveSelectedAccount()
-            val targetName = if (target.userId.isNullOrEmpty()) "默认配置" else target.title
-            appendMessage("已选择$targetName，后续问答、指令与配置均使用该配置。", false)
+            val targetName = if (target.userId.isNullOrEmpty()) AiChatPolicy.DEFAULT_CONFIG_NAME else target.title
+            appendMessage(AiChatPolicy.switchMessage(targetName), false)
         } catch (t: Throwable) {
             Log.printStackTrace(t)
-            ToastUtil.show(this, "账号配置加载失败")
+            ToastUtil.show(this, AiChatPolicy.loadFailedToast())
         }
     }
 
@@ -193,7 +214,7 @@ class MiuixAIChatActivity : MiuixBaseActivity() {
 
     internal fun openAIConfig() {
         if (busy) {
-            ToastUtil.show(this, "请等待当前请求完成")
+            ToastUtil.show(this, AiChatPolicy.busyToast())
             return
         }
         val uid = userId
@@ -259,7 +280,7 @@ class MiuixAIChatActivity : MiuixBaseActivity() {
         block: (String?, AnswerAI.CommandGuard) -> String
     ): Boolean {
         if (busy) {
-            ToastUtil.show(this, "请等待当前请求完成")
+            ToastUtil.show(this, AiChatPolicy.busyToast())
             return false
         }
         appendMessage(userText, true)
@@ -276,7 +297,7 @@ class MiuixAIChatActivity : MiuixBaseActivity() {
                 "操作失败，请查看日志。"
             }
             runOnUiThread {
-                if (isDestroyed) return@runOnUiThread
+                if (isFinishing || isDestroyed) return@runOnUiThread
                 val index = messages.indexOfFirst { it.id == pendingId }
                 if (index >= 0) messages[index] = messages[index].copy(text = result)
                 busy = false
@@ -372,7 +393,7 @@ private fun AIChatScreen(activity: MiuixAIChatActivity) {
                 )
                 TextButton(text = "发送", onClick = {
                     if (input.isBlank()) {
-                        ToastUtil.show(context, "请输入内容")
+                        ToastUtil.show(context, AiChatPolicy.emptyInputToast())
                     } else if (activity.send(input)) {
                         input = ""
                     }
@@ -416,27 +437,34 @@ private fun AIChatBubble(message: AIChatMessage) {
 @Composable
 private fun AccountPickerDialog(activity: MiuixAIChatActivity) {
     Dialog(onDismissRequest = { activity.showAccountDialog = false }) {
-        val shape = RoundedCornerShape(20.dp)
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .background(MiuixTheme.colorScheme.surface, shape)
-                .padding(20.dp)
-                .verticalScroll(rememberScrollState())
+        // 与全局弹窗统一：玻璃底 + 亮描边；账号多时内部滚动
+        GlassDialogCard(
+            shape = RoundedCornerShape(22.dp),
+            contentPadding = PaddingValues(20.dp)
         ) {
-            Text(
-                text = "选择操作账号",
-                color = MiuixTheme.colorScheme.onBackground,
-                fontSize = 20.sp,
-                fontWeight = FontWeight.Bold
-            )
-            Spacer(Modifier.height(12.dp))
-            activity.accounts.forEach { account ->
-                ArrowPreference(
-                    title = (if (account.userId == activity.userId) "当前 · " else "") + account.title,
-                    summary = account.summary,
-                    onClick = { activity.selectAccount(account) }
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                Text(
+                    text = "选择操作账号",
+                    color = MiuixTheme.colorScheme.onBackground,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Bold
                 )
+                Spacer(Modifier.height(12.dp))
+                if (!activity.accountsLoaded) {
+                    Text(
+                        text = AiChatPolicy.PENDING_LIST_TEXT,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        fontSize = 13.sp
+                    )
+                    Spacer(Modifier.height(8.dp))
+                }
+                activity.accounts.forEach { account ->
+                    ArrowPreference(
+                        title = (if (account.userId == activity.userId) "当前 · " else "") + account.title,
+                        summary = account.summary,
+                        onClick = { activity.selectAccount(account) }
+                    )
+                }
             }
         }
     }

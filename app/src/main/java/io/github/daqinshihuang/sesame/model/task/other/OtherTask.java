@@ -12,7 +12,6 @@ import io.github.daqinshihuang.sesame.data.ModelGroup;
 import io.github.daqinshihuang.sesame.data.modelFieldExt.BooleanModelField;
 import io.github.daqinshihuang.sesame.data.task.ModelTask;
 import io.github.daqinshihuang.sesame.util.Log;
-import io.github.daqinshihuang.sesame.util.TimeUtil;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
@@ -25,7 +24,7 @@ public class OtherTask extends ModelTask {
 
     @Override
     public String getName() {
-        return "其他任务";
+        return "其他";
     }
 
     @Override
@@ -62,7 +61,11 @@ public class OtherTask extends ModelTask {
 
     private void runHaoJia() {
         Log.record("好家无忧卡开始执行");
+        OtherTaskRequestGate.beginRound();
         try {
+            if (OtherTaskRequestGate.isStopped()) {
+                return;
+            }
             JSONObject jSONObject = new JSONObject(HaoJiaRpcCall.querySignIn());
             JSONArray jSONArrayOptJSONArray = null;
             if (ok(jSONObject)) {
@@ -74,10 +77,13 @@ public class OtherTask extends ModelTask {
                     JSONObject jSONObjectOptJSONObject3 = jSONObjectOptJSONObject2 == null ? null : jSONObjectOptJSONObject2.optJSONObject("playSignInTemplateInfo");
                     String strOptString = jSONObjectOptJSONObject3 == null ? "" : jSONObjectOptJSONObject3.optString("code");
                     JSONArray jSONArrayOptJSONArray3 = jSONObjectOptJSONObject2 == null ? null : jSONObjectOptJSONObject2.optJSONArray("signInRecordInfoList");
-                    if (!strOptString.isEmpty() && !hasSignedToday(jSONArrayOptJSONArray3) && ok(new JSONObject(HaoJiaRpcCall.doSignIn(strOptString)))) {
+                    if (!strOptString.isEmpty() && !hasSignedToday(jSONArrayOptJSONArray3) && !OtherTaskRequestGate.isStopped() && ok(new JSONObject(HaoJiaRpcCall.doSignIn(strOptString)))) {
                         Log.record("好家无忧卡签到完成");
                     }
                 }
+            }
+            if (OtherTaskRequestGate.isStopped()) {
+                return;
             }
             JSONObject jSONObjectComponent2 = component(new JSONObject(HaoJiaRpcCall.queryTaskList()), "independent_component_task_reward_00793835_independent_component_task_reward_query");
             JSONObject jSONObjectOptJSONObject4 = jSONObjectComponent2 == null ? null : jSONObjectComponent2.optJSONObject("content");
@@ -86,6 +92,9 @@ public class OtherTask extends ModelTask {
             }
             if (jSONArrayOptJSONArray != null) {
                 for (int i = 0; i < jSONArrayOptJSONArray.length(); i++) {
+                    if (OtherTaskRequestGate.isStopped()) {
+                        break;
+                    }
                     if (i > 0) {
                         sleep(1500 + (long) (Math.random() * 1000));
                     }
@@ -99,7 +108,7 @@ public class OtherTask extends ModelTask {
                             if (iOptInt > 0) {
                                 sleep(((long) iOptInt) * 1000);
                             }
-                            if (!strOptString3.isEmpty() && ok(new JSONObject(HaoJiaRpcCall.applyTask(strOptString3)))) {
+                            if (!strOptString3.isEmpty() && !OtherTaskRequestGate.isStopped() && ok(new JSONObject(HaoJiaRpcCall.applyTask(strOptString3)))) {
                                 Log.record("好家无忧卡完成任务 " + strOptString2);
                             }
                         }
@@ -140,6 +149,6 @@ public class OtherTask extends ModelTask {
     }
 
     private static void sleep(long millis) {
-        TimeUtil.sleep(millis);
+        OtherTaskRequestGate.pause(millis);
     }
 }

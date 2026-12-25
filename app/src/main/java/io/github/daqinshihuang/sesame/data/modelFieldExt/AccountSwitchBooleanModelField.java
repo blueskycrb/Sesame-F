@@ -43,10 +43,11 @@ public class AccountSwitchBooleanModelField extends BooleanModelField implements
     }
 
     @Override
-    public void applyGlobalValue(Object value) {
+    public boolean applyGlobalValue(Object value) {
         boolean enabled = Boolean.TRUE.equals(value)
                 || "true".equalsIgnoreCase(String.valueOf(value));
-        AccountSwitchConfig.setAccountSwitchEnabled(enabled);
-        super.setObjectValue(enabled);
+        boolean saved = AccountSwitchConfig.setAccountSwitchEnabled(enabled);
+        super.setObjectValue(saved ? enabled : AccountSwitchConfig.isAccountSwitchEnabled());
+        return saved;
     }
 }

@@ -94,6 +94,8 @@ public class goldenbeans extends ModelTask {
     @Override
     public void run() {
         try {
+            // 每轮开头重置金豆请求闸门（节拍 / 尝试表 / 熔断）并对齐业务日预算
+            GoldenBeansRequestGate.beginRound();
             int interval = Math.max(executeInterval.getValue() != null ? executeInterval.getValue() : 500, 500);
 
             boolean signEnabled = GoldenBeansSupport.enabled(goldenBeansSign);
@@ -112,13 +114,18 @@ public class goldenbeans extends ModelTask {
                 return;
             }
 
+            // 跨轮开头清空快照缓存：本轮重新拉最新状态
+            GoldenBeansSupport.homeCache().invalidateAll();
+
             GoldenBeansTasks tasks = new GoldenBeansTasks(GoldenBeansTaskList,
                     GoldenBeansSupport.enabled(AutoGoldenBeansTaskList));
 
             // 每日初始化任务黑白名单
-            if (!Status.hasFlagToday(FLAG_BLACKLIST_INIT)) {
-                tasks.initTaskListMap();
-                Status.flagToday(FLAG_BLACKLIST_INIT);
+            if (!GoldenBeansSupport.hasFlagToday(FLAG_BLACKLIST_INIT)) {
+                // 只有真正同步成功才写当日标记：原实现无条件置位，首轮网络失败后当天不再同步黑名单候选
+                if (tasks.initTaskListMap()) {
+                    GoldenBeansSupport.flagToday(FLAG_BLACKLIST_INIT);
+                }
             }
 
             // 两个入口分别执行：主页查询 → 签到 → 营销弹窗 → 任务列表
@@ -137,7 +144,7 @@ public class goldenbeans extends ModelTask {
                 gameResolved = GoldenBeansGameCenter.run(interval);
             }
             if (mineEnabled) {
-                GoldenBeansMiner.run(interval);
+                GoldenBeansMiner.run(interval, GoldenBeansTaskList.getValue());
             }
 
             if (manureEnabled) {

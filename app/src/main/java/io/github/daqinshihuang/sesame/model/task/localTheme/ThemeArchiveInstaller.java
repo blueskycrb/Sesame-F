@@ -269,6 +269,11 @@ public final class ThemeArchiveInstaller {
         if (str == null || str.isEmpty() || str.startsWith("/") || str.contains("\\") || str.contains(":")) {
             throw new IOException("invalid archive path");
         }
+        for (int i = 0; i < str.length(); i++) {
+            if (Character.isISOControl(str.charAt(i))) {
+                throw new IOException("invalid archive path");
+            }
+        }
         if (str.endsWith("/")) {
             str = str.substring(0, str.length() - 1);
         }

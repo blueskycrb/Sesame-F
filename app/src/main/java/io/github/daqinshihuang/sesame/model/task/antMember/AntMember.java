@@ -25,8 +25,8 @@ import io.github.daqinshihuang.sesame.util.idMap.GoldTicketTaskListMap;
 import io.github.daqinshihuang.sesame.hook.ApplicationHook;
 import io.github.daqinshihuang.sesame.model.base.TaskCommon;
 import io.github.daqinshihuang.sesame.model.base.TaskAlternative;
-import io.github.daqinshihuang.sesame.model.task.antGame.TaskAlternative.GameTask;
 import io.github.daqinshihuang.sesame.model.extensions.ExtensionsHandle;
+import io.github.daqinshihuang.sesame.model.task.antGame.GameTask;
 import io.github.daqinshihuang.sesame.model.task.antOrchard.AntOrchard;
 import io.github.daqinshihuang.sesame.model.task.antOrchard.AntOrchardRpcCall;
 import io.github.daqinshihuang.sesame.util.*;
@@ -37,10 +37,12 @@ import io.github.daqinshihuang.sesame.util.idMap.MemberCreditSesameTaskListMap;
 import io.github.daqinshihuang.sesame.util.idMap.PromiseSimpleTemplateIdMap;
 import io.github.daqinshihuang.sesame.util.idMap.UserIdMap;
 
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -48,6 +50,48 @@ import java.util.Set;
 public class AntMember extends BaseAntMember {
 
     private static final String TAG = AntMember.class.getSimpleName();
+
+    /** 轮内快照：同一轮内多次读取首页/签到日历/凭证页/黄金票首页/积分球列表合并为一次请求。 */
+    private static final MemberHomeCache memberCache = new MemberHomeCache();
+
+    private static JSONObject cachedJson(String key, MemberHomeCache.Loader loader) {
+        try {
+            String raw = memberCache.get(key, loader, System.currentTimeMillis());
+            return raw == null ? null : new JSONObject(raw);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static JSONObject memberHome() {
+        return cachedJson(MemberHomeCache.KEY_MEMBER_HOME, AntMemberRpcCall::queryHome);
+    }
+
+    private static JSONObject certPage(int page, int pageSize) {
+        return cachedJson(MemberHomeCache.PREFIX_CERT_PAGE + page + ":" + pageSize,
+                () -> AntMemberRpcCall.queryPointCert(page, pageSize));
+    }
+
+    private static JSONObject signCalendarRaw() {
+        return cachedJson(MemberHomeCache.KEY_SIGN_CALENDAR, AntMemberRpcCall::queryMemberSigninCalendar);
+    }
+
+    private static String pointBallListStr() {
+        return memberCache.get(MemberHomeCache.KEY_POINT_BALL_LIST, AntMemberRpcCall::queryPointBallList,
+                System.currentTimeMillis());
+    }
+
+    /** 解析响应串：空/非法一律返回 null，由调用方按「本轮不可用」处理。 */
+    private static JSONObject parseQuiet(String raw) {
+        if (raw == null || raw.trim().isEmpty()) {
+            return null;
+        }
+        try {
+            return new JSONObject(raw);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
 
     /**
      * `doFarmTask` 已发出、但响应不足以判定成败的游戏中心任务：{@code taskId -> 任务标题}。
@@ -83,12 +127,21 @@ public class AntMember extends BaseAntMember {
     private SelectModelField AntMemberAdTaskList;
 
     private BooleanModelField memberSign;
-    private BooleanModelField memberPointExchangeBenefit;
     private SelectModelField memberPointExchangeBenefitList;
+    /** 额外兑换商品：权益列表之外的兜底候选，勾选顺序接在主列表之后 */
+    private SelectModelField memberPointExchangeExtraList;
     // ===== GR 积分兑换扩展：整点秒杀 / 额外按名称兑换 =====
     private BooleanModelField memberPointExchangeSecKill;
+    /** 10 点整点开关：绝大多数活动集中在 10 点与 20 点，用开关代替手写时间点 */
+    private BooleanModelField memberSecKillAtTen;
+    private BooleanModelField memberSecKillAtTwenty;
     private StringModelField memberPointExchangeSecKillTimes;
-    private StringModelField memberPointExchangeCustom;
+    /** 整点秒杀爆发窗口内是否让其他模块暂停（用户可关） */
+    private BooleanModelField memberSecKillBurstYield;
+    /** 秒杀成功后通过支付宝独立通知渠道提醒，待支付订单也会提示 */
+    private BooleanModelField memberSecKillSuccessNotify;
+    /** 秒杀库存自动刷新区间：前秒,后秒,间隔秒（整点前 N 秒到整点后 M 秒内每 K 秒刷一次库存） */
+    private StringModelField memberPointExchangeStockRefresh;
     
     private BooleanModelField collectSesame;
     private BooleanModelField AutoMemberCreditSesameTaskList;
@@ -97,6 +150,11 @@ public class AntMember extends BaseAntMember {
     private BooleanModelField promise;
     private SelectModelField promiseList;
     private BooleanModelField enableGameCenter;
+    private BooleanModelField midnightCash;
+
+    public boolean midnightCashEnabled() {
+        return midnightCash != null && Boolean.TRUE.equals(isEnable()) && Boolean.TRUE.equals(midnightCash.getValue());
+    }
 
     /** 黄金票：总开关 enableGoldTicketTask 之下分为签到 / 提取 / 任务三路 */
     private BooleanModelField enableGoldTicketTask;
@@ -126,7 +184,8 @@ public class AntMember extends BaseAntMember {
     private BooleanModelField merchantSignIn;
     private BooleanModelField merchantKMDK;
 
-    /** 蚂蚁保障：安心豆签到、兑换与保障金领取 */
+    /** 蚂蚁保障：父开关，控制下面四路动作是否执行 */
+    private BooleanModelField insGroup;
     private BooleanModelField insBeanSignIn;
     private BooleanModelField insBeanExchangeBubbleBoost;
     private BooleanModelField insBeanExchangeGoldenTicket;
@@ -144,39 +203,55 @@ public class AntMember extends BaseAntMember {
         modelFields.addField(AutoAntMemberAdTaskList = new BooleanModelField("AutoAntMemberAdTaskList", "会员广告任务 | 自动黑名单", true).setDependsOn("AntMemberAdTask"));
         modelFields.addField(AntMemberAdTaskList = new SelectModelField("AntMemberAdTaskList", "会员广告任务 | 黑名单列表", new LinkedHashSet<>(), AlipayAntMemberAdTaskList::getList).setDependsOn("AutoAntMemberAdTaskList"));
         modelFields.addField(memberSign = new BooleanModelField("memberSign", "会员签到", false));
-        modelFields.addField(memberPointExchangeBenefit = new BooleanModelField("memberPointExchangeBenefit", "会员积分 | 兑换权益", false));
-        modelFields.addField(memberPointExchangeBenefitList = new SelectModelField("memberPointExchangeBenefitList", "会员积分 | 权益列表", new LinkedHashSet<>(), MemberBenefit::getList).setDependsOn("memberPointExchangeBenefit"));
-        modelFields.addField(memberPointExchangeSecKill = new BooleanModelField("memberPointExchangeSecKill", "会员积分 | 整点秒杀", false));
-        modelFields.addField(memberPointExchangeSecKillTimes = new StringModelField("memberPointExchangeSecKillTimes", "会员积分 | 秒杀时间点", "10:00,20:00").setDependsOn("memberPointExchangeSecKill"));
-        modelFields.addField(memberPointExchangeCustom = new StringModelField("memberPointExchangeCustom", "会员积分 | 额外兑换(名称)", ""));
+        // 会员积分：父开关统一控制「秒杀兑换」下的商品、时间点与刷新节奏，避免平铺一长串
+        modelFields.addField(memberPointExchangeSecKill = new BooleanModelField("memberPointExchangeSecKill", "会员积分 | 秒杀兑换", true));
+        modelFields.addField(memberPointExchangeBenefitList = new SelectModelField("memberPointExchangeBenefitList", "会员积分 | 权益列表", new LinkedHashSet<>(), MemberBenefit::getList,
+                "只列 10 点/20 点限量需抢的商品，勾选顺序即秒杀顺序；列表为空时点右上角刷新，或用「手动添加」")
+                .setDependsOn("memberPointExchangeSecKill"));
+        modelFields.addField(memberPointExchangeExtraList = new SelectModelField("memberPointExchangeExtraList", "会员积分 | 额外兑换", new LinkedHashSet<>(), MemberBenefit::getAllList,
+                "权益列表没有的商品可在这里按名称搜索勾选，排在权益列表之后")
+                .setDependsOn("memberPointExchangeSecKill"));
+        modelFields.addField(memberSecKillAtTen = new BooleanModelField("memberSecKillAtTen", "会员积分 | 10 点", true).setDependsOn("memberPointExchangeSecKill"));
+        modelFields.addField(memberSecKillAtTwenty = new BooleanModelField("memberSecKillAtTwenty", "会员积分 | 20 点", true).setDependsOn("memberPointExchangeSecKill"));
+        modelFields.addField(memberPointExchangeSecKillTimes = new StringModelField("memberPointExchangeSecKillTimes", "会员积分 | 自定义时间(可留空)", "").setDependsOn("memberPointExchangeSecKill"));
+        modelFields.addField(memberSecKillBurstYield = new BooleanModelField("memberSecKillBurstYield", "会员积分 | 暂停其他任务", true).setDependsOn("memberPointExchangeSecKill"));
+        modelFields.addField(memberSecKillSuccessNotify = new BooleanModelField("memberSecKillSuccessNotify", "会员积分 | 秒杀成功通知", true)
+                .setDescription("由支付宝发出高优先级通知；可在系统通知的「芝麻粒-F 秒杀成功」渠道中单独设置铃声和震动")
+                .setDependsOn("memberPointExchangeSecKill"));
+        modelFields.addField(memberPointExchangeStockRefresh = new StringModelField("memberPointExchangeStockRefresh", "会员积分 | 库存刷新(前秒,后秒,间隔秒)", "30,180,10")
+                .setDescription("只填一个数字表示间隔秒")
+                .setDependsOn("memberPointExchangeSecKill"));
         modelFields.addField(collectSesame = new BooleanModelField("collectSesame", "芝麻粒 | 领取", false));
         modelFields.addField(AutoMemberCreditSesameTaskList = new BooleanModelField("AutoMemberCreditSesameTaskList", "芝麻粒任务 | 自动黑名单", true).setDependsOn("collectSesame"));
         modelFields.addField(MemberCreditSesameTaskList = new SelectModelField("MemberCreditSesameTaskList", "芝麻粒任务 | 黑名单列表", new LinkedHashSet<>(), AlipayMemberCreditSesameTaskList::getList).setDependsOn("AutoMemberCreditSesameTaskList"));
         modelFields.addField(SesameGrowthBehavior = new BooleanModelField("SesameGrowthBehavior", "攒芝麻分进度", false));
-        modelFields.addField(enableGameCenter = new BooleanModelField("enableGameCenter", "游戏中心 | 得乐园豆", false));
-        //modelFields.addField(promise = new BooleanModelField("promise", "生活记录 | 坚持做", false));
+        modelFields.addField(midnightCash = new BooleanModelField("gameCenterMidnightCash",
+                "游戏中心丨兑换10元", false));
+        modelFields.addField(enableGameCenter = new BooleanModelField("enableGameCenter", "游戏中心 | 乐园豆", false));        //modelFields.addField(promise = new BooleanModelField("promise", "生活记录 | 坚持做", false));
         //modelFields.addField(promiseList = new SelectModelField("promiseList", "生活记录 | 坚持做列表", new LinkedHashSet<>(), PromiseSimpleTemplate::getList));
         modelFields.addField(KuaiDiFuLiJia = new BooleanModelField("KuaiDiFuLiJia", "我的快递 | 福利加", false));
-        modelFields.addField(sesameAlchemy = new BooleanModelField("sesameAlchemy", "芝麻炼金 | 消耗芝麻粒炼金", false));
+        modelFields.addField(sesameAlchemy = new BooleanModelField("sesameAlchemy", "芝麻炼金 | 炼金", false));
         modelFields.addField(sesameAlchemySign = new BooleanModelField("sesameAlchemySign", "芝麻炼金 | 签到", false));
         modelFields.addField(pointTreasureBox = new BooleanModelField("pointTreasureBox", "芝麻积分 | 宝箱", false));
-        modelFields.addField(enableGoldTicketTask = new BooleanModelField("enableGoldTicketTask", "黄金票 | 开启", false));
+        modelFields.addField(enableGoldTicketTask = new BooleanModelField("enableGoldTicketTask", "黄金票", false));
         modelFields.addField(enableGoldTicketSign = new BooleanModelField("enableGoldTicketSign", "黄金票 | 签到", false).setDependsOn("enableGoldTicketTask"));
         modelFields.addField(enableGoldTicketConsume = new BooleanModelField("enableGoldTicketConsume", "黄金票 | 提取", false).setDependsOn("enableGoldTicketTask"));
         modelFields.addField(enableGoldTicketBrowse = new BooleanModelField("enableGoldTicketBrowse", "黄金票 | 任务", false).setDependsOn("enableGoldTicketTask"));
         modelFields.addField(AutoGoldTicketTaskList = new BooleanModelField("AutoGoldTicketTaskList", "黄金票任务 | 自动黑名单", true).setDependsOn("enableGoldTicketBrowse"));
         modelFields.addField(GoldTicketTaskList = new SelectModelField("GoldTicketTaskList", "黄金票任务 | 黑名单列表", new LinkedHashSet<>(), AlipayGoldTicketTaskList::getList).setDependsOn("AutoGoldTicketTaskList"));
-        modelFields.addField(welfareFund = new BooleanModelField("welfareFund", "福利金 | 开启", false));
+        modelFields.addField(welfareFund = new BooleanModelField("welfareFund", "福利金", false));
         modelFields.addField(welfareFundSign = new BooleanModelField("welfareFundSign", "福利金 | 签到", true).setDependsOn("welfareFund"));
         modelFields.addField(welfareFundTask = new BooleanModelField("welfareFundTask", "福利金 | 任务", true).setDependsOn("welfareFund"));
         modelFields.addField(AutoWelfareFundTaskList = new BooleanModelField("AutoWelfareFundTaskList", "福利金任务 | 自动黑名单", true).setDependsOn("welfareFundTask"));
         modelFields.addField(WelfareFundTaskList = new SelectModelField("WelfareFundTaskList", "福利金任务 | 黑名单列表", new LinkedHashSet<>(), AlipayWelfareFundTaskList::getList).setDependsOn("AutoWelfareFundTaskList"));
         modelFields.addField(merchantSignIn = new BooleanModelField("merchantSignIn", "商家服务 | 签到", false));
         modelFields.addField(merchantKMDK = new BooleanModelField("merchantKMDK", "商家服务 | 开门打卡", false));
-        modelFields.addField(insBeanSignIn = new BooleanModelField("insBeanSignIn", "蚂蚁保障 | 安心豆签到", false));
-        modelFields.addField(insBeanExchangeBubbleBoost = new BooleanModelField("insBeanExchangeBubbleBoost", "蚂蚁保障 | 安心豆兑换时光加速器", false));
-        modelFields.addField(insBeanExchangeGoldenTicket = new BooleanModelField("insBeanExchangeGoldenTicket", "蚂蚁保障 | 安心豆兑换黄金票", false));
-        modelFields.addField(insGainSumInsured = new BooleanModelField("insGainSumInsured", "蚂蚁保障 | 保障金领取", false));
+        // 蚂蚁保障：四路动作原来平铺在同一页，收进一个父开关，展开后仍是各自独立开关
+        modelFields.addField(insGroup = new BooleanModelField("insGroup", "蚂蚁保障", true));
+        modelFields.addField(insBeanSignIn = new BooleanModelField("insBeanSignIn", "蚂蚁保障 | 安心豆签到", false).setDependsOn("insGroup"));
+        modelFields.addField(insBeanExchangeBubbleBoost = new BooleanModelField("insBeanExchangeBubbleBoost", "蚂蚁保障 | 安心豆兑换时光加速器", false).setDependsOn("insGroup"));
+        modelFields.addField(insBeanExchangeGoldenTicket = new BooleanModelField("insBeanExchangeGoldenTicket", "蚂蚁保障 | 安心豆兑换黄金票", false).setDependsOn("insGroup"));
+        modelFields.addField(insGainSumInsured = new BooleanModelField("insGainSumInsured", "蚂蚁保障 | 保障金领取", false).setDependsOn("insGroup"));
         return modelFields;
     }
     
@@ -192,18 +267,26 @@ public class AntMember extends BaseAntMember {
     @Override
     public void run() {
         try {
+            // 每轮重置节拍器/循环守卫并按北京业务日校验每日预算
+            beginMemberRound();
+            // 跨轮清空快照：上一轮读到的首页/凭证/黄金票内容已可能被写操作改变
+            memberCache.invalidateAll();
             // 映射是进程内存态，重启后为空，每轮先按账号载入（当天不会重复拉列表）
             AntMemberTaskListMap.load();
             AntMemberAdTaskListMap.load();
-            //初始任务列表
-            if (!Status.hasFlagToday("BlackList::initMember")) {
-                initMemberTaskListMap(AutoAntMemberTaskList.getValue(), AutoMemberCreditSesameTaskList.getValue(), AntMemberTask.getValue(), collectSesame.getValue());
-                Status.flagToday("BlackList::initMember");
+            //初始任务列表：拉取成功才写当日标记，失败留到下一轮重试
+            if (!hasFlag("BlackList::initMember")) {
+                if (initMemberTaskListMap(AutoAntMemberTaskList.getValue(), AutoMemberCreditSesameTaskList.getValue(),
+                        AntMemberTask.getValue(), collectSesame.getValue())) {
+                    flagDay("BlackList::initMember");
+                }
             }
-            else if (AntMemberTaskListMap.getMap().isEmpty() && !Status.hasFlagToday("BlackList::initMemberRecover")) {
+            else if (AntMemberTaskListMap.getMap().isEmpty() && !hasFlag("BlackList::initMemberRecover")) {
                 // 当天已初始化过、映射却为空：补拉一次，否则配置页候选项会一直是空的
-                Status.flagToday("BlackList::initMemberRecover");
-                initMemberTaskListMap(AutoAntMemberTaskList.getValue(), AutoMemberCreditSesameTaskList.getValue(), AntMemberTask.getValue(), collectSesame.getValue());
+                if (initMemberTaskListMap(AutoAntMemberTaskList.getValue(), AutoMemberCreditSesameTaskList.getValue(),
+                        AntMemberTask.getValue(), collectSesame.getValue())) {
+                    flagDay("BlackList::initMemberRecover");
+                }
             }
             
             if (memberSign.getValue()) {
@@ -211,9 +294,9 @@ public class AntMember extends BaseAntMember {
             }
             
             if (AntMemberTask.getValue()) {
-                if (!Status.hasFlagToday("MemberTask::queryPointCertDone")) {
+                if (!hasFlag("MemberTask::queryPointCertDone")) {
                     if (queryPointCert(1, 8)) {
-                        Status.flagToday("MemberTask::queryPointCertDone");
+                        flagDay("MemberTask::queryPointCertDone");
                     }
                 }
                 // 两个列表各自限流，互不门控：「可领任务」列表才是浏览任务的主要来源，
@@ -240,12 +323,13 @@ public class AntMember extends BaseAntMember {
                 runQueryAllStatusTaskList(true, AntMemberAdTaskList.getValue());
             }
             
-            if (!Status.hasFlagToday("MemberTask::memberPointExchangeBenefitDone")) {
-                if (memberPointExchangeBenefit()) {
-                    Status.flagToday("MemberTask::memberPointExchangeBenefitDone");
+            // 权益库每天无条件刷新一次：勾选列表与整点秒杀的候选都依赖它
+            if (!hasFlag("MemberTask::memberPointExchangeBenefitDone")) {
+                if (refreshPointBenefitLibrary()) {
+                    flagDay("MemberTask::memberPointExchangeBenefitDone");
                 }
             }
-            AntMemberExchange.scheduleSecKill(this, memberPointExchangeSecKillTimes.getValue(), memberPointExchangeSecKill.getValue());
+            AntMemberExchange.scheduleSecKill(this, AntMemberExchange.secKillTimesFor(this), memberPointExchangeSecKill.getValue());
             if (collectSesame.getValue()) {
                 CheckInTaskRpcManager();
                 collectSesame();
@@ -268,6 +352,13 @@ public class AntMember extends BaseAntMember {
                 // 游戏中心（签到/平台任务/乐豆/赚现金任务/抽金币）
                 GameCenter.run();
                 // 会员场景（xlyy_WJCNJT）宝箱领取：GameCenter 未覆盖这一步，单独补上
+                //游戏中心试玩得积分任务（浮球时长，极速结项并以首页回读确认）
+                handleGameCenterBrowseTask();
+                //先开已有待开宝箱（满30上限也需开启，防当日失效）
+                gameCenterTaskPrize();
+                //推进战令玩法任务赚宝箱（仅 GAME_ACTION，厂商动作码上报，回读进度确认）
+                handleGameCenterWarOrderTasks();
+                //再开本轮新赚到的宝箱
                 gameCenterTaskPrize();
             }
             // 芝麻炼金（消耗芝麻粒炼金 + 签到）与芝麻积分宝箱。
@@ -288,9 +379,9 @@ public class AntMember extends BaseAntMember {
                     }
                 }
             }
-            // 蚂蚁保障：安心豆签到/兑换、保障金领取
-            if (insBeanSignIn.getValue() || insBeanExchangeBubbleBoost.getValue()
-                    || insBeanExchangeGoldenTicket.getValue() || insGainSumInsured.getValue()) {
+            // 蚂蚁保障：安心豆签到/兑换、保障金领取（父开关关闭时整块不做）
+            if (insGroup.getValue() && (insBeanSignIn.getValue() || insBeanExchangeBubbleBoost.getValue()
+                    || insBeanExchangeGoldenTicket.getValue() || insGainSumInsured.getValue())) {
                 Set<String> insuranceTasks = new HashSet<>();
                 if (insBeanSignIn.getValue()) {
                     insuranceTasks.add("beanSignIn");
@@ -313,10 +404,22 @@ public class AntMember extends BaseAntMember {
         }
         catch (Throwable t) {
             Log.printStackTrace(TAG, t);
+        } finally {
+            // 每个账号在自己的会员轮次结束后落盘，首页的“全部账号合计”才有各号积分，而非只记当前登录号。
+            try {
+                MemberPointLedger.sync(false);
+            } catch (Throwable t) {
+                Log.debug(TAG + " member point sync failed: " + t);
+            }
         }
     }
     
-    public static void initMemberTaskListMap(boolean AutoAntMemberTaskList, boolean AutoMemberCreditSesameTaskList, boolean AntMemberTask, boolean collectSesame) {
+    /**
+     * 初始化会员任务候选（积分凭证 / 可领任务 / 芝麻信用）。
+     *
+     * @return 是否真正拉到列表：失败返回 false，调用方据此决定是否写当日标记（下一轮可重试）
+     */
+    public static boolean initMemberTaskListMap(boolean AutoAntMemberTaskList, boolean AutoMemberCreditSesameTaskList, boolean AntMemberTask, boolean collectSesame) {
         try {
             //初始化AntMemberTaskListMap
             AntMemberTaskListMap.load();
@@ -340,25 +443,46 @@ public class AntMember extends BaseAntMember {
             if (AntMemberTask) {
                 boolean hasNextPage = true;
                 int page = 1;
+                // 页数上限 10：列表异常时不再无限翻页，避免每轮把风控窗口拉长
+                int guardPages = 0;
                 do {
-                    jo = new JSONObject(AntMemberRpcCall.queryPointCert(page, 8));
-                    TimeUtil.sleep(500);
-                    if (!MessageUtil.checkResultCode(TAG, jo)) {
+                    if (guardPages++ >= 10) {
                         break;
                     }
-                    hasNextPage = jo.getBoolean("hasNextPage");
+                    if (!consumeBudget(MemberActionBudget.CAT_CERT_PAGE)) {
+                        break;
+                    }
+                    jo = certPage(page, 8);
+                    if (jo == null) {
+                        break;
+                    }
+                    MemberResultPolicy.Outcome initPageOutcome = MemberResultPolicy.classify(jo);
+                    recordOutcome(initPageOutcome);
+                    paceSleep();
+                    if (!MemberResultPolicy.isSuccessLike(initPageOutcome)) {
+                        break;
+                    }
+                    hasNextPage = jo.optBoolean("hasNextPage", false);
                     page++;
-                    JSONArray jaCertList = jo.getJSONArray("certList");
+                    JSONArray jaCertList = jo.optJSONArray("certList");
+                    if (jaCertList == null) {
+                        continue;
+                    }
                     for (int i = 0; i < jaCertList.length(); i++) {
-                        jo = jaCertList.getJSONObject(i);
-                        String bizTitle = jo.getString("bizTitle");
-                        AntMemberTaskListMap.add(bizTitle, bizTitle);
+                        jo = jaCertList.optJSONObject(i);
+                        if (jo == null) {
+                            continue;
+                        }
+                        String bizTitle = jo.optString("bizTitle", "");
+                        if (!bizTitle.isEmpty()) {
+                            AntMemberTaskListMap.add(bizTitle, bizTitle);
+                        }
                     }
                 }
                 while (hasNextPage);
                 
                 jo = new JSONObject(AntMemberRpcCall.queryAllStatusTaskList());
-                if (MessageUtil.checkResultCode(TAG, jo)) {
+                if (MemberResultPolicy.isSuccessLike(MemberResultPolicy.classify(jo))) {
                     JSONArray availableTaskList = jo.optJSONArray("availableTaskList");
                     if (availableTaskList != null) {
                         for (int i = 0; i < availableTaskList.length(); i++) {
@@ -397,7 +521,7 @@ public class AntMember extends BaseAntMember {
                     ModelFields antMember = config.getModelFieldsMap().get("AntMember");
                     SelectModelField AntMemberTaskList = (SelectModelField) antMember.get("AntMemberTaskList");
                     if (AntMemberTaskList == null) {
-                        return;
+                        return false;
                     }
                     
                     // 2~4. 批量写回黑/白名单并保存
@@ -418,12 +542,16 @@ public class AntMember extends BaseAntMember {
             }
             
             if (collectSesame) {
-                jo = new JSONObject(AntMemberRpcCall.queryHome());
-                if (MessageUtil.checkResultCode(TAG, jo)) {
+                jo = memberHome();
+                if (jo != null && MemberResultPolicy.isSuccessLike(MemberResultPolicy.classify(jo))) {
                     JSONObject entrance = jo.getJSONObject("entrance");
                     if (entrance.optBoolean("openApp")) {
+                        if (!consumeBudget(MemberActionBudget.CAT_SESAME_TASK)) {
+                            return true;
+                        }
                         jo = new JSONObject(AntMemberRpcCall.CreditAccumulateStrategyRpcManager());
-                        TimeUtil.sleep(300);
+                        recordOutcome(MemberResultPolicy.classify(jo));
+                        paceSleep();
                         if (MessageUtil.checkResultCode(TAG, jo)) {
                             if (jo.has("data")) {
                                 JSONObject data = jo.getJSONObject("data");
@@ -464,29 +592,56 @@ public class AntMember extends BaseAntMember {
                     ModelFields antMember = config.getModelFieldsMap().get("AntMember");
                     SelectModelField MemberCreditSesameTaskList = (SelectModelField) antMember.get("MemberCreditSesameTaskList");
                     if (MemberCreditSesameTaskList == null) {
-                        return;
+                        return false;
                     }
                     
                     // 2~4. 批量写回黑/白名单并保存
                     MessageUtil.syncTaskBlackList("会员芝麻信用任务芝麻粒", "MemberCreditSesameTaskList", blackList, whiteList, MemberCreditSesameTaskList);
                 }
             }
+            return true;
         }
         catch (Throwable t) {
             Log.err(TAG, "initMemberTaskListMap err:", t);
+            return false;
         }
     }
     
     private void memberSign() {
         try {
-            if (!Status.hasFlagToday("member::sign")) {
-                JSONObject jo = new JSONObject(AntMemberRpcCall.queryMemberSigninCalendar());
-                TimeUtil.sleep(500);
-                if (MessageUtil.checkResultCode(TAG, jo)) {
-                    if (jo.getBoolean("autoSignInSuccess")) {
-                        Log.other("会员任务📅签到[坚持" + jo.getString("signinSumDay") + "天]#获得[" + jo.getString("signinPoint") + "积分]");
+            if (!hasFlag("member::sign")) {
+                if (!consumeBudget(MemberActionBudget.CAT_MEMBER_SIGN)) {
+                    return;
+                }
+                JSONObject jo = signCalendarRaw();
+                if (jo == null) {
+                    return;
+                }
+                MemberResultPolicy.Outcome outcome = MemberResultPolicy.classify(jo);
+                recordOutcome(outcome);
+                paceSleep();
+                if (!MemberResultPolicy.isSuccessLike(outcome)) {
+                    Log.i(TAG, "会员签到未成功: " + outcome + " " + MemberResultPolicy.descOf(jo));
+                    if (MemberResultPolicy.shouldStopDay(outcome)) {
+                        flagDay("member::sign");
                     }
-                    Status.flagToday("member::sign");
+                    return;
+                }
+                // RPC 成功不代表签到完成：只有 autoSignInSuccess=true 才写当日标记，否则下一轮重试
+                if (jo.optBoolean("autoSignInSuccess", false)) {
+                    int signinPoint = jo.optInt("signinPoint", 0);
+                    if (signinPoint > 0) {
+                        TodayLedger.actual("领取积分", signinPoint, "积分", "会员签到实领"
+                                + signinPoint + "积分，连续" + jo.optString("signinSumDay") + "天");
+                    } else {
+                        TodayLedger.detail(TodayLedger.ACTUAL, "会员签到成功，奖励"
+                                + jo.optString("signinPoint", "未知") + "积分");
+                    }
+                    Log.other("会员任务📅签到[坚持" + jo.optString("signinSumDay") + "天]#获得[" + jo.optString("signinPoint") + "积分]");
+                    flagDay("member::sign");
+                    memberCache.invalidate(MemberHomeCache.KEY_SIGN_CALENDAR);
+                } else {
+                    Log.i(TAG, "会员签到 autoSignInSuccess=false，本轮不写当日标记");
                 }
             }
         }
@@ -503,8 +658,11 @@ public class AntMember extends BaseAntMember {
         try {
             boolean anyFetched = false;
             for (int p = 1; p <= page; p++) {
-                JSONObject jo = new JSONObject(AntMemberRpcCall.queryPointCert(p, pageSize));
-                if (!MessageUtil.checkResultCode(TAG, jo)) {
+                if (!consumeBudget(MemberActionBudget.CAT_CERT_PAGE)) {
+                    return TaskAttemptPolicy.ProbeResult.UNKNOWN;
+                }
+                JSONObject jo = certPage(p, pageSize);
+                if (jo == null || !MemberResultPolicy.isSuccessLike(MemberResultPolicy.classify(jo))) {
                     continue;
                 }
                 anyFetched = true;
@@ -527,43 +685,94 @@ public class AntMember extends BaseAntMember {
         }
     }
 
+    /**
+     * 领取积分凭证：按页迭代（最多 12 页），任一条领取失败仍走「待领列表复核 → 自动拉黑」收口。
+     * <p>尾页失败同样返回 false：调用方不会写 {@code queryPointCertDone}，下一轮可继续补领剩余页。
+     */
     private boolean queryPointCert(int page, int pageSize) {
+        int current = page;
+        int pages = 0;
+        Set<String> handledIds = new HashSet<>();
         try {
-            JSONObject jo = new JSONObject(AntMemberRpcCall.queryPointCert(page, pageSize));
-            TimeUtil.sleep(500);
-            if (!MessageUtil.checkResultCode(TAG, jo)) {
-                Log.i(TAG, "queryPointCert page=" + page + " 接口返回失败");
-                return false;
-            }
-            boolean hasNextPage = jo.getBoolean("hasNextPage");
-            JSONArray jaCertList = jo.getJSONArray("certList");
-            Log.i(TAG, "queryPointCert page=" + page + " certList.size=" + jaCertList.length() + " hasNextPage=" + hasNextPage);
-            for (int i = 0; i < jaCertList.length(); i++) {
-                jo = jaCertList.getJSONObject(i);
-                String bizTitle = jo.getString("bizTitle");
-                //黑名单任务跳过
-                if (AntMemberTaskList.getValue().contains(bizTitle)) {
-                    continue;
+            while (pages++ < 12) {
+                if (!consumeBudget(MemberActionBudget.CAT_CERT_PAGE)) {
+                    return false;
                 }
-                String id = jo.getString("id");
-                int pointAmount = jo.getInt("pointAmount");
-                jo = new JSONObject(AntMemberRpcCall.receivePointByUser(id));
-                if (MessageUtil.checkResultCode(TAG, jo)) {
-                    Log.other("会员任务🎖️领取[" + bizTitle + "]奖励#获得[" + pointAmount + "积分]");
-                } else {
-                    // 领奖收口：先按积分凭证列表复核"已领到"，未确认才交自动拉黑（顺序由 TaskAward 固定）
-                    // 失败响应另存 final：jo 在循环里会被反复赋值，不能直接被 lambda 捕获
-                    final JSONObject failJo = jo;
-                    TaskAward.confirmReceivedOrBlackList("会员任务🎖️领取",
-                            k -> probePointCertStatus(page, pageSize, id), id, bizTitle,
-                            () -> MessageUtil.checkResultCodeAndMarkTaskBlackList("AntMemberTaskList", bizTitle, failJo),
-                            msg -> Log.other(msg));
+                JSONObject pageJo = certPage(current, pageSize);
+                MemberResultPolicy.Outcome pageOutcome = MemberResultPolicy.classify(pageJo);
+                recordOutcome(pageOutcome);
+                paceSleep();
+                if (!MemberResultPolicy.isSuccessLike(pageOutcome)) {
+                    Log.i(TAG, "queryPointCert page=" + current + " 接口返回失败: " + pageOutcome);
+                    if (MemberResultPolicy.shouldStopDay(pageOutcome)) {
+                        flagDay("MemberTask::queryPointCertDone");
+                    }
+                    return false;
                 }
+                boolean hasNextPage = pageJo.optBoolean("hasNextPage", false);
+                JSONArray jaCertList = pageJo.optJSONArray("certList");
+                if (jaCertList == null) {
+                    jaCertList = new JSONArray();
+                }
+                Log.i(TAG, "queryPointCert page=" + current + " certList.size=" + jaCertList.length() + " hasNextPage=" + hasNextPage);
+                for (int i = 0; i < jaCertList.length(); i++) {
+                    JSONObject cert = jaCertList.optJSONObject(i);
+                    if (cert == null) {
+                        continue;
+                    }
+                    String bizTitle = cert.optString("bizTitle", "");
+                    //黑名单任务跳过
+                    if (AntMemberTaskList.getValue().contains(bizTitle)) {
+                        continue;
+                    }
+                    String id = cert.optString("id", "");
+                    int pointAmount = cert.optInt("pointAmount", 0);
+                    if (id.isEmpty() || !handledIds.add(id)) {
+                        continue;
+                    }
+                    if (!consumeBudget(MemberActionBudget.CAT_CERT_RECEIVE)) {
+                        return false;
+                    }
+                    JSONObject recJo = parseQuiet(AntMemberRpcCall.receivePointByUser(id));
+                    MemberResultPolicy.Outcome recOutcome = MemberResultPolicy.classify(recJo);
+                    recordOutcome(recOutcome);
+                    if (MemberResultPolicy.isSuccessLike(recOutcome)) {
+                        memberCache.invalidatePrefix(MemberHomeCache.PREFIX_CERT_PAGE);
+                        TodayLedger.actual("领取积分", pointAmount, "积分", "[" + bizTitle + "]实领"
+                                + pointAmount + "积分");
+                        Log.other("会员任务🎖️领取[" + bizTitle + "]奖励#获得[" + pointAmount + "积分]");
+                    } else if (MemberResultPolicy.shouldStopLoop(recOutcome)) {
+                        Log.i(TAG, "queryPointCert 领取[" + bizTitle + "]命中" + recOutcome + "，本轮停止");
+                        if (MemberResultPolicy.shouldStopDay(recOutcome)) {
+                            flagDay("MemberTask::queryPointCertDone");
+                        }
+                        return false;
+                    } else {
+                        // 领奖收口：先按积分凭证列表复核"已领到"，未确认才交自动拉黑（顺序由 TaskAward 固定）
+                        // 失败响应另存 final：jo 在循环里会被反复赋值，不能直接被 lambda 捕获
+                        final JSONObject failJo = recJo == null ? new JSONObject() : recJo;
+                        final int pageIndex = current;
+                        boolean confirmed = TaskAward.confirmReceivedOrBlackList("会员任务🎖️领取",
+                                k -> probePointCertStatus(pageIndex, pageSize, id), id, bizTitle,
+                                () -> MessageUtil.checkResultCodeAndMarkTaskBlackList("AntMemberTaskList", bizTitle, failJo),
+                                msg -> Log.other(msg));
+                        if (confirmed) {
+                            memberCache.invalidatePrefix(MemberHomeCache.PREFIX_CERT_PAGE);
+                            TodayLedger.actual("领取积分", pointAmount, "积分", "[" + bizTitle
+                                    + "]经待领列表确认实领" + pointAmount + "积分");
+                        } else {
+                            TodayLedger.failure("积分领取[" + bizTitle + "]：" + failJo.optString("desc",
+                                    failJo.optString("resultDesc", failJo.optString("resultCode", "未返回原因"))));
+                        }
+                    }
+                }
+                if (!hasNextPage) {
+                    return true;
+                }
+                current++;
             }
-            if (hasNextPage) {
-                queryPointCert(page + 1, pageSize);
-            }
-            return true;
+            Log.i(TAG, "queryPointCert 已达页数上限，剩余页次轮继续");
+            return false;
         }
         catch (Throwable t) {
             Log.err(TAG, "queryPointCert err:", t);
@@ -678,11 +887,11 @@ public class AntMember extends BaseAntMember {
                 return;
             }
             // 收取随签到：待收的票是签到等行为攒下的，归在「签到」这一路
-            boolean needCollect = doSignIn && !Status.hasFlagToday("goldTicket::collect");
-            boolean needSignIn = doSignIn && !Status.hasFlagToday("goldTicket::sign");
-            boolean needHomeCheck = doTask && !Status.hasFlagToday("goldTicket::home");
-            boolean needWelfare = doTask && !Status.hasFlagToday("goldTicket::welfare");
-            boolean needConsume = doConsume && !Status.hasFlagToday("goldTicket::consume");
+            boolean needCollect = doSignIn && !hasFlag("goldTicket::collect");
+            boolean needSignIn = doSignIn && !hasFlag("goldTicket::sign");
+            boolean needHomeCheck = doTask && !hasFlag("goldTicket::home");
+            boolean needWelfare = doTask && !hasFlag("goldTicket::welfare");
+            boolean needConsume = doConsume && !hasFlag("goldTicket::consume");
             if (!needCollect && !needSignIn && !needHomeCheck && !needWelfare && !needConsume) {
                 Log.i("黄金票🎫[今日已处理，跳过]");
                 return;
@@ -699,11 +908,15 @@ public class AntMember extends BaseAntMember {
                     Log.error("黄金票🎫[首页查询失败]跳过签到与收取");
                 } else {
                     if (needCollect) {
-                        doGoldTicketCollect(home);
-                        Status.flagToday("goldTicket::collect");
+                        // 收取成功才写当日标记：失败/风控留到下一轮，避免整天不再收取
+                        if (doGoldTicketCollect(home)) {
+                            flagDay("goldTicket::collect");
+                            memberCache.invalidate(MemberHomeCache.KEY_GOLD_TICKET_HOME);
+                        }
                     }
                     if (needSignIn && doGoldTicketSignIn(home)) {
-                        Status.flagToday("goldTicket::sign");
+                        flagDay("goldTicket::sign");
+                        memberCache.invalidate(MemberHomeCache.KEY_GOLD_TICKET_HOME);
                     }
                 }
             }
@@ -713,12 +926,12 @@ public class AntMember extends BaseAntMember {
                 if (home == null) {
                     Log.error("黄金票🎫[首页查询失败]跳过任务扫描");
                 } else if (handleGoldTicketHomeTasks(home, handledTitles)) {
-                    Status.flagToday("goldTicket::home");
+                    flagDay("goldTicket::home");
                 }
             }
             if (needWelfare) {
                 if (handleGoldTicketWelfareTasks(handledTitles)) {
-                    Status.flagToday("goldTicket::welfare");
+                    flagDay("goldTicket::welfare");
                 }
             }
             if (needConsume) {
@@ -731,26 +944,23 @@ public class AntMember extends BaseAntMember {
 
     /**
      * 黄金票系接口只返回 success:true（无 desc / resultCode），而 checkResultCode 要求 desc="处理成功"，
-     * 会把这些响应全部误判为失败；故这里以 success/isSuccess 为准，再回退通用判定。
+     * 会把这些响应全部误判为失败；故先按结果分级判定，再回退通用判定。
      */
     private static boolean goldTicketOk(String tag, JSONObject jo) {
         if (jo == null) {
             return false;
         }
-        if (jo.optBoolean("success") || jo.optBoolean("isSuccess")) {
+        if (MemberResultPolicy.isSuccessLike(MemberResultPolicy.classify(jo))) {
             return true;
         }
         return MessageUtil.checkResultCode(tag, jo);
     }
 
+    /** 黄金票首页：轮内复用快照，收取/签到/任务/消费后由调用方按 key 失效。 */
     private JSONObject queryGoldTicketHome() {
         try {
-            String res = AntMemberRpcCall.queryGoldTicketHome();
-            if (res == null || res.isEmpty()) {
-                return null;
-            }
-            JSONObject jo = new JSONObject(res);
-            if (!goldTicketOk(TAG, jo)) {
+            JSONObject jo = cachedJson(MemberHomeCache.KEY_GOLD_TICKET_HOME, AntMemberRpcCall::queryGoldTicketHome);
+            if (jo == null || !goldTicketOk(TAG, jo)) {
                 return null;
             }
             return jo;
@@ -783,6 +993,9 @@ public class AntMember extends BaseAntMember {
 
     private boolean doGoldTicketSignIn(JSONObject home) {
         try {
+            if (!consumeBudget(MemberActionBudget.CAT_GOLD_SIGN)) {
+                return true;
+            }
             JSONObject assetInfo = getGoldTicketAssetInfo(home);
             boolean canSign = assetInfo != null && assetInfo.optBoolean("canSign", false);
             if (!canSign) {
@@ -792,6 +1005,8 @@ public class AntMember extends BaseAntMember {
             Log.i("黄金票🎫[准备签到]");
             boolean signSuccess = false;
             int collectCount = doGoldTicketIndexCollect("签到尝试");
+            // 收取后首页内容已变，失效快照再复查
+            memberCache.invalidate(MemberHomeCache.KEY_GOLD_TICKET_HOME);
             JSONObject refreshed = queryGoldTicketHome();
             if (refreshed != null) {
                 JSONObject ra = getGoldTicketAssetInfo(refreshed);
@@ -804,6 +1019,8 @@ public class AntMember extends BaseAntMember {
             }
             if (!signSuccess) {
                 String signRes = AntMemberRpcCall.welfareCenterTrigger("SIGN");
+                recordOutcome(MemberResultPolicy.classify(parseQuiet(signRes)));
+                paceSleep();
                 if (signRes != null && !signRes.isEmpty()) {
                     JSONObject signJson = new JSONObject(signRes);
                     if (goldTicketOk(TAG, signJson)) {
@@ -816,6 +1033,7 @@ public class AntMember extends BaseAntMember {
                             }
                         }
                         refreshGoldTicketWelfareCenter("签到");
+                        memberCache.invalidate(MemberHomeCache.KEY_GOLD_TICKET_HOME);
                         JSONObject refreshed2 = queryGoldTicketHome();
                         JSONObject ra2 = refreshed2 != null ? getGoldTicketAssetInfo(refreshed2) : null;
                         signSuccess = refreshed2 != null && (ra2 == null || !ra2.optBoolean("canSign", false));
@@ -838,7 +1056,12 @@ public class AntMember extends BaseAntMember {
     }
 
     private int doGoldTicketIndexCollect(String source) {
+        if (!consumeBudget(MemberActionBudget.CAT_GOLD_COLLECT)) {
+            return 0;
+        }
         String needleResponse = AntMemberRpcCall.goldTicketIndexCollect();
+        recordOutcome(MemberResultPolicy.classify(parseQuiet(needleResponse)));
+        paceSleep();
         if (needleResponse != null && !needleResponse.isEmpty()) {
             return logGoldTicketCollectResponse(needleResponse, source);
         }
@@ -909,20 +1132,27 @@ public class AntMember extends BaseAntMember {
         }
     }
 
-    private void doGoldTicketCollect(JSONObject home) {
+    /**
+     * 首页场景收取。
+     *
+     * @return 是否已完成收取（无可收或收取到奖励）；异常/接口失败返回 false，调用方不写当日标记
+     */
+    private boolean doGoldTicketCollect(JSONObject home) {
         try {
             JSONObject assetInfo = getGoldTicketAssetInfo(home);
             JSONObject toBeCollectInfo = assetInfo != null ? assetInfo.optJSONObject("toBeCollectInfo") : null;
             int totalProfitValue = toBeCollectInfo != null ? toBeCollectInfo.optInt("totalProfitValue", 0) : 0;
             if (totalProfitValue <= 0) {
-                return;
+                return true;
             }
             int collectCount = doGoldTicketIndexCollect("场景收取");
             if (collectCount == 0) {
                 Log.i("黄金票🎫[场景收取]暂无可领取奖励");
             }
+            return true;
         } catch (Throwable t) {
             Log.printStackTrace(TAG, t);
+            return false;
         }
     }
 
@@ -1125,6 +1355,12 @@ public class AntMember extends BaseAntMember {
             if (handledTitles != null && !handledTitles.add(title)) {
                 continue;
             }
+            if (!consumeBudget(MemberActionBudget.CAT_GOLD_TASK)) {
+                break;
+            }
+            if (!GUARD.tryRequest("goldTask", taskId)) {
+                continue;
+            }
             String amount = task.optString("amount");
             if (isGoldTicketSignupRequired(status)) {
                 String triggerRes = AntMemberRpcCall.goldBillTaskTrigger(taskId);
@@ -1135,11 +1371,15 @@ public class AntMember extends BaseAntMember {
                     continue;
                 }
                 Log.i("黄金票🎫[" + source + "任务报名成功]#" + title);
-                TimeUtil.sleep(500);
+                recordOutcome(MemberResultPolicy.classify(triggerJson));
+                paceSleep();
             }
             // 推送响应只有 success，没有回执也没有金额：这里只能记「已提交」，
             // 是否真完成交给随后的复查（复查未完成即进黑名单）
-            if (pushGoldTicketTask(taskId) != null) {
+            JSONObject pushed = pushGoldTicketTask(taskId);
+            recordOutcome(MemberResultPolicy.classify(pushed));
+            paceSleep();
+            if (pushed != null) {
                 Log.other("黄金票🎫[" + source + "任务已提交]#" + title
                         + (amount.isEmpty() ? "" : "#可得[" + amount + "份]"));
             } else {
@@ -1179,6 +1419,8 @@ public class AntMember extends BaseAntMember {
         try {
             JSONArray todo = extractGoldTicketHomeTodoTasks(home);
             processGoldTicketTasks(todo, "首页", GoldTicketTaskList.getValue(), handledTitles);
+            // 任务提交后首页状态已变，失效快照再复查
+            memberCache.invalidate(MemberHomeCache.KEY_GOLD_TICKET_HOME);
             JSONObject refreshed = queryGoldTicketHome();
             if (refreshed == null) {
                 Log.other("黄金票🎫[首页任务复查失败]暂不写入今日完成");
@@ -1226,8 +1468,13 @@ public class AntMember extends BaseAntMember {
     private void doGoldTicketConsume() {
         boolean consumeDone = false;
         try {
+            if (!consumeBudget(MemberActionBudget.CAT_GOLD_CONSUME)) {
+                return;
+            }
             Log.i("黄金票🎫[准备检查余额及提取]");
             String queryRes = AntMemberRpcCall.queryConsumeHome();
+            recordOutcome(MemberResultPolicy.classify(parseQuiet(queryRes)));
+            paceSleep();
             if (queryRes == null || queryRes.isEmpty()) {
                 return;
             }
@@ -1300,6 +1547,8 @@ public class AntMember extends BaseAntMember {
             Log.i("黄金票🎫[开始提取]#计划[" + extractAmount + "份]预计[" + exchangeMoney
                     + "元]持有[" + availableAmount + "]");
             String submitRes = AntMemberRpcCall.submitConsume(extractAmount, productId, bonusAmount);
+            recordOutcome(MemberResultPolicy.classify(parseQuiet(submitRes)));
+            paceSleep();
             if (submitRes == null || submitRes.isEmpty()) {
                 Log.error("黄金票🎫[提取失败]接口无返回");
                 return;
@@ -1326,7 +1575,7 @@ public class AntMember extends BaseAntMember {
             Log.printStackTrace(TAG, t);
         } finally {
             if (consumeDone) {
-                Status.flagToday("goldTicket::consume");
+                flagDay("goldTicket::consume");
             }
         }
     }
@@ -1336,8 +1585,8 @@ public class AntMember extends BaseAntMember {
      */
     private void handleGrowthGuideTasks() {
         try {
-            JSONObject jo = new JSONObject(AntMemberRpcCall.queryHome());
-            if (!MessageUtil.checkResultCode(TAG, jo)) {
+            JSONObject jo = memberHome();
+            if (jo == null || !MemberResultPolicy.isSuccessLike(MemberResultPolicy.classify(jo))) {
                 return;
             }
             JSONObject root = new JSONObject(AntMemberRpcCall.queryGrowthBehaviorToDoList());
@@ -1554,7 +1803,8 @@ public class AntMember extends BaseAntMember {
     public static void batchReceivePointBall() {
         try {
             JSONObject jsonObject = new JSONObject(AntMemberRpcCall.batchReceivePointBall());
-            if (MessageUtil.checkSuccess(TAG, jsonObject)) {
+            if (MemberResultPolicy.isSuccessLike(MemberResultPolicy.classify(jsonObject))) {
+                memberCache.invalidate(MemberHomeCache.KEY_POINT_BALL_LIST);
                 JSONObject dataObj = jsonObject.getJSONObject("data");
                 String totalAmount = dataObj.getString("totalAmount");
                 Log.other("游戏中心🎮批量领取#获得[" + totalAmount + "玩乐豆]");
@@ -1573,7 +1823,7 @@ public class AntMember extends BaseAntMember {
     public static boolean dailySignIn() {
         try {
             JSONObject jsonObject = new JSONObject(AntMemberRpcCall.continueSignIn());
-            if (MessageUtil.checkSuccess(TAG, jsonObject)) {
+            if (MemberResultPolicy.isSuccessLike(MemberResultPolicy.classify(jsonObject))) {
                 JSONObject toastModule = jsonObject.getJSONObject("data").getJSONObject("autoSignInToastModule");
                 String desc = toastModule.getString("desc");
                 String beanNum = desc.substring(desc.indexOf("玩乐豆+") + 4);
@@ -1619,7 +1869,7 @@ public class AntMember extends BaseAntMember {
             // 任务未完成且需要报名（needSignUp 可能缺字段，用 optBoolean 避免整条任务被异常打断）
             if ("NOT_DONE".equals(taskStatus) && taskObj.optBoolean("needSignUp", false)) {
                 JSONObject jsonObject = new JSONObject(AntMemberRpcCall.doTaskSignup(taskId));
-                if (!MessageUtil.checkSuccess(TAG, jsonObject)) {
+                if (!MemberResultPolicy.isSuccessLike(MemberResultPolicy.classify(jsonObject))) {
                     //检查并标记黑名单任务
                     MessageUtil.checkResultCodeAndMarkTaskBlackList("AntMemberTaskList", subTitle, jsonObject);
                     return;
@@ -1645,7 +1895,7 @@ public class AntMember extends BaseAntMember {
     private Outcome attemptDoTask(JSONObject taskObj, String taskId, String subTitle, String actionType, int prizeAmount) {
         try {
             JSONObject doTaskjo = new JSONObject(AntMemberRpcCall.doTaskSend(taskId));
-            if (MessageUtil.checkSuccess(TAG, doTaskjo)) {
+            if (MemberResultPolicy.isSuccessLike(MemberResultPolicy.classify(doTaskjo))) {
                 Log.other("游戏中心🎮完成任务[" + subTitle + "]#待领[" + prizeAmount + "玩乐豆]");
                 return Outcome.DONE;
             }
@@ -1798,50 +2048,684 @@ public class AntMember extends BaseAntMember {
         }
     }
     
+
+    /** 保留服务端落账所需等待，同时先走统一节拍；熔断后不再等待。 */
+    private static void gameCenterPause(long interval) {
+        if (PACER.isStopped()) {
+            return;
+        }
+        long start = System.currentTimeMillis();
+        paceSleep();
+        if (PACER.isStopped()) {
+            return;
+        }
+        long remaining = interval - (System.currentTimeMillis() - start);
+        if (remaining > 0) {
+            TimeUtil.sleep(remaining);
+        }
+    }
+
+    /** 新增游戏中心链路统一走会员每日预算、轮内同 key 上限、结果分级与节拍。 */
+    private static JSONObject gameCenterRpc(String category, String key,
+                                            java.util.function.Supplier<String> rpc) {
+        if (PACER.isStopped() || !GUARD.tryRequest("gameCenter", key, 48) || !consumeBudget(category)) {
+            return new JSONObject();
+        }
+        try {
+            JSONObject jo = new JSONObject(rpc.get());
+            boolean allowed = recordOutcome(MemberResultPolicy.classify(jo));
+            paceSleep();
+            return allowed ? jo : new JSONObject();
+        } catch (Throwable t) {
+            recordOutcome(MemberResultPolicy.Outcome.RETRYABLE);
+            paceSleep();
+            Log.err(TAG, "gameCenterRpc err[" + key + "]:", t);
+            return new JSONObject();
+        }
+    }
+
+    /** 游戏索引首页查询：供 GameTask 后台刷新复用，不绕过会员请求闸门。 */
+    public static String queryGameIndexHome(String data) {
+        return gameCenterRpc(MemberActionBudget.CAT_GAME_P2E_POLL, "indexHome",
+                () -> ApplicationHook.requestString("com.alipay.gamecenterhome.biz.rpc.queryHomePage", data)).toString();
+    }
+
+    /** 游戏索引信息流查询：页码进入同 key，防止翻页失控。 */
+    public static String queryGameIndexFeeds(String data, int page) {
+        return gameCenterRpc(MemberActionBudget.CAT_GAME_P2E_POLL, "indexFeeds::" + page,
+                () -> ApplicationHook.requestString("com.alipay.gamecenterhome.biz.rpc.gameFeedsQuery", data)).toString();
+    }
+
     /**
-     * 游戏中心（会员场景 xlyy_WJCNJT）宝箱领取：任务流条目无 taskId/taskStatus，不对其发完成请求，
-     * 宝箱由游戏侧上报才 +1，只领首页有待领的（上限 {@code dailyTaskCertCntUpperLimit}）；
-     * 任务名仍进「会员任务」黑名单候选供手动剔除。
+     * 游戏中心首页「试玩任意一个游戏xx秒，得xx积分」浮球时长任务：不真等倒计时也不刷动作码，
+     * 提交服务端下发的签名参数后回读首页确认任务项消失或更换，才按服务端下发积分数记结果。
+     * <p>挂在已有「游戏中心」开关下；黑名单只按任务标题拦截本条积分试玩。
+     */
+    private void handleGameCenterBrowseTask() {
+        boolean candidateChanged = false;
+        try {
+            AntMemberTaskListMap.load();
+            for (int round = 0; round < 3; round++) {
+                JSONObject homeJo = gameCenterRpc(MemberActionBudget.CAT_GAME_P2E_POLL, "home", AntMemberRpcCall::gameCenterHomePage);
+                if (!MessageUtil.checkSuccess(TAG, homeJo)) {
+                    Log.i(TAG, "游戏中心首页查询失败，积分试玩任务留待下轮");
+                    return;
+                }
+                JSONObject data = homeJo.optJSONObject("data");
+                JSONObject bvo = data == null ? null : data.optJSONObject("browseTaskVO");
+                if (bvo == null) {
+                    return;
+                }
+                String ext = bvo.optString("sceneExtInfo", "").trim();
+                String taskId = bvo.optString("taskId", "").trim();
+                String title = bvo.optString("taskTitle", "试玩得积分").trim();
+                if (ext.isEmpty()) {
+                    return;
+                }
+                if (AntMemberTaskListMap.get(title) == null) {
+                    AntMemberTaskListMap.add(title, title);
+                    candidateChanged = true;
+                }
+                if (AntMemberTaskList.getValue().contains(title) || TaskAlternative.isTransactionTask(title)) {
+                    Log.i(TAG, "游戏中心积分试玩[" + title + "]按黑名单或交易规则跳过");
+                    return;
+                }
+                String flag = "member::gcBrowseTask::" + (taskId.isEmpty() ? title : taskId);
+                if (Status.hasFlagToday(flag)) {
+                    return;
+                }
+                int amount = 0;
+                try {
+                    amount = new JSONObject(ext).optInt("amount", 0);
+                } catch (Throwable ignored) {
+                }
+                JSONObject subJo = gameCenterRpc(MemberActionBudget.CAT_GAME_P2E_ACT, "browse::" + taskId,
+                        () -> AntMemberRpcCall.completeGameCenterBrowseTask(
+                                data.optString("sceneId", "xlyy_WJCNJT"), ext));
+                if (!MessageUtil.checkSuccess(TAG, subJo)) {
+                    Log.i(TAG, "游戏中心积分试玩提交未成功[" + title + "]，下轮再试");
+                    return;
+                }
+                Status.flagToday(flag);
+                gameCenterPause(1500);
+                // 回读首页确认该签名任务项已消失或更换
+                JSONObject checkJo = gameCenterRpc(MemberActionBudget.CAT_GAME_P2E_POLL, "home", AntMemberRpcCall::gameCenterHomePage);
+                boolean confirmed = false;
+                if (MessageUtil.checkSuccess(TAG, checkJo)) {
+                    JSONObject checkData = checkJo.optJSONObject("data");
+                    JSONObject cur = checkData == null ? null : checkData.optJSONObject("browseTaskVO");
+                    if (cur == null) {
+                        confirmed = true;
+                    } else {
+                        String curExt = cur.optString("sceneExtInfo", "");
+                        String curId = cur.optString("taskId", "");
+                        confirmed = (!curExt.isEmpty() && !curExt.equals(ext))
+                                || (!taskId.isEmpty() && !curId.isEmpty() && !curId.equals(taskId));
+                    }
+                }
+                if (!confirmed) {
+                    Log.other("会员游戏中心⚠️未完成[" + title + "]，本次未确认完成");
+                    return;
+                }
+                if (amount > 0) {
+                    Log.other("会员游戏中心🎖️完成[" + title + "]#获得[" + amount + "积分]");
+                } else {
+                    Log.other("会员游戏中心🎖️完成[" + title + "]");
+                }
+                gameCenterPause(800);
+            }
+        } catch (Throwable t) {
+            Log.err(TAG, "handleGameCenterBrowseTask err:", t);
+        } finally {
+            if (candidateChanged) {
+                AntMemberTaskListMap.save();
+            }
+        }
+    }
+
+    /**
+     * 游戏中心宝箱开启：一次批量开全部待开宝箱可能出现部分失败，需循环回读直至全部开启；
+     * 宝箱当日 23:59:59 失效，即使已达 30 个获取上限也必须把未开的开掉。
+     */
+
+    /**
+     * 游戏中心宝箱开启：一次批量开全部待开宝箱可能出现部分失败，需循环回读直至全部开启；
+     * 宝箱当日 23:59:59 失效，即使已达 30 个获取上限也必须把未开的开掉。
      */
     public void gameCenterTaskPrize() {
         try {
-            JSONObject homeJo = new JSONObject(AntMemberRpcCall.gameCenterHomePage());
-            if (!MessageUtil.checkSuccess(TAG, homeJo)) {
-                Log.record("游戏中心首页异常：" + homeJo);
+            int openedTotal = 0, prevNeedCnt = -1, stuckRounds = 0;
+            boolean remain = false, attempted = false;
+            for (int pass = 0; pass < 6; pass++) {
+                JSONObject homeJo = gameCenterRpc(MemberActionBudget.CAT_GAME_P2E_POLL, "home", AntMemberRpcCall::gameCenterHomePage);
+                if (!MessageUtil.checkSuccess(TAG, homeJo)) {
+                    Log.i(TAG, "游戏中心首页查询失败，宝箱留待下轮开启");
+                    return;
+                }
+                JSONObject homeData = homeJo.optJSONObject("data");
+                JSONObject taskModule = homeData == null ? null : homeData.optJSONObject("taskModule");
+                if (taskModule == null) {
+                    return;
+                }
+                int beforeCnt = taskModule.optInt("needReceiveTaskCertCnt", 0);
+                boolean needReceive = homeData.has("taskPrizePopup") || taskModule.optBoolean("needReceive", false)
+                        || beforeCnt > 0;
+                if (prevNeedCnt >= 0) {
+                    int delta = prevNeedCnt - beforeCnt;
+                    if (delta > 0) {
+                        openedTotal += delta;
+                        stuckRounds = 0;
+                    } else if (needReceive) {
+                        stuckRounds++;
+                    }
+                }
+                prevNeedCnt = beforeCnt;
+                if (!needReceive) {
+                    remain = false;
+                    break;
+                }
+                remain = true;
+                if (pass >= 2 && stuckRounds >= 2) {
+                    break;
+                }
+                attempted = true;
+                JSONObject receiveJo = gameCenterRpc(MemberActionBudget.CAT_GAME_PRIZE, "batchPrize", AntMemberRpcCall::batchReceiveTaskPrize);
+                if (!MessageUtil.checkSuccess(TAG, receiveJo)) {
+                    Log.i(TAG, "游戏中心宝箱批量开启本次未成功，准备重试");
+                }
+                gameCenterPause(1500);
+            }
+            if (remain && prevNeedCnt >= 0) {
+                // 循环耗尽时再回读一次，拿最新剩余待开数修正开启个数
+                JSONObject endJo = gameCenterRpc(MemberActionBudget.CAT_GAME_P2E_POLL, "home", AntMemberRpcCall::gameCenterHomePage);
+                if (MessageUtil.checkSuccess(TAG, endJo)) {
+                    JSONObject data = endJo.optJSONObject("data");
+                    JSONObject tm = data == null ? null : data.optJSONObject("taskModule");
+                    if (tm != null) {
+                        int endCnt = tm.optInt("needReceiveTaskCertCnt", 0);
+                        if (prevNeedCnt > endCnt) {
+                            openedTotal += (prevNeedCnt - endCnt);
+                        }
+                        remain = data.has("taskPrizePopup") || tm.optBoolean("needReceive", false) || endCnt > 0;
+                    }
+                }
+            }
+            if (openedTotal > 0) {
+                Log.other("游戏中心🎁开启宝箱[" + openedTotal + "个]" + (remain ? "，部分暂未开启" : ""));
+            } else if (remain && attempted) {
+                Log.other("游戏中心⚠️未完成宝箱开启，本次暂未开启");
+            }
+        } catch (Throwable t) {
+            Log.err(TAG, "gameCenterTaskPrize err:", t);
+        }
+    }
+
+
+    private static final String GC_WAR_SCENE = "xlyy_WJCNJT";
+    private static final String GC_WAR_SOURCE = "zfbhy_mc_xhtwte45";
+
+    /**
+     * 游戏中心战令宝箱任务：只处理主阶梯中的 GAME_ACTION（充值 GAME_PAY 一律不做）。
+     * 必须先上报本场景游玩会话再逐次发厂商动作码（缺会话会卡末格），每次间隔后回读组件进度确认推进与完成；
+     * 满每日宝箱上限即停推进（规则满额后继续做无收益），推进超时预算保护会员主流程。
+     */
+    private void handleGameCenterWarOrderTasks() {
+        try {
+            if (gameCenterChestLimitReached()) {
+                Log.i(TAG, "游戏中心宝箱已达今日上限，跳过战令任务推进");
                 return;
             }
-            JSONObject homeData = homeJo.optJSONObject("data");
-            JSONObject taskModule = homeData == null ? null : homeData.optJSONObject("taskModule");
-            if (taskModule == null) {
+            List<JSONObject> candidates = collectGameCenterWarCandidates();
+            if (candidates.isEmpty()) {
+                Log.i(TAG, "游戏中心本轮未取到带宝箱战令的候选游戏");
                 return;
             }
-            if (taskModule.optBoolean("reachTaskCertLimit", false)) {
-                Log.record("游戏中心宝箱已达今日上限（"
-                        + taskModule.optString("taskProgressDesc", GAME_CENTER_CERT_LIMIT + "/天") + "）");
-                return;
+            // 已收录厂商映射的游戏排前，确保最快推进已验证可达满宝箱的游戏
+            List<JSONObject> ordered = new ArrayList<>();
+            for (JSONObject c : candidates) {
+                if (GameTask.matchAppId(c.optString("appId")) != null) {
+                    ordered.add(c);
+                }
             }
-            boolean needReceive = homeData.has("taskPrizePopup") || taskModule.optBoolean("needReceive", false)
-                    || taskModule.optInt("needReceiveTaskCertCnt", 0) > 0;
-            if (!needReceive) {
-                return;
+            for (JSONObject c : candidates) {
+                if (GameTask.matchAppId(c.optString("appId")) == null) {
+                    ordered.add(c);
+                }
             }
 
-            JSONObject receiveJo = new JSONObject(AntMemberRpcCall.batchReceiveTaskPrize());
-            if (!MessageUtil.checkSuccess(TAG, receiveJo)) {
-                Log.record("游戏中心宝箱领取失败：" + receiveJo);
-                return;
-            }
-            JSONObject receiveData = receiveJo.optJSONObject("data");
-            JSONObject prizePopup = receiveData == null ? null : receiveData.optJSONObject("prizePopup");
-            String tip = prizePopup == null ? "" : prizePopup.optString("subTitle", "").trim();
-            if (tip.isEmpty() && prizePopup != null) {
-                tip = prizePopup.optString("actionText", "").trim();
-            }
-            String desc = taskModule.optString("taskProgressDesc", "").trim();
-            Log.other("游戏中心🎁[领取宝箱]" + (tip.isEmpty() ? "" : "#" + tip) + (desc.isEmpty() ? "" : "#" + desc));
+            long deadline = System.currentTimeMillis() + 4 * 60_000L;
+            Set<String> loggedDone = new HashSet<>();
+            Set<String> blackSet = AntMemberTaskList.getValue();
+
+            for (JSONObject cand : ordered) {
+                if (Thread.currentThread().isInterrupted() || System.currentTimeMillis() >= deadline) {
+                    break;
+                }
+                if (gameCenterChestLimitReached()) {
+                    Log.i(TAG, "游戏中心宝箱已达今日获取上限，停止推进战令任务");
+                    break;
+                }
+                String appId = cand.optString("appId", "");
+                String gameName = cand.optString("name", appId);
+                if (appId.isEmpty() || Status.hasFlagToday("member::gcWoNoVendor::" + appId)) {
+                    continue;
+                }
+                if (blackSet != null && blackSet.contains(gameName)) {
+                    Log.i(TAG, "游戏中心战令游戏[" + gameName + "]按黑名单跳过");
+                    continue;
+                }
+                JSONArray mainTasks = queryGameCenterMainTasks(appId);
+                if (mainTasks == null || mainTasks.length() == 0) {
+                    continue;
+                }
+
+                LinkedHashMap<String, List<JSONObject>> groups = new LinkedHashMap<>();
+                Map<String, String> rewardByTaskId = new LinkedHashMap<>();
+                for (int i = 0; i < mainTasks.length(); i++) {
+                    JSONObject t = mainTasks.optJSONObject(i);
+                    if (t == null || !"GAME_ACTION".equals(t.optString("taskType"))) {
+                        continue;
+                    }
+                    String tName = t.optString("taskName", "");
+                    String tDesc = t.optString("taskDesc", "");
+                    if (tName.contains("充值") || tName.contains("支付") || tDesc.contains("充值")) {
+                        continue;
+                    }
+                    if (blackSet != null && blackSet.contains(gameName + "·" + tName)) {
+                        continue;
+                    }
+                    String taskId = t.optString("taskId", "");
+                    int hash = taskId.indexOf('#');
+                    String baseAction = hash > 0 ? taskId.substring(0, hash) : taskId;
+                    if (baseAction.isEmpty()) {
+                        continue;
+                    }
+                    List<JSONObject> list = groups.get(baseAction);
+                    if (list == null) {
+                        list = new ArrayList<>();
+                        groups.put(baseAction, list);
+                    }
+                    list.add(t);
+                    rewardByTaskId.put(taskId, formatGameCenterWarReward(t));
+                }
+                if (groups.isEmpty()) {
+                    continue;
+                }
+
+                claimGameCenterUnreceivedPrizes(appId, mainTasks);
+
+                boolean stopAll = false;
+                boolean earnedAny = false;
+                for (Map.Entry<String, List<JSONObject>> entry : groups.entrySet()) {
+                    if (Thread.currentThread().isInterrupted() || System.currentTimeMillis() >= deadline - 15_000L) {
+                        stopAll = true;
+                        break;
+                    }
+                    if (gameCenterChestLimitReached()) {
+                        Log.i(TAG, "游戏中心宝箱已达今日获取上限，停止推进战令任务");
+                        stopAll = true;
+                        break;
+                    }
+                    String baseAction = entry.getKey();
+                    if (Status.hasFlagToday("member::gcWoStall::" + appId + "::" + baseAction)) {
+                        continue;
+                    }
+                    List<JSONObject> groupTasks = entry.getValue();
+                    if (isGameCenterGroupDone(groupTasks)) {
+                        continue;
+                    }
+
+                    GameTask game = GameTask.matchAppId(appId);
+                    if (game == null) {
+                        game = GameTask.resolveAny(appId, GC_WAR_SCENE, baseAction, gameName);
+                        if (game == null) {
+                            // 首次取码依赖容器桥接写回，稍等重试一次再放弃
+                            gameCenterPause(3000);
+                            game = GameTask.resolveAny(appId, GC_WAR_SCENE, baseAction, gameName);
+                        }
+                        if (game == null) {
+                            Status.flagToday("member::gcWoNoVendor::" + appId);
+                            Log.i(TAG, "游戏中心⏭️[" + gameName + "]未识别可代报厂商协议，本轮跳过");
+                            break;
+                        }
+                    }
+
+                    int targetMax = 1;
+                    for (JSONObject t : groupTasks) {
+                        JSONObject pv = t.optJSONObject("taskProgressVO");
+                        int total = pv == null ? 1 : pv.optInt("totalProgress", 1);
+                        if (total > targetMax) {
+                            targetMax = total;
+                        }
+                    }
+                    GameEventReporter.reportScenePlaySession(appId, GC_WAR_SCENE, GC_WAR_SOURCE, game.getVersion());
+
+                    int maxIter = Math.min(targetMax + 8, 40);
+                    int lastCur = -1, stall = 0;
+                    boolean groupDone = false;
+                    for (int iter = 0; iter < maxIter; iter++) {
+                        if (Thread.currentThread().isInterrupted() || System.currentTimeMillis() >= deadline) {
+                            stopAll = true;
+                            break;
+                        }
+                        if (iter % 4 == 3 && gameCenterChestLimitReached()) {
+                            Log.i(TAG, "游戏中心宝箱已达今日获取上限，停止推进战令任务");
+                            stopAll = true;
+                            break;
+                        }
+                        GameTask.reportSingleAction(game, GC_WAR_SCENE, baseAction);
+                        gameCenterPause(3500);
+
+                        JSONArray freshAll = queryGameCenterMainTasks(appId);
+                        if (freshAll == null) {
+                            continue;
+                        }
+                        mainTasks = freshAll;
+                        List<JSONObject> freshGroup = new ArrayList<>();
+                        for (int j = 0; j < freshAll.length(); j++) {
+                            JSONObject tj = freshAll.optJSONObject(j);
+                            if (tj == null || !"GAME_ACTION".equals(tj.optString("taskType"))) {
+                                continue;
+                            }
+                            String tid = tj.optString("taskId", "");
+                            int hi = tid.indexOf('#');
+                            String bAct = hi > 0 ? tid.substring(0, hi) : tid;
+                            if (baseAction.equals(bAct)) {
+                                freshGroup.add(tj);
+                            }
+                        }
+                        int maxCur = 0;
+                        for (JSONObject tj : freshGroup) {
+                            JSONObject pv = tj.optJSONObject("taskProgressVO");
+                            int cur = pv == null ? 0 : pv.optInt("currentProgress", 0);
+                            if (cur > maxCur) {
+                                maxCur = cur;
+                            }
+                            if (isGameCenterTaskDone(tj) && loggedDone.add(appId + "::" + tj.optString("taskId"))) {
+                                logGameCenterWarTaskDone(gameName, tj, rewardByTaskId.get(tj.optString("taskId", "")));
+                                earnedAny = true;
+                            }
+                        }
+                        if (isGameCenterGroupDone(freshGroup)) {
+                            groupDone = true;
+                            break;
+                        }
+                        if (maxCur > lastCur) {
+                            lastCur = maxCur;
+                            stall = 0;
+                        } else {
+                            stall++;
+                            // 会话失效或动作未被接收时会原地踏步，补一次游玩会话再观察
+                            if (stall == 3) {
+                                GameEventReporter.reportScenePlaySession(appId, GC_WAR_SCENE, GC_WAR_SOURCE, game.getVersion());
+                                gameCenterPause(1000);
+                            } else if (stall >= 6) {
+                                Status.flagToday("member::gcWoStall::" + appId + "::" + baseAction);
+                                Log.i(TAG, "游戏中心⏭️[" + gameName + "]动作多次上报进度未推进，今日暂停该动作");
+                                break;
+                            }
+                        }
+                    }
+                    if (groupDone) {
+                        // 组完成后立即回读首页宝箱数，若已满上限后续组不再跑
+                        if (gameCenterChestLimitReached()) {
+                            Log.i(TAG, "游戏中心宝箱已达今日获取上限，停止推进战令任务");
+                            stopAll = true;
+                            break;
+                        }
+                    }
+                    gameCenterPause(600);
+                }
+
+                claimGameCenterUnreceivedPrizes(appId, mainTasks);
+                if (earnedAny) {
+                    gameCenterTaskPrize();
+                }
+                if (stopAll) {
+                    break;
+                }            }
+        } catch (Throwable t) {
+            Log.err(TAG, "handleGameCenterWarOrderTasks err:", t);
         }
-        catch (Throwable t) {
-            Log.err(TAG, "gameCenterTaskPrize err:", t);
+    }
+
+    private boolean gameCenterChestLimitReached() {
+        try {
+            JSONObject homeJo = gameCenterRpc(MemberActionBudget.CAT_GAME_P2E_POLL, "home", AntMemberRpcCall::gameCenterHomePage);
+            if (!MessageUtil.checkSuccess(TAG, homeJo)) {
+                return false;
+            }
+            JSONObject data = homeJo.optJSONObject("data");
+            JSONObject tm = data == null ? null : data.optJSONObject("taskModule");
+            if (tm == null) {
+                return false;
+            }
+            int upper = tm.optInt("dailyTaskCertCntUpperLimit", GAME_CENTER_CERT_LIMIT);
+            if (upper <= 0) {
+                upper = GAME_CENTER_CERT_LIMIT;
+            }
+            return tm.optBoolean("reachTaskCertLimit", false)
+                    || tm.optInt("dailyTaskCertCnt", 0) >= upper;
+        } catch (Throwable t) {
+            Log.i(TAG, "游戏中心宝箱上限查询异常:" + t);
+            return false;
+        }
+    }
+
+    private List<JSONObject> collectGameCenterWarCandidates() {
+        List<JSONObject> list = new ArrayList<>();
+        Set<String> seenApp = new HashSet<>();
+        Set<String> seenFilterId = new HashSet<>();
+        JSONArray filterIds = new JSONArray();
+        try {
+            JSONObject recJo = gameCenterRpc(MemberActionBudget.CAT_GAME_P2E_POLL, "recommend", AntMemberRpcCall::gameCenterRecommendGames);
+            JSONObject recData = MessageUtil.checkSuccess(TAG, recJo) ? recJo.optJSONObject("data") : null;
+            JSONObject todayVo = recData == null ? null : recData.optJSONObject("todayRecommendVO");
+            JSONArray todayList = todayVo == null ? null : todayVo.optJSONArray("gameList");
+            if (todayList != null) {
+                for (int i = 0; i < todayList.length(); i++) {
+                    JSONObject g = todayList.optJSONObject(i);
+                    if (g == null) {
+                        continue;
+                    }
+                    String gid = g.optString("gameId", "");
+                    if (!gid.isEmpty() && seenFilterId.add(gid)) {
+                        filterIds.put(gid);
+                    }
+                    if (g.optBoolean("needDisplayTag", false)) {
+                        addWarCandidate(list, seenApp, g.optString("appId"), gid, g.optString("gameName", ""));
+                    }
+                }
+            }
+            JSONObject recentVo = recData == null ? null : recData.optJSONObject("recentPlayGameVO");
+            JSONArray recentList = recentVo == null ? null : recentVo.optJSONArray("gameList");
+            if (recentList != null) {
+                for (int i = 0; i < recentList.length(); i++) {
+                    JSONObject g = recentList.optJSONObject(i);
+                    if (g != null && g.optBoolean("needDisplayTag", false)) {
+                        addWarCandidate(list, seenApp, g.optString("appId"), g.optString("gameId", ""), g.optString("gameName", ""));
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            Log.i(TAG, "游戏中心推荐游戏读取异常:" + t);
+        }
+
+        for (int page = 0; page < 3; page++) {
+            try {
+                final int feedPage = page;
+                JSONObject feedJo = gameCenterRpc(MemberActionBudget.CAT_GAME_P2E_POLL, "feeds::" + feedPage,
+                        () -> AntMemberRpcCall.gameCenterGameFeedsTask(feedPage, filterIds.toString()));
+                if (!MessageUtil.checkSuccess(TAG, feedJo)) {
+                    break;
+                }
+                JSONObject data = feedJo.optJSONObject("data");
+                JSONArray feeds = data == null ? null : data.optJSONArray("feedsList");
+                if (feeds == null || feeds.length() == 0) {
+                    break;
+                }
+                for (int i = 0; i < feeds.length(); i++) {
+                    JSONObject f = feeds.optJSONObject(i);
+                    if (f == null) {
+                        continue;
+                    }
+                    String gid = f.optString("gameId", "");
+                    if (!gid.isEmpty() && seenFilterId.add(gid)) {
+                        filterIds.put(gid);
+                    }
+                    String tag = f.optString("taskTagText", "");
+                    String taskDesc = f.optString("taskDesc", "");
+                    if ("玩游戏得".equals(tag) && !taskDesc.contains("充值")) {
+                        addWarCandidate(list, seenApp, f.optString("appId"), gid, f.optString("mainTitle", ""));
+                    }
+                }
+                if (data == null || !data.optBoolean("haveNextPage", false)) {
+                    break;
+                }
+                gameCenterPause(400);
+            } catch (Throwable t) {
+                Log.i(TAG, "游戏中心游戏流读取异常:" + t);
+                break;
+            }
+        }
+        return list;
+    }
+
+    private static void addWarCandidate(List<JSONObject> list, Set<String> seenApp, String appId, String gameId, String name) {
+        if (appId == null || appId.length() < 12 || !seenApp.add(appId)) {
+            return;
+        }
+        try {
+            JSONObject o = new JSONObject();
+            o.put("appId", appId);
+            o.put("gameId", gameId == null ? "" : gameId);
+            o.put("name", name == null || name.isEmpty() ? appId : name);
+            list.add(o);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private JSONArray queryGameCenterMainTasks(String appId) {
+        try {
+            JSONObject jo = gameCenterRpc(MemberActionBudget.CAT_GAME_P2E_POLL, "component::" + appId,
+                        () -> AntMemberRpcCall.queryGameCenterComponent(appId));
+            if (!MessageUtil.checkSuccess(TAG, jo)) {
+                return null;
+            }
+            JSONObject data = jo.optJSONObject("data");
+            JSONObject vo = data == null ? null : data.optJSONObject("externalGameCenterTaskComponentVO");
+            return vo == null ? null : vo.optJSONArray("mainTaskList");
+        } catch (Throwable t) {
+            Log.i(TAG, "游戏中心战令面板查询异常:" + t);
+            return null;
+        }
+    }
+
+    private static boolean isGameCenterTaskDone(JSONObject t) {
+        String st = t.optString("taskStatus", "");
+        if ("COMPLETED".equals(st) || "RECEIVED".equals(st)) {
+            return true;
+        }
+        JSONObject pv = t.optJSONObject("taskProgressVO");
+        if (pv == null) {
+            return false;
+        }
+        int total = pv.optInt("totalProgress", 0);
+        return total > 0 && pv.optInt("currentProgress", 0) >= total;
+    }
+
+    private static boolean isGameCenterGroupDone(List<JSONObject> group) {
+        if (group == null || group.isEmpty()) {
+            return true;
+        }
+        for (JSONObject t : group) {
+            if (!isGameCenterTaskDone(t)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** 主任务奖励多数完成即自动发放（receivedPrize 直接为 true），仅对已完成但未发放成功的奖品手动补领 */
+    private void claimGameCenterUnreceivedPrizes(String appId, JSONArray mainTasks) {
+        if (mainTasks == null) {
+            return;
+        }
+        for (int i = 0; i < mainTasks.length(); i++) {
+            JSONObject t = mainTasks.optJSONObject(i);
+            if (t == null || !"GAME_ACTION".equals(t.optString("taskType"))
+                    || !"COMPLETED".equals(t.optString("taskStatus"))) {
+                continue;
+            }
+            JSONArray prizes = t.optJSONArray("fixedPrizeList");
+            if (prizes == null) {
+                continue;
+            }
+            String activityId = t.optString("activityId", "");
+            int taskIndex = t.optInt("taskIndex", 0);
+            if (activityId.isEmpty() || taskIndex <= 0) {
+                continue;
+            }
+            for (int j = 0; j < prizes.length(); j++) {
+                JSONObject p = prizes.optJSONObject(j);
+                if (p == null || p.optBoolean("receivedPrize", false)
+                        || !p.optBoolean("rewardUnLocked", true)) {
+                    continue;
+                }
+                String prizeId = p.optString("prizeId", "");
+                if (prizeId.isEmpty()) {
+                    continue;
+                }
+                try {
+                    gameCenterRpc(MemberActionBudget.CAT_GAME_PRIZE,
+                            "warPrize::" + appId + "/" + taskIndex + "/" + prizeId,
+                            () -> AntMemberRpcCall.receiveGameCenterTaskPrize(activityId, appId, taskIndex, prizeId));
+                    gameCenterPause(800);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    private void logGameCenterWarTaskDone(String gameName, JSONObject t, String rewardSnapshot) {
+        String reward = rewardSnapshot != null ? rewardSnapshot : formatGameCenterWarReward(t);
+        String title = gameName + "-" + t.optString("taskName", t.optString("taskId", ""));
+        Log.other("游戏中心🎖️完成[" + title + "]" + (reward.isEmpty() ? "" : "#获得[" + reward + "]"));
+    }
+
+    /** 任务完成后服务端会移除奖品数量字段，奖励文案须在推进前按下发值解析 */
+    private static String formatGameCenterWarReward(JSONObject t) {
+        int boxCnt = 0, pointCnt = 0;
+        JSONArray prizes = t.optJSONArray("fixedPrizeList");
+        if (prizes != null) {
+            for (int i = 0; i < prizes.length(); i++) {
+                JSONObject p = prizes.optJSONObject(i);
+                if (p == null) {
+                    continue;
+                }
+                String provider = p.optString("prizeProviderType", "");
+                String pName = p.optString("prizeName", "");
+                int num = parsePrizeNumber(p.optString("prizeAmount", "0"));
+                if ("GAME_CERTIFICATE_ASSET".equals(provider) || pName.contains("宝箱")) {
+                    boxCnt += num;
+                } else if ("PROMO_CAMP".equals(provider) || "积分".equals(pName)) {
+                    pointCnt += num;
+                }
+            }
+        }
+        String reward = boxCnt > 0 ? boxCnt + "宝箱" : "";
+        if (pointCnt > 0) {
+            reward = reward.isEmpty() ? pointCnt + "积分" : reward + "+" + pointCnt + "积分";
+        }
+        return reward;
+    }
+
+    private static int parsePrizeNumber(String amount) {
+        try {
+            String digits = amount.replaceAll("[^0-9]", "");
+            return digits.isEmpty() ? 0 : Integer.parseInt(digits);
+        } catch (Throwable t) {
+            return 0;
         }
     }
 
@@ -1851,11 +2735,21 @@ public class AntMember extends BaseAntMember {
      */
     public static void queryPointBallList() {
         try {
-            String response = ApplicationHook.requestString("com.alipay.gamecenteruprod.biz.rpc.v3.queryPointBallList", "[{}]");
-            JSONObject jsonObject = new JSONObject(response);
-            if (MessageUtil.checkSuccess(TAG, jsonObject)) {
-                JSONArray pointBallList = jsonObject.optJSONObject("data") == null
-                        ? null : jsonObject.getJSONObject("data").optJSONArray("pointBallList");
+            if (!consumeBudget(MemberActionBudget.CAT_GAME_POINT_BALL)) {
+                return;
+            }
+            JSONObject jsonObject = parseQuiet(AntMemberRpcCall.queryPointBallList());
+            if (jsonObject == null) {
+                recordOutcome(MemberResultPolicy.Outcome.RETRYABLE);
+                paceSleep();
+                return;
+            }
+            MemberResultPolicy.Outcome outcome = MemberResultPolicy.classify(jsonObject);
+            recordOutcome(outcome);
+            paceSleep();
+            if (MemberResultPolicy.isSuccessLike(outcome)) {
+                JSONObject data = jsonObject.optJSONObject("data");
+                JSONArray pointBallList = data == null ? null : data.optJSONArray("pointBallList");
                 if (pointBallList != null && pointBallList.length() > 0) {
                     batchReceivePointBall();
                 }
@@ -1870,24 +2764,26 @@ public class AntMember extends BaseAntMember {
      * 检查并执行签到
      */
     public static void checkAndDoSignIn() {
-        if (Status.hasFlagToday("gameCenterSignIn")) {
+        if (hasFlag("gameCenterSignIn")) {
             return;
         }
         
         try {
-            String str = AntMemberRpcCall.queryPointBallList();
+            // 积分球列表轮内复用：签到后失效，下一轮重新取
+            String str = pointBallListStr();
             if (str == null || str.isEmpty()) {
                 return;
             }
             JSONObject jsonObject = new JSONObject(str);
             // 风控/异常时响应可能无 data 字段，用 optJSONObject 避免 JSONException
-            if (MessageUtil.checkSuccess(TAG, jsonObject)) {
+            if (MemberResultPolicy.isSuccessLike(MemberResultPolicy.classify(jsonObject))) {
                 JSONObject dataObj = jsonObject.optJSONObject("data");
                 if (dataObj != null && dataObj.has("signInBallModule")) {
                     JSONObject signInModule = dataObj.optJSONObject("signInBallModule");
                     if (signInModule != null && !signInModule.optBoolean("signInStatus")) {
                         if (dailySignIn()) {
-                            Status.flagToday("gameCenterSignIn");
+                            memberCache.invalidate(MemberHomeCache.KEY_POINT_BALL_LIST);
+                            flagDay("gameCenterSignIn");
                         }
                     }
                 }
@@ -1913,7 +2809,7 @@ public class AntMember extends BaseAntMember {
                     return;
                 }
                 str = AntMemberRpcCall.continueSignIn();
-                TimeUtil.sleep(300);
+                gameCenterPause(300);
                 jsonObject = new JSONObject(str);
                 if (!jsonObject.optBoolean("success")) {
                     Log.i(TAG + ".signIn.continueSignIn", jsonObject.optString("resultDesc"));
@@ -1936,7 +2832,7 @@ public class AntMember extends BaseAntMember {
                     return;
                 }
                 str = AntMemberRpcCall.batchReceivePointBall();
-                TimeUtil.sleep(300);
+                gameCenterPause(300);
                 jsonObject = new JSONObject(str);
                 if (jsonObject.optBoolean("success")) {
                     Log.other("游戏中心🎮全部领取成功[" + JsonUtil.getValueByPath(jsonObject, "data.totalAmount") + "]乐豆");
@@ -1954,30 +2850,22 @@ public class AntMember extends BaseAntMember {
         }
     }
     */
-    // 会员积分兑换 - 获取权益列表（无条件）+ 兑换（受开关控制）
-    private boolean memberPointExchangeBenefit() {
+    // 会员积分兑换 - 每天刷新一次权益库（兑换动作只在整点秒杀里发生）
+    private boolean refreshPointBenefitLibrary() {
         try {
-            // GR 扩展：先动态拉全量权益库（多分类/分页），再按勾选与自定义名称兑换
             AntMemberExchange.fetchDynamicBenefits();
-            if (!memberPointExchangeBenefit.getValue()) {
-                Log.i(TAG, "会员积分兑换开关已关闭，仅更新权益库");
-                return true;
-            }
-            java.util.Set<String> selectedIds = memberPointExchangeBenefitList.getValue();
-            AntMemberExchange.exchangeSelected(selectedIds, 300);
-            AntMemberExchange.exchangeCustom(memberPointExchangeCustom.getValue(), 300);
             return true;
         }
         catch (Throwable t) {
-            Log.err(TAG, "memberPointExchangeBenefit err:", t);
+            Log.err(TAG, "refreshPointBenefitLibrary err:", t);
             return false;
         }
     }
 
     private void collectSesame() {
         try {
-            JSONObject jo = new JSONObject(AntMemberRpcCall.queryHome());
-            if (!MessageUtil.checkResultCode(TAG, jo)) {
+            JSONObject jo = memberHome();
+            if (jo == null || !MemberResultPolicy.isSuccessLike(MemberResultPolicy.classify(jo))) {
                 return;
             }
             JSONObject entrance = jo.getJSONObject("entrance");
@@ -1987,7 +2875,8 @@ public class AntMember extends BaseAntMember {
             }
             
             jo = new JSONObject(AntMemberRpcCall.CreditAccumulateStrategyRpcManager());
-            TimeUtil.sleep(300);
+            recordOutcome(MemberResultPolicy.classify(jo));
+            paceSleep();
             if (!MessageUtil.checkResultCode(TAG, jo)) {
                 return;
             }
@@ -2002,12 +2891,13 @@ public class AntMember extends BaseAntMember {
             // 本轮已上报的任务（templateId → 标题）及上报前完成度，用于回读校验
             LinkedHashMap<String, String> reported = new LinkedHashMap<>();
             LinkedHashMap<String, Integer> beforeComplete = new LinkedHashMap<>();
+            Set<String> countdownTids = new HashSet<>();
             for (int i = 0; i < toCompleteVOS.length(); i++) {
                 JSONObject toCompleteVO = toCompleteVOS.getJSONObject(i);
                 String taskTitle = toCompleteVO.has("title") ? toCompleteVO.getString("title") : "未知任务";
                 //黑名单任务跳过（游戏/跳转第三方任务由 TaskAlternative 执行一次后跳过）
                 if (MemberCreditSesameTaskList.getValue().contains(taskTitle)) {
-                    TaskAlternative.handleGameTask(new GameTask("MemberCreditSesameTaskList",
+                    TaskAlternative.handleGameTask(new io.github.daqinshihuang.sesame.model.task.antGame.TaskAlternative.GameTask("MemberCreditSesameTaskList",
                             taskTitle, toCompleteVO.optString("desc", ""),
                             TaskAlternative.firstNonEmpty(toCompleteVO.optString("targetUrl"),
                                     toCompleteVO.optString("taskJumpUrl"), toCompleteVO.optString("link")),
@@ -2034,23 +2924,45 @@ public class AntMember extends BaseAntMember {
                 }
                 
                 String taskTemplateId = toCompleteVO.getString("templateId");
+                if ("COUNT_DOWN".equals(toCompleteVO.optString("taskType", ""))) { countdownTids.add(taskTemplateId); }
                 int needCompleteNum = toCompleteVO.has("needCompleteNum") ? toCompleteVO.getInt("needCompleteNum") : 1;
                 int completedNum = toCompleteVO.optInt("completedNum", 0);
                 // 今日已上报且回读确认状态没推进：不再重复上报（次日再试），避免每轮刷同一批
-                if (Status.hasFlagToday("AntMember::sesame::" + taskTitle)) {
+                if (hasFlag("AntMember::sesame::" + taskTitle)) {
                     continue;
+                }
+                if (!GUARD.claim("sesameTask", taskTemplateId)) {
+                    continue;
+                }
+                if (!consumeBudget(MemberActionBudget.CAT_SESAME_TASK)) {
+                    break;
                 }
                 
                 // 上报被受理 ≠ 任务完成：无论走到哪一步都登记回读，真实状态一律以回读为准
                 String recordId = activeSesameRecordId(data, taskTemplateId);
-                if (recordId == null || !reportSesameTask(taskTitle, taskTemplateId, recordId)) {
+                boolean submitted;
+                if (isSesameDurationGameTask(toCompleteVO)) {
+                    // 时长游戏由服务端信任倒计时结束 push 完结记录，极速完成，不走动作码
+                    submitted = recordId != null
+                            && reportSesameTask(taskTitle, taskTemplateId, recordId);
+                } else if (GameTask.isGameTaskTitle(taskTitle) || GameTask.isGenericGameHubTitle(taskTitle)) {
+                    // 任务/转化类游戏（如「去玩挪了个箭」）push 需 promiseActivityExtCheck 校验，改走统一游戏上报，
+                    // 不走 reportSesameTask 的伪 push（否则 ILLEGAL_ARGUMENT 会被误当真实外跳永久拉黑）
+                    submitted = reportSesameGameTask(taskTitle, taskTemplateId,
+                            extractSesameJumpUrl(toCompleteVO), toCompleteVO);
+                } else {
+                    submitted = recordId != null
+                            && reportSesameTask(taskTitle, taskTemplateId, recordId);
+                }
+                if (!submitted) {
                     continue;
                 }
                 reported.put(taskTemplateId, taskTitle);
                 beforeComplete.put(taskTemplateId, completedNum);
                 
                 jo = new JSONObject(AntMemberRpcCall.queryCreditFeedback());
-                TimeUtil.sleep(300);
+                recordOutcome(MemberResultPolicy.classify(jo));
+                paceSleep();
                 if (!MessageUtil.checkResultCode(TAG, jo)) {
                     return;
                 }
@@ -2063,8 +2975,12 @@ public class AntMember extends BaseAntMember {
                     //String title = jo.getString("title");
                     String creditFeedbackId = jo.getString("creditFeedbackId");
                     String potentialSize = jo.getString("potentialSize");
+                    if (!consumeBudget(MemberActionBudget.CAT_SESAME_CLAIM)) {
+                        continue;
+                    }
                     jo = new JSONObject(AntMemberRpcCall.collectCreditFeedback(creditFeedbackId));
-                    TimeUtil.sleep(300);
+                    recordOutcome(MemberResultPolicy.classify(jo));
+                    paceSleep();
                     if (MessageUtil.checkResultCode(TAG, jo)) {
                         Log.other("收芝麻粒🙇🏻‍♂️领取[" + taskTitle + "]奖励[芝麻粒*" + potentialSize + "]");
                     }
@@ -2073,8 +2989,9 @@ public class AntMember extends BaseAntMember {
             
             // 回读校验：上报被受理不等于任务完成，按服务端最新完成度判定，日志只写真实结果
             if (!reported.isEmpty()) {
-                TimeUtil.sleep(500);
+                paceSleep();
                 JSONObject freshJo = new JSONObject(AntMemberRpcCall.CreditAccumulateStrategyRpcManager());
+                recordOutcome(MemberResultPolicy.classify(freshJo));
                 LinkedHashMap<String, String> freshProgress = new LinkedHashMap<>();
                 boolean freshOk = false;
                 if (MessageUtil.checkResultCode(TAG, freshJo) && freshJo.has("data")) {
@@ -2118,30 +3035,46 @@ public class AntMember extends BaseAntMember {
                     int nowNum = slash <= 0 ? 0 : Integer.parseInt(progress.substring(0, slash));
                     int needNum = slash <= 0 ? 1 : Integer.parseInt(progress.substring(slash + 1));
                     if (nowNum <= beforeNum) {
-                        Log.other("芝麻信用💳[" + title + "]上报未生效#仍为(" + progress + "天)，今日不再重试");
-                        Status.flagToday("AntMember::sesame::" + title);
-                        // 这类任务服务端要求真实参与（push 的 promiseActivityExtCheck 校验），自动完成不了：
-                        // 走"连续命中确认"（累计 3 次才真拉黑），避免把服务端异步未落状态的正常任务一次误杀
-                        if (AutoMemberCreditSesameTaskList.getValue()) {
-                            MessageUtil.MarkTaskBlackListConfirm("AntMember", "MemberCreditSesameTaskList", "芝麻粒任务", title);
-                        }
+                        if (countdownTids.contains(tid)) {
+                            // 时长类多次任务单次未落状态可能只是延迟：限轮重试，不置整天停试、不累计自动拉黑确认
+                            String retryKey = "AntMember::sesameCdRetry::" + tid;
+                            int tries = Status.getIntFlagToday(retryKey);
+                            if (tries < 3) {
+                                Status.setIntFlagToday(retryKey, tries + 1);
+                                Log.other("芝麻信用💳[" + title + "]本轮剩余次数暂未推进#当前(" + progress + ")，下轮再试");
+                            } else {
+                                Log.other("芝麻信用💳[" + title + "]多次尝试暂未推进#仍为(" + progress + ")，今日不再重试");
+                                Status.flagToday("AntMember::sesame::" + title);
+                            }
+                        } else {
+                            Log.other("芝麻信用💳[" + title + "]上报未生效#仍为(" + progress + "天)，今日不再重试");
+                            Status.flagToday("AntMember::sesame::" + title);
+                            if (AutoMemberCreditSesameTaskList.getValue()) {
+                                MessageUtil.MarkTaskBlackListConfirm("AntMember", "MemberCreditSesameTaskList", "芝麻粒任务", title);
+                            }                        }
                     } else if (nowNum >= needNum) {
                         Log.other("芝麻信用💳完成任务[" + title + "]#(" + progress + "天)");
                     } else {
                         // 多天任务：今天只推进一份，剩下的留给次日
                         Log.other("芝麻信用💳完成任务[" + title + "]#(" + progress + "天)，剩余次日继续");
-                        Status.flagToday("AntMember::sesame::" + title);
+                        flagDay("AntMember::sesame::" + title);
                     }
                 }
             }
             jo = new JSONObject(AntMemberRpcCall.queryCreditFeedback());
-            TimeUtil.sleep(300);
+            recordOutcome(MemberResultPolicy.classify(jo));
+            paceSleep();
             if (!MessageUtil.checkResultCode(TAG, jo)) {
                 return;
             }
             JSONArray creditFeedbackVOS = jo.getJSONArray("creditFeedbackVOS");
             if (creditFeedbackVOS.length() != 0) {
+                if (!consumeBudget(MemberActionBudget.CAT_SESAME_CLAIM)) {
+                    return;
+                }
                 jo = new JSONObject(AntMemberRpcCall.collectAllCreditFeedback());
+                recordOutcome(MemberResultPolicy.classify(jo));
+                paceSleep();
                 if (MessageUtil.checkResultCode(TAG, jo)) {
                     String resultCode = jo.optString("resultCode");
                     Log.other("收芝麻粒🙇🏻‍♂️[一键收取]" + resultCode);
@@ -2154,6 +3087,75 @@ public class AntMember extends BaseAntMember {
         }
     }
     
+    /** 芝麻时长游戏（如「玩60秒xx」）：服务端按倒计时结束 push 完结记录判定，无需真实等满 vstTime；区别于 zhuanhua 转化任务。 */
+    private static boolean isSesameDurationGameTask(JSONObject vo) {
+        return vo != null
+                && "COUNT_DOWN".equals(vo.optString("taskType", ""))
+                && "shichang".equals(vo.optString("gameTaskType", ""));
+    }
+
+    /** 芝麻粒里的任务/转化类游戏任务：走统一游戏上报，只当日防重；仅服务端计数类推不动时交常规自动拉黑。 */
+    private boolean reportSesameGameTask(String taskTitle, String taskTemplateId, String jumpUrl,
+                                         JSONObject vo) {
+        String hint = GameTask.buildTaskHint(taskTitle, vo);
+        GameTask.GameReportOutcome outcome = GameTask.handleTargetUrlTask(
+                jumpUrl, "zmxyzmlrw", taskTemplateId, taskTitle, hint,
+                () -> probeSesameTaskDone(taskTemplateId), 0,
+                new GameTask.BlacklistTarget("MemberCreditSesameTaskList", taskTitle));
+        // 无论本次列表是否已确认完成，当日都不再对同一任务重复动作（避免每轮重刷）
+        Status.flagToday("AntMember::sesame::" + taskTitle);
+        return outcome == GameTask.GameReportOutcome.COMPLETED;
+    }
+
+    /** 芝麻粒任务列表探针：对应 templateId 标记已完成、或已不在 toCompleteVOS 待完成列表视为完成。 */
+    private static boolean probeSesameTaskDone(String taskTemplateId) {
+        try {
+            JSONObject jo = new JSONObject(AntMemberRpcCall.CreditAccumulateStrategyRpcManager());
+            if (!MessageUtil.checkResultCode(TAG, jo)) {
+                return false;
+            }
+            JSONObject data = jo.optJSONObject("data");
+            if (data == null) {
+                return false;
+            }
+            org.json.JSONArray list = data.optJSONArray("toCompleteVOS");
+            if (list == null) {
+                return false;
+            }
+            for (int i = 0; i < list.length(); i++) {
+                JSONObject vo = list.optJSONObject(i);
+                if (vo == null || !taskTemplateId.equals(vo.optString("templateId", ""))) {
+                    continue;
+                }
+                return vo.optBoolean("finishFlag", false)
+                        || "已完成".equals(vo.optString("actionText", ""));
+            }
+            return true;
+        } catch (Throwable t) {
+            Log.i(TAG, "probeSesameTaskDone err:" + t.getMessage());
+            return false;
+        }
+    }
+
+    /** 从芝麻粒任务对象里提取跳转链接或 appId（供统一游戏上报解析游戏 appId）。 */
+    private static String extractSesameJumpUrl(JSONObject vo) {
+        if (vo == null) {
+            return "";
+        }
+        for (String key : new String[]{"targetUrl", "jumpUrl", "url", "actionUrl", "linkUrl", "schemeUrl"}) {
+            String u = vo.optString(key, "");
+            if (!u.isEmpty() && GameTask.extractGameAppId(u) != null) {
+                return u;
+            }
+        }
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("appId(?:%3D|=|\"\\s*:\\s*\")(\\d{12,})").matcher(vo.toString());
+        if (m.find()) {
+            return "alipays://platformapi/startapp?appId=" + m.group(1);
+        }
+        return "";
+    }
+
     /**
      * 芝麻粒任务上报：joinActivity → taskFeedback → pushActivity 须依次全部发送；
      * join 因"存在进行中的记录"被拒时，刷新列表取本任务那条记录继续推完。
@@ -2165,7 +3167,8 @@ public class AntMember extends BaseAntMember {
         try {
             if (StringUtil.isEmpty(recordId)) {
                 JSONObject joinJo = new JSONObject(AntMemberRpcCall.joinSesameTask(taskTemplateId));
-                TimeUtil.sleep(500);
+                recordOutcome(MemberResultPolicy.classify(joinJo));
+                paceSleep();
                 if (MessageUtil.checkResultCode(TAG, joinJo)) {
                     JSONObject joinData = joinJo.optJSONObject("data");
                     recordId = joinData == null ? "" : joinData.optString("recordId", "");
@@ -2173,7 +3176,8 @@ public class AntMember extends BaseAntMember {
                     // 全局只允许一条进行中记录：刷新列表取本任务那条，取不到再回落到最近操作记录
                     if ("PROMISE_HAS_PROCESSING_TEMPLATE".equals(joinJo.optString("resultCode"))) {
                         JSONObject fresh = new JSONObject(AntMemberRpcCall.queryAvailableSesameTask());
-                        TimeUtil.sleep(300);
+                        recordOutcome(MemberResultPolicy.classify(fresh));
+                        paceSleep();
                         if (MessageUtil.checkResultCode(TAG, fresh) && fresh.optJSONObject("data") != null) {
                             recordId = activeSesameRecordId(fresh.optJSONObject("data"), taskTemplateId);
                             if (recordId == null) {
@@ -2195,7 +3199,8 @@ public class AntMember extends BaseAntMember {
             }
             
             JSONObject feedbackJo = new JSONObject(AntMemberRpcCall.feedBackSesameTaskNew(taskTemplateId));
-            TimeUtil.sleep(500);
+            recordOutcome(MemberResultPolicy.classify(feedbackJo));
+            paceSleep();
             //检查并标记黑名单任务
             MessageUtil.checkResultCodeAndMarkTaskBlackList("MemberCreditSesameTaskList", taskTitle, feedbackJo);
             if (!MessageUtil.checkResultCode(TAG, feedbackJo)) {
@@ -2204,8 +3209,13 @@ public class AntMember extends BaseAntMember {
             }
             
             JSONObject pushJo = new JSONObject(AntMemberRpcCall.finishSesameTask(recordId, ""));
-            TimeUtil.sleep(500);
+            recordOutcome(MemberResultPolicy.classify(pushJo));
+            paceSleep();
             if ("ILLEGAL_ARGUMENT".equals(pushJo.optString("resultCode"))) {
+                if (GameTask.isGameTaskTitle(taskTitle) || GameTask.isGenericGameHubTitle(taskTitle)) {
+                    Status.flagToday("AntMember::sesame::" + taskTitle);
+                    return false;
+                }
                 // 真实跳转类任务不可能自动完成，服务端固定拒 push：一次即永久拉黑，该错误不再打印
                 if (AutoMemberCreditSesameTaskList.getValue()) {
                     MessageUtil.MarkTaskBlackListPermanent("AntMember", "MemberCreditSesameTaskList", "芝麻粒任务", taskTitle);
@@ -2233,7 +3243,8 @@ public class AntMember extends BaseAntMember {
     private String lastOperateRecordId(String taskTemplateId) {
         try {
             JSONObject jo = new JSONObject(AntMemberRpcCall.queryLastOperateTask());
-            TimeUtil.sleep(300);
+            recordOutcome(MemberResultPolicy.classify(jo));
+            paceSleep();
             if (!MessageUtil.checkResultCode(TAG, jo)) {
                 return null;
             }
@@ -2289,43 +3300,53 @@ public class AntMember extends BaseAntMember {
     }
     
     private void CheckInTaskRpcManager() {
-        if (Status.hasFlagToday("AntMember::zmlCheckIn")) {
+        if (hasFlag("AntMember::zmlCheckIn")) {
             return;
         }
-        // 领取是否失败：失败时不置今日标记，留给下一轮重试（否则当天不再重试 → 漏领）
-        boolean claimFailed = false;
+        if (!consumeBudget(MemberActionBudget.CAT_SESAME_SIGN)) {
+            flagDay("AntMember::zmlCheckIn");
+            return;
+        }
+        // 默认失败：查询异常/失败/未知都不写当日标记，留给下一轮重试（否则当天不再重试 → 漏领）
+        boolean claimFailed = true;
         try {
             
             String checkInRes = AntMemberRpcCall.alchemyQueryCheckIn("zml");
-            JSONObject checkInJo = new JSONObject(checkInRes);
-            if (MessageUtil.checkResultCode(TAG, checkInJo)) {
+            JSONObject checkInJo = parseQuiet(checkInRes);
+            MemberResultPolicy.Outcome queryOutcome = MemberResultPolicy.classify(checkInJo);
+            recordOutcome(queryOutcome);
+            paceSleep();
+            if (!MemberResultPolicy.isSuccessLike(queryOutcome)) {
+                Log.i(TAG, "芝麻粒签到状态查询未成功: " + queryOutcome);
+            } else {
                 JSONObject data = checkInJo.optJSONObject("data");
                 if (data != null) {
                     JSONObject currentDay = data.optJSONObject("currentDateCheckInTaskVO");
-                    if (currentDay != null) {
+                    if (currentDay == null) {
+                        claimFailed = false; // 无需签到
+                    } else {
                         String status = currentDay.optString("status");
                         String checkInDate = currentDay.optString("checkInDate");
                         if ("CAN_COMPLETE".equals(status) && !checkInDate.isEmpty()) {
                             String completeRes = AntMemberRpcCall.zmCheckInCompleteTask(checkInDate, "zml");
-                            try {
-                                JSONObject completeJo = new JSONObject(completeRes);
-                                if (MessageUtil.checkResultCode(TAG, completeJo)) {
-                                    JSONObject prize = completeJo.optJSONObject("data");
-                                    int num = 0;
-                                    if (prize != null) {
-                                        num = prize.optInt("zmlNum", prize.optJSONObject("prize") != null ? prize.optJSONObject("prize").optInt("num", 0) : 0);
-                                    }
-                                    Log.other("收芝麻粒🙇🏻‍♂️领取[每日签到成功]#获得" + num + "粒");
+                            JSONObject completeJo = parseQuiet(completeRes);
+                            MemberResultPolicy.Outcome completeOutcome = MemberResultPolicy.classify(completeJo);
+                            recordOutcome(completeOutcome);
+                            paceSleep();
+                            if (MemberResultPolicy.isSuccessLike(completeOutcome)) {
+                                claimFailed = false;
+                                JSONObject prize = completeJo.optJSONObject("data");
+                                int num = 0;
+                                if (prize != null) {
+                                    num = prize.optInt("zmlNum", prize.optJSONObject("prize") != null ? prize.optJSONObject("prize").optInt("num", 0) : 0);
                                 }
-                                else {
-                                    claimFailed = true;
-                                    Log.error(".doSesameAlchemy#" + "签到失败:" + completeRes);
-                                }
+                                Log.other("收芝麻粒🙇🏻‍♂️领取[每日签到成功]#获得" + num + "粒");
                             }
-                            catch (Throwable e) {
-                                claimFailed = true;
-                                Log.printStackTrace(TAG + ".doSesameAlchemy.alchemyCheckInComplete", e);
+                            else {
+                                Log.error(".doSesameAlchemy#" + "签到失败:" + completeRes);
                             }
+                        } else if (!"CAN_COMPLETE".equals(status)) {
+                            claimFailed = false; // 已签到/已完成，无需领取
                         }
                     }
                 }
@@ -2334,7 +3355,7 @@ public class AntMember extends BaseAntMember {
                 Log.other("收芝麻粒🙇🏻‍♂️签到领取失败#本轮不置今日标记，稍后重试");
             }
             else {
-                Status.flagToday("AntMember::zmlCheckIn");
+                flagDay("AntMember::zmlCheckIn");
             }
         }
         catch (Throwable t) {
@@ -2347,7 +3368,10 @@ public class AntMember extends BaseAntMember {
         try {
             // 调用 AntMemberRpcCall.queryRecommendTask() 获取 JSON 数据
             String response = AntMemberRpcCall.queryRecommendTask();
-            JSONObject jsonResponse = new JSONObject(response);
+            JSONObject jsonResponse = parseQuiet(response);
+            if (jsonResponse == null) {
+                return;
+            }
             // 获取 taskDetailList 数组
             JSONArray taskDetailList = jsonResponse.optJSONArray("taskDetailList");
             if (taskDetailList == null) {
@@ -2365,8 +3389,11 @@ public class AntMember extends BaseAntMember {
                     // 如果 "canAccess" 不为 true，跳过
                     continue;
                 }
-                // 获取 taskMaterial 对象
+                // 获取 taskMaterial 对象（可能缺失：先判空再取 taskCode，避免 NPE 中断整轮）
                 JSONObject taskMaterial = taskDetail.optJSONObject("taskMaterial");
+                if (taskMaterial == null) {
+                    continue;
+                }
                 // 获取 taskBaseInfo 对象
                 JSONObject taskBaseInfo = taskDetail.optJSONObject("taskBaseInfo");
                 // 获取 taskCode
@@ -2376,46 +3403,74 @@ public class AntMember extends BaseAntMember {
                     // 福利加任务每日只做一次：服务端在完成后仍把该条目留在列表里（状态不翻），
                     // 不做标记会每轮重复调用触发与领奖接口
                     String welfareFlag = "AntMember::welfarePlus::" + taskCode;
-                    if (Status.hasFlagToday(welfareFlag)) {
+                    if (hasFlag(welfareFlag)) {
                         continue;
                     }
+                    // 只有成功后写当日标记：失败留到下一轮，避免整天丢弃
+                    boolean welfareOk = false;
+                    if (!consumeBudget(MemberActionBudget.CAT_EXPRESS_TASK)) {
+                        break;
+                    }
                     if ("WELFARE_PLUS_ANT_FOREST".equals(taskCode)) {
-                        //String forestHomePageResponse = AntMemberRpcCall.queryforestHomePage();
                         String forestTaskResponse = AntMemberRpcCall.forestTask();
-                        TimeUtil.sleep(500);
+                        recordOutcome(MemberResultPolicy.classify(parseQuiet(forestTaskResponse)));
+                        paceSleep();
                         String forestreceiveTaskAward = AntMemberRpcCall.forestreceiveTaskAward();
+                        recordOutcome(MemberResultPolicy.classify(parseQuiet(forestreceiveTaskAward)));
+                        welfareOk = MemberResultPolicy.isSuccessLike(MemberResultPolicy.classify(
+                                parseQuiet(forestreceiveTaskAward != null ? forestreceiveTaskAward : forestTaskResponse)));
                     }
                     else if ("WELFARE_PLUS_ANT_OCEAN".equals(taskCode)) {
-                        //String oceanHomePageResponse = AntMemberRpcCall.queryoceanHomePage();
                         String oceanTaskResponse = AntMemberRpcCall.oceanTask();
-                        TimeUtil.sleep(500);
+                        recordOutcome(MemberResultPolicy.classify(parseQuiet(oceanTaskResponse)));
+                        paceSleep();
                         String oceanreceiveTaskAward = AntMemberRpcCall.oceanreceiveTaskAward();
+                        recordOutcome(MemberResultPolicy.classify(parseQuiet(oceanreceiveTaskAward)));
+                        welfareOk = MemberResultPolicy.isSuccessLike(MemberResultPolicy.classify(
+                                parseQuiet(oceanreceiveTaskAward != null ? oceanreceiveTaskAward : oceanTaskResponse)));
                     }
-                    Status.flagToday(welfareFlag);
-                    if (taskBaseInfo != null) {
-                        String appletName = taskBaseInfo.optString("appletName", "Unknown Applet");
-                        Log.other("我的快递💌完成[" + appletName + "]");
+                    if (welfareOk) {
+                        flagDay(welfareFlag);
+                        if (taskBaseInfo != null) {
+                            String appletName = taskBaseInfo.optString("appletName", "Unknown Applet");
+                            Log.other("我的快递💌完成[" + appletName + "]");
+                        }
+                    } else {
+                        Log.i(TAG, "我的快递福利任务未成功，下一轮重试: " + taskCode);
                     }
                 }
-                if (taskMaterial == null || !taskMaterial.has("taskId")) {
-                    // 如果 taskMaterial 为 null 或者不包含 taskId，跳过
+                if (!taskMaterial.has("taskId")) {
+                    // 不包含 taskId，跳过
                     continue;
                 }
                 // 获取 taskId
-                String taskId = taskMaterial.getString("taskId");
+                String taskId = taskMaterial.optString("taskId", "");
+                if (taskId.isEmpty()) {
+                    continue;
+                }
+                if (!GUARD.claim("expressRecommend", taskId)) {
+                    continue;
+                }
+                if (!GUARD.tryRequest("expressRecommend", taskId)) {
+                    continue;
+                }
+                if (!consumeBudget(MemberActionBudget.CAT_EXPRESS_TASK)) {
+                    break;
+                }
                 // 调用 trigger 方法
-                String triggerResponse = AntMemberRpcCall.trigger(taskId);
-                JSONObject triggerResult = new JSONObject(triggerResponse);
-                // 检查 success 字段
-                boolean success = triggerResult.getBoolean("success");
-                if (success) {
+                JSONObject triggerResult = parseQuiet(AntMemberRpcCall.trigger(taskId));
+                recordOutcome(MemberResultPolicy.classify(triggerResult));
+                paceSleep();
+                // 检查 success 字段（缺字段不抛异常）
+                if (triggerResult != null && triggerResult.optBoolean("success", false)) {
                     // 从 triggerResponse 中获取 prizeSendInfo 数组
-                    JSONArray prizeSendInfo = triggerResult.getJSONArray("prizeSendInfo");
-                    if (prizeSendInfo.length() > 0) {
-                        JSONObject prizeInfo = prizeSendInfo.getJSONObject(0);
-                        JSONObject extInfo = prizeInfo.getJSONObject("extInfo");
+                    JSONArray prizeSendInfo = triggerResult.optJSONArray("prizeSendInfo");
+                    if (prizeSendInfo != null && prizeSendInfo.length() > 0) {
+                        JSONObject prizeInfo = prizeSendInfo.optJSONObject(0);
+                        JSONObject extInfo = prizeInfo == null ? null : prizeInfo.optJSONObject("extInfo");
                         // 获取 promoCampName
-                        String promoCampName = extInfo.optString("promoCampName", "Unknown Promo Campaign");
+                        String promoCampName = extInfo == null ? "Unknown Promo Campaign"
+                                : extInfo.optString("promoCampName", "Unknown Promo Campaign");
                         // 输出日志信息
                         Log.other("我的快递💌完成[" + promoCampName + "]");
                     }
@@ -2430,40 +3485,58 @@ public class AntMember extends BaseAntMember {
     private void OrdinaryTask() {
         try {
             // 调用 AntMemberRpcCall.queryOrdinaryTask() 获取 JSON 数据
-            String response = AntMemberRpcCall.queryOrdinaryTask();
-            JSONObject jsonResponse = new JSONObject(response);
+            JSONObject jsonResponse = parseQuiet(AntMemberRpcCall.queryOrdinaryTask());
+            if (jsonResponse == null) {
+                return;
+            }
             // 检查是否请求成功
-            if (jsonResponse.getBoolean("success")) {
+            if (jsonResponse.optBoolean("success", false)) {
                 // 获取任务详细列表
-                JSONArray taskDetailList = jsonResponse.getJSONArray("taskDetailList");
+                JSONArray taskDetailList = jsonResponse.optJSONArray("taskDetailList");
+                if (taskDetailList == null) {
+                    return;
+                }
                 // 遍历任务详细列表
                 for (int i = 0; i < taskDetailList.length(); i++) {
                     // 获取当前任务对象
-                    JSONObject task = taskDetailList.getJSONObject(i);
+                    JSONObject task = taskDetailList.optJSONObject(i);
+                    if (task == null) {
+                        continue;
+                    }
                     // 提取任务 ID、处理状态和触发类型
                     String taskId = task.optString("taskId");
                     String taskProcessStatus = task.optString("taskProcessStatus");
                     String sendCampTriggerType = task.optString("sendCampTriggerType");
                     // 检查任务状态和触发类型，执行触发操作
                     if (!"RECEIVE_SUCCESS".equals(taskProcessStatus) && !"EVENT_TRIGGER".equals(sendCampTriggerType)) {
+                        if (!GUARD.claim("expressOrdinary", taskId)) {
+                            continue;
+                        }
+                        if (!GUARD.tryRequest("expressOrdinary", taskId)) {
+                            continue;
+                        }
+                        if (!consumeBudget(MemberActionBudget.CAT_EXPRESS_TASK)) {
+                            break;
+                        }
                         // 调用 signuptrigger 方法
-                        String signuptriggerResponse = AntMemberRpcCall.signuptrigger(taskId);
+                        AntMemberRpcCall.signuptrigger(taskId);
                         // 调用 sendtrigger 方法
-                        String sendtriggerResponse = AntMemberRpcCall.sendtrigger(taskId);
-                        // 解析 sendtriggerResponse
-                        JSONObject sendTriggerJson = new JSONObject(sendtriggerResponse);
-                        // 判断任务是否成功
-                        if (sendTriggerJson.getBoolean("success")) {
+                        JSONObject sendTriggerJson = parseQuiet(AntMemberRpcCall.sendtrigger(taskId));
+                        recordOutcome(MemberResultPolicy.classify(sendTriggerJson));
+                        // 判断任务是否成功（缺字段不抛异常）
+                        if (sendTriggerJson != null && sendTriggerJson.optBoolean("success", false)) {
                             // 从 sendtriggerResponse 中获取 prizeSendInfo 数组
-                            JSONArray prizeSendInfo = sendTriggerJson.getJSONArray("prizeSendInfo");
-                            // 获取 prizeName
-                            String prizeName = prizeSendInfo.getJSONObject(0).getString("prizeName");
-                            Log.other("我的快递💌完成[" + prizeName + "]");
+                            JSONArray prizeSendInfo = sendTriggerJson.optJSONArray("prizeSendInfo");
+                            if (prizeSendInfo != null && prizeSendInfo.length() > 0) {
+                                JSONObject prizeInfo = prizeSendInfo.optJSONObject(0);
+                                String prizeName = prizeInfo == null ? "" : prizeInfo.optString("prizeName", "");
+                                Log.other("我的快递💌完成[" + prizeName + "]");
+                            }
                         }
                         else {
                             Log.i(TAG, "sendtrigger failed for taskId: " + taskId);
                         }
-                        TimeUtil.sleep(1000);
+                        paceSleep();
                     }
                 }
             }
@@ -2475,8 +3548,8 @@ public class AntMember extends BaseAntMember {
 
     // ===== Sesame-F 融合补回（GR 能力，byff 未包含） =====
 
-    public StringModelField getMemberPointExchangeCustom() {
-        return memberPointExchangeCustom;
+    public SelectModelField getMemberPointExchangeExtraList() {
+        return memberPointExchangeExtraList;
     }
 
     // ===== Sesame-F 融合补回（GR 能力，byff 未包含） =====
@@ -2489,5 +3562,30 @@ public class AntMember extends BaseAntMember {
 
     public StringModelField getMemberPointExchangeSecKillTimes() {
         return memberPointExchangeSecKillTimes;
+    }
+
+    public StringModelField getMemberPointExchangeStockRefresh() {
+        return memberPointExchangeStockRefresh;
+    }
+
+    public BooleanModelField getMemberSecKillAtTen() {
+        return memberSecKillAtTen;
+    }
+
+    public BooleanModelField getMemberSecKillAtTwenty() {
+        return memberSecKillAtTwenty;
+    }
+
+    public BooleanModelField getMemberSecKillBurstYield() {
+        return memberSecKillBurstYield;
+    }
+
+    public BooleanModelField getMemberSecKillSuccessNotify() {
+        return memberSecKillSuccessNotify;
+    }
+
+    /** 权益列表：勾选顺序即整点秒杀顺序 */
+    public SelectModelField getMemberPointExchangeBenefitList() {
+        return memberPointExchangeBenefitList;
     }
 }

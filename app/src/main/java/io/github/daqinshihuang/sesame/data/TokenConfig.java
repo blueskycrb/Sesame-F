@@ -25,6 +25,7 @@ import io.github.daqinshihuang.sesame.util.Log;
 import io.github.daqinshihuang.sesame.util.RandomUtil;
 import io.github.daqinshihuang.sesame.util.StringUtil;
 import io.github.daqinshihuang.sesame.util.TimeUtil;
+import io.github.daqinshihuang.sesame.ui.settings.WriteResultPolicy;
 import lombok.Data;
 
 @Data
@@ -48,6 +49,15 @@ public class TokenConfig {
     
     // ecoLife
     private final Set<Map<String, String> > dishImageList = new HashSet<>();
+
+    // 3小时公益：页面请求头里抓到的凭证，由 CredentialCapture 自动更新，不在设置页暴露输入框
+    private String threeHoursCsrToken = "e8d23e67-be3d-4812-92f5-6d7d3b53060b";
+    private String threeHoursCsrUuid = "385EB086-93A9-45CE-8D9D-2207F4F96BDC";
+
+    // 自动切号：当前驻留账号与驻留起点。宿主重启后内存清零，靠这两个值恢复计时，
+    // 否则每次启动都被当成「换了账号」重新计时，切号间隔永远凑不满
+    private String switchResidentUid = "";
+    private long switchResidentSince = 0L;
     
     public static synchronized String getCustomWalkPathId(Set<String> customWalkPathIdListSet) {
         String pathId = INSTANCE.customWalkPathIdQueue.poll();
@@ -203,16 +213,20 @@ public class TokenConfig {
         try {
             if (tokenConfigFile.exists()) {
                 String json = FileUtil.readFromFile(tokenConfigFile);
-                JsonUtil.copyMapper().readerForUpdating(INSTANCE).readValue(json);
+                JsonUtil.readerForUpdating(INSTANCE).readValue(json);
                 String formatted = toSaveStr();
                 if (formatted != null && !formatted.equals(json)) {
                     Log.i(TAG, "格式化Token配置");
-                    FileUtil.write2File(formatted, tokenConfigFile);
+                    if (!WriteResultPolicy.isSaved(FileUtil.write2File(formatted, tokenConfigFile))) {
+                        Log.err(TAG, WriteResultPolicy.failedText("格式化Token配置"));
+                    }
                 }
             } else {
                 unload();
                 Log.i(TAG, "初始Token配置");
-                FileUtil.write2File(toSaveStr(), tokenConfigFile);
+                if (!WriteResultPolicy.isSaved(FileUtil.write2File(toSaveStr(), tokenConfigFile))) {
+                    Log.err(TAG, WriteResultPolicy.failedText("初始Token配置"));
+                }
             }
         } catch (Throwable t) {
             Log.printStackTrace(TAG, t);
@@ -227,7 +241,7 @@ public class TokenConfig {
     
     public static synchronized void unload() {
         try {
-            JsonUtil.copyMapper().updateValue(INSTANCE, new TokenConfig());
+            JsonUtil.updateTo(INSTANCE, new TokenConfig());
         } catch (JsonMappingException e) {
             Log.printStackTrace(TAG, e);
         }

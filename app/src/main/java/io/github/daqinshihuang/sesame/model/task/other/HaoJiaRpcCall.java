@@ -7,7 +7,7 @@
  */
 package io.github.daqinshihuang.sesame.model.task.other;
 
-import io.github.daqinshihuang.sesame.hook.ApplicationHook;
+
 import java.util.Iterator;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -56,6 +56,6 @@ public final class HaoJiaRpcCall {
         jSONObject4.put("components", jSONObject3);
         jSONObject4.put("operationParamIdentify", OPERATION_PARAM_ID);
         jSONObject4.put("source", "jiaofei");
-        return ApplicationHook.requestString("alipay.imasp.program.programInvoke", "[" + jSONObject4 + "]");
+        return OtherTaskRpcCall.call("alipay.imasp.program.programInvoke", "[" + jSONObject4 + "]");
     }
 }

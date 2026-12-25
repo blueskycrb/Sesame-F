@@ -3,6 +3,7 @@ package io.github.daqinshihuang.sesame.hook;
 import dalvik.system.DexFile;
 import io.github.daqinshihuang.sesame.util.XHelpers;
 import io.github.daqinshihuang.sesame.util.Log;
+import io.github.daqinshihuang.sesame.ui.settings.WriteResultPolicy;
 
 import java.io.File;
 import java.lang.reflect.Method;
@@ -24,8 +25,7 @@ public class AlipayMiniMarkHelper {
     /** nebula 在不同支付宝版本里换过包名，先按已知名试，不中再扫 dex */
     private static final String[] KNOWN_CLASSES = {
             "com.alipay.mobile.nebula.util.H5HttpUtils",
-            "com.alipay.mobile.nebula.utils.H5HttpUtils",
-            "com.alibaba.mobile.nebula.util.H5HttpUtils",
+            "com.alipay.mobile.nebula.utils.H5HttpUtils",            "com.alibaba.mobile.nebula.util.H5HttpUtils",
             "com.alibaba.ariver.nebula.util.H5HttpUtils",
     };
     private static ClassLoader classLoader;
@@ -46,8 +46,90 @@ public class AlipayMiniMarkHelper {
                 Log.i("minimark 定位=" + name);
             }
         }
-        // 已知类名优先入候选；dex 扫描兜底，防止支付宝改版换类名
-        startDexScan(loader);
+        // 已知类名优先入候选；命中过缓存就不再枚举整份 dex（十几万条 class 名，纯耗电）
+        if (!restoreFromCache(loader)) {
+            startDexScan(loader);
+        }
+    }
+
+    /** 候选缓存文件名：按支付宝 dex 签名失效，换版本后自动重扫一次 */
+    private static final String CACHE_FILE = "minimark_candidates.txt";
+
+    /** 支付宝 dex 版本签名：类加载器首个 dex 的路径 + 大小 + 修改时间 */
+    private static String dexSignature(ClassLoader loader) {
+        try {
+            Object pathList = XHelpers.getObjectField(loader, "pathList");
+            Object[] dexElements = (Object[]) XHelpers.getObjectField(pathList, "dexElements");
+            if (dexElements == null || dexElements.length == 0) {
+                return "";
+            }
+            File base = (File) XHelpers.getObjectField(dexElements[0], "path");
+            if (base == null) {
+                return "";
+            }
+            return base.getAbsolutePath() + "|" + base.length() + "|" + base.lastModified();
+        } catch (Throwable t) {            return "";
+        }
+    }
+
+    /** 复用上次扫描结果；签名不符或没有可用候选时返回 false，由调用方走完整扫描 */
+    private static boolean restoreFromCache(ClassLoader loader) {
+        try {
+            String signature = dexSignature(loader);
+            if (signature.isEmpty()) {
+                return false;
+            }
+            File file = new File(io.github.daqinshihuang.sesame.util.FileUtil.MAIN_DIRECTORY_FILE, CACHE_FILE);
+            if (!file.exists()) {
+                return false;
+            }
+            String text = io.github.daqinshihuang.sesame.util.FileUtil.readFromFile(file);
+            if (text == null || text.trim().isEmpty()) {
+                return false;
+            }
+            String[] lines = text.split("\n");
+            if (lines.length < 2 || !signature.equals(lines[0].trim())) {
+                return false;
+            }
+            int restored = 0;
+            for (int i = 1; i < lines.length; i++) {
+                String name = lines[i].trim();
+                if (!name.isEmpty() && addCandidate(name)) {
+                    restored++;
+                }
+            }
+            if (restored == 0) {
+                return false;
+            }
+            dexScanStarted = true;
+            Log.i("minimark 复用缓存候选=" + restored + "（跳过 dex 扫描）");
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** 扫描完成后落盘，下次进程启动直接复用；失败不影响本次功能 */
+    private static void saveCache(ClassLoader loader) {
+        try {
+            String signature = dexSignature(loader);
+            if (signature.isEmpty() || CANDIDATES.isEmpty()) {
+                return;
+            }
+            StringBuilder builder = new StringBuilder(signature).append('\n');
+            java.util.LinkedHashSet<String> names = new java.util.LinkedHashSet<>();
+            for (Method method : CANDIDATES) {
+                names.add(method.getDeclaringClass().getName());
+            }
+            for (String name : names) {
+                builder.append(name).append('\n');
+            }
+            if (!WriteResultPolicy.isSaved(io.github.daqinshihuang.sesame.util.FileUtil.write2File(builder.toString(),
+                    new File(io.github.daqinshihuang.sesame.util.FileUtil.MAIN_DIRECTORY_FILE, CACHE_FILE)))) {
+                Log.err("AlipayMiniMarkHelper", WriteResultPolicy.failedText("支付宝迷你应用标记缓存"));
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     /**
@@ -59,8 +141,7 @@ public class AlipayMiniMarkHelper {
      *
      * @param appId 游戏appid
      * @param version 游戏版本号
-     * @return 小程序标记字符串，失败返回空字符串
-     */
+     * @return 小程序标记字符串，失败返回空字符串     */
     public static String getAlipayMiniMark(String appId, String version) {
         for (Method method : CANDIDATES) {
             try {
@@ -184,6 +265,7 @@ public class AlipayMiniMarkHelper {
                     }
                 }
                 Log.i("minimark 方法名扫描完毕 scanned=" + scanned + " 候选=" + CANDIDATES.size());
+                saveCache(loader);
             } catch (Throwable t) {
                 Log.i("minimark 扫描失败: " + t);
             }

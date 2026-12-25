@@ -28,7 +28,7 @@ public final class LocalTheme extends ModelTask {
 
     @Override
     public String getName() {
-        return "本地主题替换";
+        return "本地主题";
     }
 
     @Override

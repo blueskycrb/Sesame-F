@@ -20,8 +20,8 @@ import io.github.daqinshihuang.sesame.hook.ApplicationHook;
 import io.github.daqinshihuang.sesame.hook.AuthCodeHelper;
 import io.github.daqinshihuang.sesame.model.task.antGame.MiniGameVendorReporter;
 import io.github.daqinshihuang.sesame.util.Log;
-import io.github.daqinshihuang.sesame.util.TimeUtil;
 import io.github.daqinshihuang.sesame.util.idMap.UserIdMap;
+import io.github.daqinshihuang.sesame.util.FileUtil;
 
 /**
  * 游戏中心「赚现金任务」里各小游戏厂商的进度上报适配。
@@ -32,6 +32,15 @@ import io.github.daqinshihuang.sesame.util.idMap.UserIdMap;
 public class GameCenterMiniGameReporter {
 
     private static final String TAG = "GameCenterMiniGameReporter";
+
+    /**
+     * 小游戏厂商上报闸门：跨模块、跨调用共享（游戏中心 / 金豆夺宝 / 农场金豆都会调到），
+     * 跨天自动重置、同一天内保留熔断；节拍 1000ms + 0~350ms 抖动（接近原 1200ms 固定间隔），
+     * 守卫按天 80 次提交预算。
+     */
+    private static final MemberRequestGate GATE = new MemberRequestGate("miniGame",
+            new MemberActionPacer(80, 1000L, 350L, 3), new MemberLoopGuard(80, 12, 3, 3, 3),
+            BaseAntMember::consumeBudget);
 
     /** 支付宝游戏中心赚现金统一频道。 */
     public static final String CHANNEL = "P2E_GAME_TRAN_CHANNEL";
@@ -346,41 +355,66 @@ public class GameCenterMiniGameReporter {
         if (spec == null || times <= 0) {
             return 0;
         }
+        // 跨调用共享熔断状态，只在跨天时重置；同一 appId 每日最多 6 次 report 入口
+        GATE.beginDayIfNeeded();
+        if (GATE.isStopped() || !GATE.tryRequest("report:" + spec.appId, 6)
+                || !GATE.consumeBudget(MemberActionBudget.CAT_GAME_MINIGAME)) {
+            return 0;
+        }
+        int done;
         try {
             switch (spec.vendor) {
                 case DIANWANSHIDAI:
-                    return reportDianwanshidai(spec, times);
+                    done = reportDianwanshidai(spec, times);
+                    break;
                 case ASLK_GAME:
-                    return reportGamesapi2(spec, times);
+                    done = reportGamesapi2(spec, times);
+                    break;
                 case DEVOURAD:
-                    return reportDevourad(spec, times);
+                    done = reportDevourad(spec, times);
+                    break;
                 case RAIYANTWAY:
-                    return reportRaiyantway(spec, times);
+                    done = reportRaiyantway(spec, times);
+                    break;
                 case MMHYGAME:
-                    return reportMmhygame(spec, times);
+                    done = reportMmhygame(spec, times);
+                    break;
                 case FLYSHEEP:
-                    return reportFlysheep(spec, times);
+                    done = reportFlysheep(spec, times);
+                    break;
                 case MIHUANGAME:
-                    return reportMihuangame(spec, times);
+                    done = reportMihuangame(spec, times);
+                    break;
                 case IGAME58:
-                    return reportIgame58(spec, times);
+                    done = reportIgame58(spec, times);
+                    break;
                 case CPCHX:
-                    return reportCpchx(spec, times);
+                    done = reportCpchx(spec, times);
+                    break;
                 case HALIGAME:
-                    return reportHaligame(spec, times);
+                    done = reportHaligame(spec, times);
+                    break;
                 case ASKB48:
-                    return reportAskb48(spec, times);
+                    done = reportAskb48(spec, times);
+                    break;
                 case JINGYOU:
-                    return reportJingyou(spec, times);
+                    done = reportJingyou(spec, times);
+                    break;
                 case ULTRA:
-                    return reportUltra(spec, times);
+                    done = reportUltra(spec, times);
+                    break;
                 default:
-                    return 0;
+                    done = 0;
+                    break;
             }
         } catch (Throwable t) {
             Log.err(TAG, "report " + spec.title + " err:", t);
+            GATE.record(MemberResultPolicy.Outcome.RETRYABLE);
             return 0;
         }
+        GATE.record(done > 0 ? MemberResultPolicy.Outcome.SUCCESS
+                : MemberResultPolicy.Outcome.RETRYABLE);
+        return done;
     }
 
     // ---------------------------------------------------------------- 各厂商实现
@@ -450,7 +484,7 @@ public class GameCenterMiniGameReporter {
                 Log.i("游戏中心🎮[" + spec.title + "]上报失败：" + trim(resp));
                 break;
             }
-            TimeUtil.sleep(1200);
+            GATE.sleep();
         }
         return done;
     }
@@ -489,7 +523,7 @@ public class GameCenterMiniGameReporter {
                 Log.i("游戏中心🎮[" + spec.title + "]上报失败：" + trim(resp));
                 break;
             }
-            TimeUtil.sleep(1200);
+            GATE.sleep();
         }
         return done;
     }
@@ -540,7 +574,7 @@ public class GameCenterMiniGameReporter {
                 Log.i("游戏中心🎮[" + spec.title + "]上报失败：" + trim(resp));
                 break;
             }
-            TimeUtil.sleep(1200);
+            GATE.sleep();
         }
         return done;
     }
@@ -583,7 +617,7 @@ public class GameCenterMiniGameReporter {
             if (resp != null && resp.contains("\"code\":\"0\"")) {
                 done++;
                 progress(spec, done, times);
-                TimeUtil.sleep(1200);
+                GATE.sleep();
                 continue;
             }
             if (resp != null && resp.contains("白名单") && !switched && !spec.altAction.isEmpty()) {
@@ -671,7 +705,7 @@ public class GameCenterMiniGameReporter {
                 Log.i("游戏中心🎮[" + spec.title + "]上报失败：" + trim(resp));
                 break;
             }
-            TimeUtil.sleep(1200);
+            GATE.sleep();
         }
         // 2026-11-22 实测（炼金金豆 ZHIMA 任务）：厂商事件上报后支付宝不落账，
         // 真机抓包确认游戏本体启动会再打 reqUpdateData / reqActivity2Info /
@@ -695,7 +729,7 @@ public class GameCenterMiniGameReporter {
                 String url = mmhyLink(base + path, "{}", headers);
                 String resp = http(url, headers, "{}", "POST");
                 Log.i("游戏中心🎮[" + spec.title + "]mmhygame 启动会话 " + path + " → " + trim(resp));
-                TimeUtil.sleep(400);
+                GATE.sleep();
             }
         } catch (Throwable t) {
             Log.i("游戏中心🎮[" + spec.title + "]mmhygame 启动会话异常: " + t);
@@ -770,7 +804,7 @@ public class GameCenterMiniGameReporter {
                 Log.i("游戏中心🎮[" + spec.title + "]上报失败：" + trim(resp));
                 break;
             }
-            TimeUtil.sleep(1200);
+            GATE.sleep();
         }
                 // 一次提交代表 every 次行为，调用方拿返回值与「需要的行为次数」比，所以换算回行为数
         return Math.min(times, done * every);
@@ -841,7 +875,7 @@ public class GameCenterMiniGameReporter {
                 Log.i("游戏中心🎮[" + spec.title + "]上报失败：" + trim(resp));
                 break;
             }
-            TimeUtil.sleep(1200);
+            GATE.sleep();
         }
         // 2026-11-22 实测（炼金金豆 ZHIMA 任务）：只做 action_submit 时厂商收下动作但支付宝不落账
         // （页面一直「去完成」），玩家用手机点「去完成」拉起游戏本体后立刻 FINISHED。
@@ -866,7 +900,7 @@ public class GameCenterMiniGameReporter {
                 String resp = http(url, headers, null, "GET");
                 Log.i("游戏中心🎮[" + spec.title + "]haligame 启动会话 "
                         + url.substring(url.indexOf('/', 8)) + " → " + trim(resp));
-                TimeUtil.sleep(400);
+                GATE.sleep();
             }
         } catch (Throwable t) {
             Log.i("游戏中心🎮[" + spec.title + "]haligame 启动会话异常: " + t);
@@ -915,7 +949,7 @@ public class GameCenterMiniGameReporter {
                 Log.i("游戏中心🎮[" + spec.title + "]上报失败：" + trim(resp));
                 break;
             }
-            TimeUtil.sleep(1200);
+            GATE.sleep();
         }
         return done;
     }
@@ -1008,7 +1042,7 @@ public class GameCenterMiniGameReporter {
                 Log.i("游戏中心🎮[" + spec.title + "]上报失败：" + trim(resp));
                 break;
             }
-            TimeUtil.sleep(1200);
+            GATE.sleep();
         }
         return done;
     }
@@ -1082,7 +1116,7 @@ public class GameCenterMiniGameReporter {
                 Log.i("游戏中心🎮[" + spec.title + "]上报失败：" + trim(resp));
                 break;
             }
-            TimeUtil.sleep(1200);
+            GATE.sleep();
         }
         return done;
     }
@@ -1192,7 +1226,7 @@ public class GameCenterMiniGameReporter {
                 Log.i("游戏中心🎮[" + spec.title + "]上报失败：" + trim(resp));
                 break;
             }
-            TimeUtil.sleep(1200);
+            GATE.sleep();
         }
         return done;
     }
@@ -1454,7 +1488,7 @@ public class GameCenterMiniGameReporter {
             } else if (i == 0) {
                 break;
             }
-            TimeUtil.sleep(700);
+            GATE.sleep();
         }
         return done;
     }
@@ -1655,12 +1689,16 @@ public class GameCenterMiniGameReporter {
                 Log.i("游戏中心🎮[" + spec.title + "]上报失败：" + trim(r));
                 break;
             }
-            TimeUtil.sleep(900);
+            GATE.sleep();
         }
         return done;
     }
 
     private static String http(String url, Map<String, String> headers, String body, String method) {
+        if (GATE.isStopped()) {
+            // 闸门熔断/预算耗尽：不再发起新的厂商请求，调用方按失败收尾
+            return null;
+        }
         HttpURLConnection connection = null;
         try {
             connection = (HttpURLConnection) new URL(url).openConnection();
@@ -1690,7 +1728,7 @@ public class GameCenterMiniGameReporter {
             }
             int code = connection.getResponseCode();
             InputStream in = code >= 400 ? connection.getErrorStream() : connection.getInputStream();
-            String text = readAll(in);
+            String text = new String(FileUtil.readAllBytes(in), java.nio.charset.StandardCharsets.UTF_8);
             if (code >= 400) {
                 return "HTTP_ERROR:" + code + " " + text;
             }
@@ -1701,24 +1739,6 @@ public class GameCenterMiniGameReporter {
             if (connection != null) {
                 connection.disconnect();
             }
-        }
-    }
-
-    private static String readAll(InputStream in) {
-        if (in == null) {
-            return "";
-        }
-        try {
-            ByteArrayOutputStream buffer = new ByteArrayOutputStream();
-            byte[] chunk = new byte[4096];
-            int read;
-            while ((read = in.read(chunk)) != -1) {
-                buffer.write(chunk, 0, read);
-            }
-            in.close();
-            return new String(buffer.toByteArray(), StandardCharsets.UTF_8);
-        } catch (Throwable t) {
-            return "";
         }
     }
 

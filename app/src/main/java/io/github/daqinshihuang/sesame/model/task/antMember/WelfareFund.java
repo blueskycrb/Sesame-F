@@ -10,7 +10,6 @@ import io.github.daqinshihuang.sesame.util.Log;
 import io.github.daqinshihuang.sesame.util.MessageUtil;
 import io.github.daqinshihuang.sesame.util.Status;
 import io.github.daqinshihuang.sesame.util.StringUtil;
-import io.github.daqinshihuang.sesame.util.TimeUtil;
 import io.github.daqinshihuang.sesame.util.idMap.WelfareFundTaskListMap;
 
 /**
@@ -21,6 +20,14 @@ import io.github.daqinshihuang.sesame.util.idMap.WelfareFundTaskListMap;
 public class WelfareFund {
 
     private static final String TAG = WelfareFund.class.getSimpleName();
+
+    /**
+     * 福利金请求闸门：独立于会员主轮（由会员轮内按开关调用），共享会员每日预算；
+     * 节拍 500ms + 0~350ms 抖动，单轮 80 次、12 轮、单 key 3 次。
+     */
+    private static final MemberRequestGate GATE = new MemberRequestGate("welfareFund",
+            new MemberActionPacer(80, 500L, 350L, 3), new MemberLoopGuard(80, 12, 3, 3, 3),
+            BaseAntMember::consumeBudget);
 
     /** 当日签到标记：服务端已签后不再重复调用 */
     private static final String FLAG_SIGN = "member::welfareFundSign";
@@ -57,10 +64,11 @@ public class WelfareFund {
     }
 
     public static void run(boolean sign, boolean task, boolean autoBlackList, Set<String> blackList) {
+        GATE.beginRound();
         if (sign) {
             signIn();
         }
-        if (task) {
+        if (task && !GATE.isStopped()) {
             runTasks(autoBlackList, blackList);
         }
     }
@@ -69,8 +77,14 @@ public class WelfareFund {
         if (Status.hasFlagToday(FLAG_SIGN)) {
             return;
         }
+        if (GATE.isStopped() || !GATE.tryRequest("signIn", 2)
+                || !GATE.consumeBudget(MemberActionBudget.CAT_WELFARE_SIGN)) {
+            return;
+        }
         try {
             JSONObject jo = parse(WelfareFundRpcCall.signApply());
+            GATE.record(jo);
+            GATE.sleep();
             if (!ok(jo)) {
                 return;
             }
@@ -101,8 +115,14 @@ public class WelfareFund {
     }
 
     private static JSONArray queryTaskDetailList() {
+        if (GATE.isStopped() || !GATE.tryRequest("taskQuery", 2)
+                || !GATE.consumeBudget(MemberActionBudget.CAT_WELFARE_QUERY)) {
+            return null;
+        }
         try {
             JSONObject jo = parse(WelfareFundRpcCall.taskQuery());
+            GATE.record(jo);
+            GATE.sleep();
             if (!ok(jo)) {
                 return null;
             }
@@ -123,6 +143,9 @@ public class WelfareFund {
             }
             syncCandidates(list);
             for (int i = 0; i < list.length(); i++) {
+                if (GATE.isStopped()) {
+                    break;
+                }
                 JSONObject item = list.optJSONObject(i);
                 if (item == null) {
                     continue;
@@ -144,10 +167,10 @@ public class WelfareFund {
                 // NONE_SIGNUP 先报名再完成；SIGNUP_COMPLETE 直接领奖
                 if ("NONE_SIGNUP".equalsIgnoreCase(item.optString("taskProcessStatus"))) {
                     triggerTask(appletId, "signup", title);
-                    TimeUtil.sleep(500);
                 }
-                triggerTask(appletId, "send", title);
-                TimeUtil.sleep(500);
+                if (!GATE.isStopped()) {
+                    triggerTask(appletId, "send", title);
+                }
             }
 
         } catch (Throwable t) {
@@ -197,8 +220,15 @@ public class WelfareFund {
     }
 
     private static void triggerTask(String appletId, String stageCode, String title) {
+        // 同一任务同一阶段本轮只尝试 2 次：列表重复下发时不重复空撞
+        if (GATE.isStopped() || !GATE.tryRequest("task:" + appletId + ":" + stageCode, 2)
+                || !GATE.consumeBudget(MemberActionBudget.CAT_WELFARE_TASK)) {
+            return;
+        }
         try {
             JSONObject jo = parse(WelfareFundRpcCall.taskTrigger(appletId, stageCode));
+            GATE.record(jo);
+            GATE.sleep();
             if (!ok(jo)) {
                 MessageUtil.checkResultCodeAndMarkTaskBlackList("WelfareFundTaskList", title, jo);
                 return;

@@ -57,6 +57,7 @@ android {
     }
     def buildTime = new Date().format("yyyy-MM-dd HH:mm:ss", TimeZone.getTimeZone("Asia/Shanghai"))
 
+
     compileSdk 37
     compileSdkMinor 2
     namespace 'io.github.daqinshihuang.sesame'
@@ -85,6 +86,12 @@ android {
     productFlavors {
         normal {
             dimension "default"
+            ext.applicationType = "Normal"
+        }
+        // 共存测试包：仅 applicationId 后缀不同，可与主应用同时安装；支付宝共享数据目录与通道仍与主应用一致
+        coexist {
+            dimension "default"
+            applicationIdSuffix ".coexist"
             ext.applicationType = "Normal"
         }
     }
@@ -126,6 +133,12 @@ android {
             merges += "META-INF/xposed/**"
         }
     }
+    sourceSets {
+        main {
+            // 更新记录页的 release_notes.json 由 generateReleaseNotes 从 changelog/*.md 生成
+            assets.srcDir(new File(layout.buildDirectory.get().asFile, "generated/releaseNotes/assets"))
+        }
+    }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
@@ -138,8 +151,9 @@ androidComponents {
         // 同时携带 libxposed 102 与传统 Xposed 82~93 两套入口。
         variant.packaging.jniLibs.useLegacyPackaging.set(true)
         if (variant.buildType == 'release') {
+            def flavorLabel = (variant.flavorName == 'coexist') ? 'Coexist' : 'Normal'
             variant.outputs.forEach { output ->
-                output.outputFileName.set("Sesame-F-Normal-v${project.appVersion}-signed.apk")
+                output.outputFileName.set("Sesame-F-${flavorLabel}-v${project.appVersion}-signed.apk")
             }
         }
     }
@@ -157,10 +171,10 @@ dependencies {
     implementation 'com.squareup.okhttp3:okhttp:5.5.1'
 
     testImplementation 'junit:junit:4.13.2'
-    testImplementation 'org.json:json:20250517'
+    testImplementation 'org.json:json:20261213'
 
-    implementation group: 'com.fasterxml.jackson.core', name: 'jackson-core', version: '2.23.0'
-    implementation group: 'com.fasterxml.jackson.core', name: 'jackson-databind', version: '2.23.0'
+    implementation group: 'com.fasterxml.jackson.core', name: 'jackson-core', version: '2.23.1'
+    implementation group: 'com.fasterxml.jackson.core', name: 'jackson-databind', version: '2.23.1'
     // annotations 使用独立版本线，不假设与 core/databind 的三段版本号完全对齐
     implementation group: 'com.fasterxml.jackson.core', name: 'jackson-annotations', version: '2.23'
 
@@ -170,10 +184,204 @@ dependencies {
     // Kotlin + Compose（miuix UI 重构基础）
     implementation "org.jetbrains.kotlin:kotlin-stdlib:${kotlinVersion}"
     implementation "androidx.activity:activity-compose:1.13.0"
-    implementation "top.yukonga.miuix.kmp:miuix-ui:0.9.5-rc05"
-    implementation "top.yukonga.miuix.kmp:miuix-preference:0.9.5-rc05"
+    implementation "top.yukonga.miuix.kmp:miuix-ui:0.9.5-rc06"
+    implementation "top.yukonga.miuix.kmp:miuix-preference:0.9.5-rc06"
+    // 液态玻璃：官方 miuix-glass 体系（含 miuix-blur 采样引擎），替代自研 kyant 方案。
+    // 自研 kyant 实现完整保留在归档分支 archive/kyant-liquid-glass，可随时取回或 revert 回滚。
+    implementation "top.yukonga.miuix.kmp:miuix-glass:0.9.5-rc06"
+    // 六套导入布局专用的背景采样和手势组件，默认主题仍使用 miuix-glass。
+    implementation "androidx.compose.foundation:foundation:1.13.0"
+    implementation "androidx.compose.animation:animation:1.13.0"
+    implementation files("libs/backdrop.aar")
+    implementation("io.github.kyant0:shapes:1.2.1") {
+        exclude group: "org.jetbrains.compose.ui"
+    }
     implementation "androidx.compose.material:material-icons-extended:1.7.8"
-    // 真液态玻璃：背景采样、磨砂、边缘折射、高光与柔和投影
-    implementation "io.github.kyant0:backdrop:2.0.2"
-    implementation "io.github.kyant0:shapes:1.2.1"
+}
+
+// 更新记录页数据：把仓库 changelog/v*.md 打成 assets/release_notes.json，避免手工维护两份文案。
+def generateReleaseNotes = tasks.register("generateReleaseNotes") {
+    def changelogDir = rootProject.file("changelog")
+    def projectDirForGit = rootProject.projectDir
+    def outDir = layout.buildDirectory.dir("generated/releaseNotes/assets")
+    inputs.dir(changelogDir)
+    outputs.dir(outDir)
+    doLast {
+        def parseVersion = { String v ->
+            def m = v =~ /^(\d+)\.(\d+)\.(\d+)(?:-(.+))?$/
+            if (!m.matches()) {
+                return [0, 0, 0, v]
+            }
+            return [m.group(1) as int, m.group(2) as int, m.group(3) as int, m.group(4) ?: ""]
+        }
+        def compareVersion = { String va, String vb ->
+            def pa = parseVersion(va)
+            def pb = parseVersion(vb)
+            def c = pa[0] <=> pb[0]
+            if (c != 0) return c
+            c = pa[1] <=> pb[1]
+            if (c != 0) return c
+            c = pa[2] <=> pb[2]
+            if (c != 0) return c
+            if (pa[3] == pb[3]) return 0
+            if (pa[3].isEmpty()) return 1
+            if (pb[3].isEmpty()) return -1
+            return pa[3] <=> pb[3]
+        }
+        def files = (changelogDir.listFiles() ?: [] as File[]).findAll {
+            it.isFile() && it.name ==~ /^v.+\.md$/
+        }
+        // 版本号从高到低
+        files.sort { a, b ->
+            def va = a.name.replaceFirst(/^v/, "").replaceFirst(/\.md$/, "")
+            def vb = b.name.replaceFirst(/^v/, "").replaceFirst(/\.md$/, "")
+            compareVersion(vb, va)
+        }
+        def tagDates = [:]
+        try {
+            def proc = new ProcessBuilder(
+                    "git", "for-each-ref", "--format=%(refname:short)|%(creatordate:short)", "refs/tags")
+                    .directory(projectDirForGit)
+                    .redirectErrorStream(true)
+                    .start()
+            proc.inputStream.getText("UTF-8").eachLine { line ->
+                def parts = line.split("\\|")
+                if (parts.length == 2) {
+                    tagDates[parts[0]] = parts[1]
+                }
+            }
+            proc.waitFor()
+        } catch (Exception ignored) {
+            // 非 git 环境/浅克隆没有标签日期时仍可生成，只是不显示日期
+        }
+        def items = files.collect { f ->
+            def ver = f.name.replaceFirst(/^v/, "").replaceFirst(/\.md$/, "")
+            [
+                    version: ver,
+                    date   : tagDates["v" + ver] ?: "",
+                    body   : f.getText("UTF-8").trim()
+            ]
+        }
+        def out = outDir.get().asFile
+        out.mkdirs()
+        new File(out, "release_notes.json").text = groovy.json.JsonOutput.toJson(items)
+    }
+}
+tasks.configureEach { task ->
+    if (task.name == "preBuild") {
+        task.dependsOn(generateReleaseNotes)
+    }
+}
+
+// 构建产物归档：每次 assembleNormalDebug / assembleNormalRelease 后复制到项目根目录的 dist/<当前分支>/，
+// 方便按分支安装验证；dist/ 已写入 .gitignore。分支名中的 / 会保留为子目录层级。
+// Debug 包按「版本号 + 出包次数」命名（Sesame-F-Normal-v<版本>-DevN.apk），同一版本仅 APK 内容变化时 N 递增。
+def distBranch = providers.exec {
+    commandLine 'git', 'rev-parse', '--abbrev-ref', 'HEAD'
+    ignoreExitValue = true
+}.standardOutput.asText.map { text ->
+    def branch = text.trim()
+    branch.isEmpty() ? 'unknown' : branch
+}
+def distVersion = project.ext.has('appVersion') ? project.ext.appVersion.toString() : '1.0.0'
+
+// 路径在配置阶段解析成 File：doLast 里再碰 rootProject / layout 会被配置缓存判为不支持
+// （CI 上就是 copyApksToDist 报 invocations of 'rootProject' ... unsupported with the configuration cache）
+def distRootDir = rootProject.layout.projectDirectory.asFile
+def distCounterBase = new File(distRootDir, '.gradle')
+def apkOutputDir = layout.buildDirectory.dir("outputs/apk/normal").get().asFile
+def coexistApkDir = layout.buildDirectory.dir("outputs/apk/coexist/release").get().asFile
+def copyApksToDist = tasks.register('copyApksToDist') {
+    group = 'verification'
+    description = '复制构建出的 APK 到 dist/<分支名>/ 便于验证'
+    doLast {
+        def branch = distBranch.get().replace('..', '_').replaceAll('[\\\\:*?"<>|]', '_')
+        def version = distVersion.replaceAll('[\\\\/:*?"<>|\\\\s]', '_')
+        def distDir = new File(distRootDir, "dist/${branch}")
+        if (!distDir.exists() && !distDir.mkdirs()) {
+            throw new GradleException("无法创建 dist 目录: ${distDir}")
+        }
+        def counterFile = new File(distCounterBase, 'sesame-dist-build-count.properties')
+        // 在任务执行期再定义闭包：配置期创建的闭包会捕获脚本对象，配置缓存不允许
+        def sha256Hex = { File file ->
+            def digest = java.security.MessageDigest.getInstance('SHA-256')
+            file.withInputStream { input ->
+                byte[] buffer = new byte[16 * 1024]
+                int read
+                while ((read = input.read(buffer)) != -1) {
+                    digest.update(buffer, 0, read)
+                }
+            }
+            digest.digest().encodeHex().toString()
+        }
+        def props = new java.util.Properties()
+        if (counterFile.isFile()) {
+            counterFile.withInputStream { input -> props.load(input) }
+        }
+        def counterChanged = false
+        ['debug', 'release'].each { buildType ->
+            def srcDir = new File(apkOutputDir, buildType)
+            if (srcDir.isDirectory()) {
+                srcDir.listFiles()?.findAll { it.isFile() && it.name.endsWith('.apk') }?.each { apk ->
+                    String fileName
+                    if (buildType == 'debug') {
+                        def key = "${branch}|${version}"
+                        def hash = sha256Hex(apk)
+                        def previousHash = props.getProperty("${key}.hash")
+                        int count = props.getProperty("${key}.n")?.toInteger() ?: 0
+                        if (previousHash != hash) {
+                            count = count + 1
+                            props.setProperty("${key}.n", count.toString())
+                            props.setProperty("${key}.hash", hash)
+                            counterChanged = true
+                        }
+                        fileName = "Sesame-F-Normal-v${version}-Dev${count}.apk"
+                    } else {
+                        fileName = apk.name
+                    }
+                    def target = new File(distDir, fileName)
+                    java.nio.file.Files.copy(
+                            apk.toPath(),
+                            target.toPath(),
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING
+                    )
+                    logger.lifecycle("APK 已复制到: ${target}")
+                }
+            }
+        }
+        def coexistDir = coexistApkDir
+        if (coexistDir.isDirectory()) {
+            coexistDir.listFiles()?.findAll { it.isFile() && it.name.endsWith('.apk') }?.each { apk ->
+                def key = "${branch}|${version}"
+                def hash = sha256Hex(apk)
+                def previousHash = props.getProperty("${key}.hash")
+                int count = props.getProperty("${key}.n")?.toInteger() ?: 0
+                if (previousHash != hash) {
+                    count = count + 1
+                    props.setProperty("${key}.n", count.toString())
+                    props.setProperty("${key}.hash", hash)
+                    counterChanged = true
+                }
+                def target = new File(distDir, "Sesame-F-Coexist-v${version}-Dev${count}.apk")
+                java.nio.file.Files.copy(
+                        apk.toPath(),
+                        target.toPath(),
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING
+                )
+                logger.lifecycle("APK 已复制到: ${target}")
+            }
+        }
+        if (counterChanged) {
+            counterFile.parentFile.mkdirs()
+            counterFile.withOutputStream { output ->
+                props.store(output, 'Sesame-F dist build counter (auto generated, gitignored)')
+            }
+        }
+    }
+}
+
+tasks.configureEach { task ->
+    if (task.name == 'assembleNormalDebug' || task.name == 'assembleNormalRelease' || task.name == 'assembleCoexistRelease') {
+        task.finalizedBy(copyApksToDist)
+    }
 }

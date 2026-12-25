@@ -40,6 +40,7 @@ import io.github.daqinshihuang.sesame.model.task.antGame.GameCaptureExtractor;
 import io.github.daqinshihuang.sesame.model.task.antGame.MiniGameVendorReporter;
 import io.github.daqinshihuang.sesame.util.ClassUtil;
 import io.github.daqinshihuang.sesame.util.Log;
+import io.github.daqinshihuang.sesame.ui.settings.CapturePolicy;
 
 /**
  * 增强版小程序/小游戏全通道抓包 Hook（仅在 debugMode 开启时安装，只读记录，不修改业务链路）。
@@ -59,9 +60,11 @@ public final class MiniProgramCaptureHook {
         boolean isEnabled();
     }
 
-    private static final int MAX_LOG_LEN = 200000;
-    private static final int MAX_BODY_CAPTURE = 65536;
-    private static final int MAX_PENDING_PER_URL = 8;
+    private static final int MAX_LOG_LEN = CapturePolicy.MAX_LOG_LEN;
+    private static final int MAX_BODY_CAPTURE = CapturePolicy.MAX_BODY_CAPTURE;
+    private static final int MAX_PENDING_PER_URL = CapturePolicy.MAX_PENDING_PER_URL;
+    private static final CapturePolicy.RateLimiter RECORD_LIMITER =
+            new CapturePolicy.RateLimiter(CapturePolicy.MAX_RECORDS_PER_SEC, CapturePolicy.MAX_RECORDS_TOTAL);
 
     private static volatile ClassLoader hostClassLoader;
     private static volatile String hostProcessName = "";
@@ -73,6 +76,10 @@ public final class MiniProgramCaptureHook {
 
     /** 已 hook 去重表 */
     private static final Set<String> hookedKeys = Collections.synchronizedSet(new HashSet<String>());
+
+    /** 安装成功/失败通道统计，避免同一失败重复刷屏 */
+    private static final Set<String> installedChannels = Collections.synchronizedSet(new HashSet<String>());
+    private static final Set<String> failedChannels = Collections.synchronizedSet(new HashSet<String>());
 
     /** 待配对请求队列（按精确 URL） */
     private static final Map<String, Deque<String[]>> pendingRequests = new ConcurrentHashMap<>();
@@ -171,48 +178,8 @@ public final class MiniProgramCaptureHook {
             CLS_UC_WEBVIEW
     ));
 
-    private static final String[] HOST_BLACKLIST = {
-            "hybrid.alipay-eco.com", "xxl-log", "mmstat", "amdc.", "arms",
-            "alicdn.com", "tbcdn.cn", "alipayobjects.com", "gtimg.cn",
-            "mdap.", "loggw", "mgs-gw", "alog.", "umeng.com", "amap.com"
-    };
-
-    private static final String[] STATIC_SUFFIX = {
-            ".js", ".css", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico",
-            ".svg", ".woff", ".woff2", ".ttf", ".html", ".htm", ".mp4", ".mp3",
-            ".wasm", ".ogg", ".wav", ".aac", ".m4a", ".atlas", ".skel", ".fnt",
-            ".ktx", ".pvr", ".unityweb"
-    };
-
-    /** 注入到 WebView 页面的轻量抓包脚本（只读，不修改任何请求或响应） */
-    private static final String JS_NET_HOOK =
-            "(function(){try{" +
-            "if(window.__sesameNetHooked)return;window.__sesameNetHooked=true;" +
-            "var SKIP_H=['alipayobjects.com','alicdn.com','tbcdn.cn','mmstat','amdc.','arms','xxl-log','gtimg.cn'];" +
-            "var SKIP_E=['.js','.css','.png','.jpg','.jpeg','.gif','.webp','.ico','.svg','.woff','.woff2','.ttf','.mp4','.mp3','.wasm','.ogg','.wav','.atlas','.skel','.fnt','.ktx','.pvr'];" +
-            "function ok(u){if(!u)return false;var l=String(u).toLowerCase();" +
-            "if(!(l.indexOf('http://')===0||l.indexOf('https://')===0||l.indexOf('ws://')===0||l.indexOf('wss://')===0))return false;" +
-            "for(var i=0;i<SKIP_H.length;i++){if(l.indexOf(SKIP_H[i])>=0)return false;}" +
-            "var p=l.split('?')[0];for(var j=0;j<SKIP_E.length;j++){if(p.slice(-SKIP_E[j].length)===SKIP_E[j])return false;}return true;}" +
-            "function cut(s){if(s==null)return '';if(typeof s!=='string'){try{s=JSON.stringify(s);}catch(e){s=String(s);}}return s.length>8000?s.slice(0,8000)+'...(cut)':s;}" +
-            "function emit(t,m,u,req,res){try{if(!ok(u))return;console.debug('__SESAME_NET__'+JSON.stringify({t:t,m:m,u:String(u),q:cut(req),r:cut(res)}));}catch(e){}}" +
-            "if(window.fetch){var _f=window.fetch;window.fetch=function(input,init){" +
-            "var u=typeof input==='string'?input:(input&&input.url)||'';" +
-            "var m=(init&&init.method)||(input&&input.method)||'GET';" +
-            "var b=(init&&init.body)||'';var p=_f.apply(this,arguments);" +
-            "if(ok(u)){p.then(function(resp){try{resp.clone().text().then(function(txt){emit('JS_FETCH',m,u,b,txt);}).catch(function(){});}catch(e){}}).catch(function(){});}" +
-            "return p;};}" +
-            "if(window.XMLHttpRequest){var _o=XMLHttpRequest.prototype.open,_s=XMLHttpRequest.prototype.send;" +
-            "XMLHttpRequest.prototype.open=function(m,u){this.__sm_m=m;this.__sm_u=u;return _o.apply(this,arguments);};" +
-            "XMLHttpRequest.prototype.send=function(b){var x=this,u=x.__sm_u,m=x.__sm_m||'GET';" +
-            "if(ok(u)){x.addEventListener('load',function(){try{var rt=(!x.responseType||x.responseType==='text')?x.responseText:(x.responseType==='json'?x.response:'['+x.responseType+']');emit('JS_XHR',m,u,b,rt);}catch(e){}});}" +
-            "return _s.apply(this,arguments);};}" +
-            "if(window.WebSocket){var _WS=window.WebSocket;window.WebSocket=function(u,pr){" +
-            "var ws=pr!==undefined?new _WS(u,pr):new _WS(u);" +
-            "if(ok(u)){emit('JS_WS_OPEN','WS',u,'','');var _sd=ws.send;ws.send=function(d){try{emit('JS_WS_SEND','WS',u,(typeof d==='string')?d:'[binary len='+(d&&d.byteLength||0)+']','');}catch(e){}return _sd.apply(this,arguments);};" +
-            "ws.addEventListener('message',function(ev){try{var d=ev.data;emit('JS_WS_RECV','WS',u,'',(typeof d==='string')?d:'[binary len='+(d&&d.byteLength||0)+']');}catch(e){}});}" +
-            "return ws;};window.WebSocket.prototype=_WS.prototype;window.WebSocket.CONNECTING=_WS.CONNECTING;window.WebSocket.OPEN=_WS.OPEN;window.WebSocket.CLOSING=_WS.CLOSING;window.WebSocket.CLOSED=_WS.CLOSED;}" +
-            "}catch(e){}})();";
+    /** 注入到 WebView 页面的轻量抓包脚本：与 Java 侧共用过滤清单，含 sendBeacon 采集 */
+    private static final String JS_NET_HOOK = CapturePolicy.jsNetHook();
 
     private MiniProgramCaptureHook() {
     }
@@ -236,6 +203,7 @@ public final class MiniProgramCaptureHook {
         } catch (Throwable t) {
             Log.err("增强抓包hook", "H5 容器安装失败", t);
         }
+        Log.debug(CapturePolicy.installSummaryText(installedChannels.size(), failedChannels.size()));
     }
 
     /**
@@ -371,11 +339,12 @@ public final class MiniProgramCaptureHook {
             } else if (CLS_ANDROID_WEBVIEW.equals(name) || CLS_UC_WEBVIEW.equals(name)) {
                 hookWebViewClass(clazz, name);
             }
+            installedChannels.add(name);
         } catch (Throwable t) {
             hookedKeys.remove("CLS:" + name);
+            failedChannels.add(name);
             if (isDebugOn()) {
-                Log.debug("增强抓包hook安装失败[" + name + "]: " + t.getMessage());
-                Log.debug("增强抓包hook安装失败[" + name + "]: " + t.getMessage());
+                Log.debug(CapturePolicy.installFailureText(name, t.getMessage()));
             }
         }
     }
@@ -468,7 +437,8 @@ public final class MiniProgramCaptureHook {
                     if (sb.length() > 0) {
                         sb.append("; ");
                     }
-                    sb.append(k).append("=").append(v.length() > 200 ? v.substring(0, 200) + "..." : v);
+                    String masked = CapturePolicy.maskSensitiveHeader(k, v);
+                    sb.append(k).append("=").append(masked.length() > 200 ? masked.substring(0, 200) + "..." : masked);
                 }
             }
             return sb.toString();
@@ -1243,7 +1213,8 @@ public final class MiniProgramCaptureHook {
             if (sb.length() > 0) {
                 sb.append("; ");
             }
-            sb.append(k).append("=").append(v.length() > 240 ? v.substring(0, 240) + "..." : v);
+            String masked = CapturePolicy.maskSensitiveHeader(k, v);
+            sb.append(k).append("=").append(masked.length() > 240 ? masked.substring(0, 240) + "..." : masked);
         }
     }
 
@@ -1829,56 +1800,23 @@ public final class MiniProgramCaptureHook {
     // ==================== 公共工具 ====================
 
     public static boolean isGameHttpUrl(String url) {
-        if (url == null || url.length() < 8) {
-            return false;
-        }
-        String lower = url.toLowerCase(Locale.ROOT);
-        if (!lower.startsWith("http://") && !lower.startsWith("https://")) {
-            return false;
-        }
-        return !isBlacklistedOrStatic(lower);
+        return CapturePolicy.isHttpUrl(url);
     }
 
     public static boolean isGameWsUrl(String url) {
-        if (url == null || url.length() < 6) {
-            return false;
-        }
-        String lower = url.toLowerCase(Locale.ROOT);
-        if (!lower.startsWith("ws://") && !lower.startsWith("wss://")) {
-            return false;
-        }
-        for (String host : HOST_BLACKLIST) {
-            if (lower.contains(host)) {
-                return false;
-            }
-        }
-        return true;
+        return CapturePolicy.isWsUrl(url);
     }
 
     public static boolean isGameAnyUrl(String url) {
-        return isGameHttpUrl(url) || isGameWsUrl(url);
+        return CapturePolicy.isAnyUrl(url);
     }
 
-    private static boolean isBlacklistedOrStatic(String lower) {
-        for (String host : HOST_BLACKLIST) {
-            if (lower.contains(host)) {
-                return true;
-            }
-        }
-        int query = lower.indexOf('?');
-        String path = query >= 0 ? lower.substring(0, query) : lower;
-        int slash = path.indexOf('/', 8);
-        if (slash >= 0) {
-            path = path.substring(slash);
-        }
-        for (String suffix : STATIC_SUFFIX) {
-            if (path.endsWith(suffix)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
+    /**
+     * 二进制响应体判定（图片/音视频/字体/wasm/压缩包等）。
+     * <p>Z45 补丁把 URL 判定与脱敏收敛到 {@link CapturePolicy}，但该类没有对应能力，
+     * 而本仓库仍有三处调用（OkHttp / H5 / RVHttp 通道），故保留此私有判定，
+     * 不并入 CapturePolicy，避免改变既有过滤行为。
+     */
     private static boolean isBinaryContentType(String ct) {
         if (ct == null || ct.isEmpty()) {
             return false;
@@ -1890,8 +1828,10 @@ public final class MiniProgramCaptureHook {
 
     private static void enqueuePending(String key, String methodLine, String params) {
         Deque<String[]> q = pendingRequests.computeIfAbsent(key, k -> new ConcurrentLinkedDeque<>());
-        q.addLast(new String[]{String.valueOf(System.currentTimeMillis()), methodLine, params == null ? "" : params});
-        while (q.size() > MAX_PENDING_PER_URL) {
+        long now = System.currentTimeMillis();
+        q.addLast(new String[]{String.valueOf(now), methodLine, params == null ? "" : params});
+        while (!q.isEmpty() && (q.size() > MAX_PENDING_PER_URL
+                || CapturePolicy.isPendingExpired(Long.parseLong(q.peekFirst()[0]), now))) {
             q.pollFirst();
         }
     }
@@ -1901,7 +1841,11 @@ public final class MiniProgramCaptureHook {
         if (q == null) {
             return null;
         }
-        String[] rec = q.pollFirst();
+        long now = System.currentTimeMillis();
+        String[] rec;
+        do {
+            rec = q.pollFirst();
+        } while (rec != null && CapturePolicy.isPendingExpired(Long.parseLong(rec[0]), now));
         if (q.isEmpty()) {
             pendingRequests.remove(key, q);
         }
@@ -1909,10 +1853,13 @@ public final class MiniProgramCaptureHook {
     }
 
     private static void writeRecord(String time, String methodLine, String params, String data) {
-        Log.capture("记录\n时间: " + time
+        if (!RECORD_LIMITER.tryAcquire(System.currentTimeMillis())) {
+            return;
+        }
+        Log.capture(CapturePolicy.clipRecord("记录\n时间: " + time
                 + "\n方法: " + (methodLine == null ? "" : methodLine)
                 + "\n参数: " + (params == null ? "" : params)
-                + "\n数据: " + (data == null ? "" : data) + "\n");
+                + "\n数据: " + (data == null ? "" : data) + "\n"));
     }
 
     private static String requestReferer(HttpURLConnection conn) {
@@ -2388,6 +2335,14 @@ public final class MiniProgramCaptureHook {
     }
 
     private static Object deepParseJson(Object value) {
+        return deepParseJson(value, 0, new int[1]);
+    }
+
+    private static Object deepParseJson(Object value, int depth, int[] nodes) {
+        if (!CapturePolicy.canParseJson(depth, nodes[0])) {
+            return value;
+        }
+        nodes[0]++;
         try {
             if (value instanceof JSONObject) {
                 JSONObject obj = (JSONObject) value;
@@ -2396,7 +2351,7 @@ public final class MiniProgramCaptureHook {
                 if (names != null) {
                     for (int i = 0; i < names.length(); i++) {
                         String key = names.optString(i);
-                        out.put(key, deepParseJson(obj.opt(key)));
+                        out.put(key, deepParseJson(obj.opt(key), depth + 1, nodes));
                     }
                 }
                 return out;
@@ -2405,7 +2360,7 @@ public final class MiniProgramCaptureHook {
                 JSONArray arr = (JSONArray) value;
                 JSONArray out = new JSONArray();
                 for (int i = 0; i < arr.length(); i++) {
-                    out.put(deepParseJson(arr.opt(i)));
+                    out.put(deepParseJson(arr.opt(i), depth + 1, nodes));
                 }
                 return out;
             }
@@ -2414,7 +2369,8 @@ public final class MiniProgramCaptureHook {
                 boolean jsonObj = str.startsWith("{") && str.endsWith("}");
                 boolean jsonArr = str.startsWith("[") && str.endsWith("]");
                 if (jsonObj || jsonArr) {
-                    return jsonObj ? deepParseJson(new JSONObject(str)) : deepParseJson(new JSONArray(str));
+                    return jsonObj ? deepParseJson(new JSONObject(str), depth + 1, nodes)
+                            : deepParseJson(new JSONArray(str), depth + 1, nodes);
                 }
             }
         } catch (Throwable ignored) {
@@ -2423,9 +2379,6 @@ public final class MiniProgramCaptureHook {
     }
 
     private static String clip(String s) {
-        if (s != null && s.length() > MAX_LOG_LEN) {
-            return s.substring(0, MAX_LOG_LEN) + "...(truncated)";
-        }
-        return s == null ? "" : s;
+        return CapturePolicy.clipRecord(s);
     }
 }

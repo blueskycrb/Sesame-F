@@ -10,6 +10,7 @@ import java.util.LinkedHashSet;
 
 import io.github.daqinshihuang.sesame.data.ViewAppInfo;
 import io.github.daqinshihuang.sesame.data.ConfigV2;
+import io.github.daqinshihuang.sesame.ui.settings.ConfigSaveResultPolicy;
 import io.github.daqinshihuang.sesame.data.Model;
 import io.github.daqinshihuang.sesame.data.ModelFields;
 import io.github.daqinshihuang.sesame.data.ModelGroup;
@@ -175,8 +176,10 @@ public class FriendCleanupModel extends ModelTask {
             if (!wasDryRun) {
                 // 真正执行过一轮删除后自动回到预演，避免下一轮继续误删；下次要删除需手动关闭
                 dryRun.setValue(true);
-                ConfigV2.save(runUid, false);
-                Log.record("好友清理：仅预演开关已自动打开（本轮执行完删除）");
+                boolean saved = ConfigSaveResultPolicy.isSaved(ConfigV2.save(runUid, false));
+                Log.record(saved
+                        ? "好友清理：仅预演开关已自动打开（本轮执行完删除）"
+                        : ConfigSaveResultPolicy.friendCleanupSaveFailedText());
             }
         } catch (io.github.daqinshihuang.sesame.util.TaskCancelledException e) {
             throw e;
@@ -199,13 +202,22 @@ public class FriendCleanupModel extends ModelTask {
         return addWhiteList(io.github.daqinshihuang.sesame.util.FileUtil.getCurrentDataUserId(), userId);
     }
 
+    // 打开待删除名单时上页可能仍在后台保存。复用同一账号的字段，避免重新加载旧文件。
+    private static ModelFields currentCleanupFields(String accountUid) {
+        synchronized (ConfigV2.class) {
+            if (!accountUid.equals(ConfigV2.getCurrentUserId()) || !ConfigV2.INSTANCE.isInit()) {
+                ConfigV2.load(accountUid);
+            }
+            return ConfigV2.INSTANCE.getModelFieldsMap().get("FriendCleanupModel");
+        }
+    }
+
     public static boolean addWhiteList(String accountUid, String userId) {
         try {
             if (accountUid == null || accountUid.isEmpty() || userId == null || userId.isEmpty()) {
                 return false;
             }
-            ConfigV2.load(accountUid);
-            ModelFields fields = ConfigV2.INSTANCE.getModelFieldsMap().get("FriendCleanupModel");
+            ModelFields fields = currentCleanupFields(accountUid);
             if (fields == null) {
                 return false;
             }
@@ -241,8 +253,7 @@ public class FriendCleanupModel extends ModelTask {
             if (accountUid == null || accountUid.isEmpty()) {
                 return "账号未识别，无法生成名单";
             }
-            ConfigV2.load(accountUid);
-            ModelFields fields = ConfigV2.INSTANCE.getModelFieldsMap().get("FriendCleanupModel");
+            ModelFields fields = currentCleanupFields(accountUid);
             if (!fieldBool(fields, "enable")) {
                 return "请先开启「好友清理」总开关\n（仅开启「仅预演」不会触发扫描）";
             }

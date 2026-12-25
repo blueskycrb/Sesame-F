@@ -3,6 +3,8 @@ package io.github.daqinshihuang.sesame.model.task.antOrchard;
 import java.util.UUID;
 
 import io.github.daqinshihuang.sesame.hook.ApplicationHook;
+import io.github.daqinshihuang.sesame.model.task.antMember.MemberActionBudget;
+import io.github.daqinshihuang.sesame.model.task.goldenbeans.GoldenBeansRequestGate;
 import io.github.daqinshihuang.sesame.util.idMap.UserIdMap;
 
 /**
@@ -45,8 +47,7 @@ public class GoldenBeanRpcCall {
      * @param source  babafarm=农场 / lianjin=炼金
      */
     public static String index(String bizType, String source, String version) {
-        return ApplicationHook.requestString("com.alipay.goldenbean.index",
-                "[{\"bizType\":\"" + bizType + "\",\"darwinSceneList\":[\"indexLayoutTwo\",\"indexPreRequestCacheAB\",\"taskFlowHandGuide\"],\"source\":\"" + source + "\",\"version\":\"" + version + "\"}]");
+        return call("com.alipay.goldenbean.index", "[{\"bizType\":\"" + bizType + "\",\"darwinSceneList\":[\"indexLayoutTwo\",\"indexPreRequestCacheAB\",\"taskFlowHandGuide\"],\"source\":\"" + source + "\",\"version\":\"" + version + "\"}]", "com.alipay.goldenbean.index", MemberActionBudget.CAT_GB_HOME);
     }
 
     /**
@@ -62,8 +63,7 @@ public class GoldenBeanRpcCall {
      * 每日签到领金豆（指定入口）
      */
     public static String sign(String bizType, String source, String version, String signKey) {
-        return ApplicationHook.requestString("com.alipay.goldenbean.sign",
-                "[{\"bizType\":\"" + bizType + "\",\"signKey\":\"" + signKey + "\",\"source\":\"" + source + "\",\"version\":\"" + version + "\"}]");
+        return call("com.alipay.goldenbean.sign", "[{\"bizType\":\"" + bizType + "\",\"signKey\":\"" + signKey + "\",\"source\":\"" + source + "\",\"version\":\"" + version + "\"}]", "com.alipay.goldenbean.sign", MemberActionBudget.CAT_GB_SIGN);
     }
 
     /**
@@ -79,8 +79,7 @@ public class GoldenBeanRpcCall {
      * 数据刷新（指定入口）
      */
     public static String sync(String bizType, String source, String version, String syncTypeList) {
-        return ApplicationHook.requestString("com.alipay.goldenbean.sync",
-                "[{\"bizType\":\"" + bizType + "\",\"source\":\"" + source + "\",\"syncTypeList\":[" + syncTypeList + "],\"version\":\"" + version + "\"}]");
+        return call("com.alipay.goldenbean.sync", "[{\"bizType\":\"" + bizType + "\",\"source\":\"" + source + "\",\"syncTypeList\":[" + syncTypeList + "],\"version\":\"" + version + "\"}]", "com.alipay.goldenbean.sync", MemberActionBudget.CAT_GB_HOME);
     }
 
     /**
@@ -98,16 +97,14 @@ public class GoldenBeanRpcCall {
      * @param exchangeBeanAmount 本次要兑换的金豆数量（服务端按 beanReward 折算消耗芝麻粒）
      */
     public static String manureExchange(String bizType, String source, String version, int exchangeBeanAmount) {
-        return ApplicationHook.requestString("com.alipay.goldenbean.manureExchange",
-                "[{\"bizType\":\"" + bizType + "\",\"exchangeBeanAmount\":" + exchangeBeanAmount + ",\"source\":\"" + source + "\",\"version\":\"" + version + "\"}]");
+        return call("com.alipay.goldenbean.manureExchange", "[{\"bizType\":\"" + bizType + "\",\"exchangeBeanAmount\":" + exchangeBeanAmount + ",\"source\":\"" + source + "\",\"version\":\"" + version + "\"}]", "com.alipay.goldenbean.manureExchange", MemberActionBudget.CAT_GB_EXCHANGE);
     }
 
     /**
      * 金猫矿工挖矿首页（读取棋盘、剩余下钩次数）
      */
     public static String minerIndex() {
-        return ApplicationHook.requestString("com.alipay.goldenbean.miner.index",
-                "[{\"bizType\":\"" + BIZ_TYPE + "\",\"source\":\"ch_url-https://render.alipay.com/p/yuyan/180020010001291350/index.html\",\"version\":\"" + VERSION + "\"}]");
+        return call("com.alipay.goldenbean.miner.index", "[{\"bizType\":\"" + BIZ_TYPE + "\",\"source\":\"ch_url-https://render.alipay.com/p/yuyan/180020010001291350/index.html\",\"version\":\"" + VERSION + "\"}]", "com.alipay.goldenbean.miner.index", MemberActionBudget.CAT_GB_MINER);
     }
 
     /**
@@ -117,16 +114,14 @@ public class GoldenBeanRpcCall {
      * @param triggerType 触发类型，如 MARKETING_POPUP_CLICKED
      */
     public static String trigger(String taskId, String triggerType) {
-        return ApplicationHook.requestString("com.alipay.goldenbean.trigger",
-                "[{\"bizType\":\"" + BIZ_TYPE + "\",\"source\":\"" + SOURCE + "\",\"taskId\":\"" + taskId + "\",\"triggerType\":\"" + triggerType + "\",\"version\":\"" + VERSION + "\"}]");
+        return call("com.alipay.goldenbean.trigger", "[{\"bizType\":\"" + BIZ_TYPE + "\",\"source\":\"" + SOURCE + "\",\"taskId\":\"" + taskId + "\",\"triggerType\":\"" + triggerType + "\",\"version\":\"" + VERSION + "\"}]", "com.alipay.goldenbean.trigger", MemberActionBudget.CAT_GB_TASK);
     }
 
     /**
      * 用App首页入口source重访金豆主页(触发"常用来访"任务, 服务端在访问瞬间自动发奖, 响应含receptionAwardCount)
      */
     public static String indexFromHome() {
-        return ApplicationHook.requestString("com.alipay.goldenbean.index",
-                "[{\"bizType\":\"" + BIZ_TYPE + "\",\"source\":\"ch_appcenter__chsub_commonapp\",\"version\":\"" + VERSION_INDEX + "\"}]");
+        return call("com.alipay.goldenbean.index", "[{\"bizType\":\"" + BIZ_TYPE + "\",\"source\":\"ch_appcenter__chsub_commonapp\",\"version\":\"" + VERSION_INDEX + "\"}]", "com.alipay.goldenbean.index", MemberActionBudget.CAT_GB_HOME);
     }
 
     /**
@@ -134,16 +129,14 @@ public class GoldenBeanRpcCall {
      * @param assetId 浮动豆assetId(取自sync响应floatingBeans[].assetId)
      */
     public static String collect(String assetId) {
-        return ApplicationHook.requestString("com.alipay.goldenbean.collect",
-                "[{\"assetIds\":[\"" + assetId + "\"],\"bizType\":\"" + BIZ_TYPE + "\",\"source\":\"" + SOURCE + "\",\"version\":\"" + VERSION + "\"}]");
+        return call("com.alipay.goldenbean.collect", "[{\"assetIds\":[\"" + assetId + "\"],\"bizType\":\"" + BIZ_TYPE + "\",\"source\":\"" + SOURCE + "\",\"version\":\"" + VERSION + "\"}]", "com.alipay.goldenbean.collect", MemberActionBudget.CAT_GB_HOME);
     }
 
     /**
      * 每日求签夺宝（得金豆），taskId 固定 FORTUNE_DRAW
      */
     public static String fortuneDraw() {
-        return ApplicationHook.requestString("com.alipay.goldenbean.fortuneDraw",
-                "[{\"bizType\":\"" + BIZ_TYPE + "\",\"source\":\"" + SOURCE + "\",\"taskId\":\"FORTUNE_DRAW\",\"version\":\"" + VERSION + "\"}]");
+        return call("com.alipay.goldenbean.fortuneDraw", "[{\"bizType\":\"" + BIZ_TYPE + "\",\"source\":\"" + SOURCE + "\",\"taskId\":\"FORTUNE_DRAW\",\"version\":\"" + VERSION + "\"}]", "com.alipay.goldenbean.fortuneDraw", MemberActionBudget.CAT_GB_GAME);
     }
 
     /**
@@ -154,8 +147,7 @@ public class GoldenBeanRpcCall {
      */
     public static String minerGrab(String grabResult, String itemId) {
         String grabId = UUID.randomUUID().toString();
-        return ApplicationHook.requestString("com.alipay.goldenbean.miner.grab",
-                "[{\"bizType\":\"" + BIZ_TYPE + "\",\"grabId\":\"" + grabId + "\",\"grabResult\":\"" + grabResult + "\",\"itemId\":\"" + itemId + "\",\"source\":\"ch_url-https://render.alipay.com/p/yuyan/180020010001291350/index.html\",\"version\":\"" + VERSION + "\"}]");
+        return call("com.alipay.goldenbean.miner.grab", "[{\"bizType\":\"" + BIZ_TYPE + "\",\"grabId\":\"" + grabId + "\",\"grabResult\":\"" + grabResult + "\",\"itemId\":\"" + itemId + "\",\"source\":\"ch_url-https://render.alipay.com/p/yuyan/180020010001291350/index.html\",\"version\":\"" + VERSION + "\"}]", "com.alipay.goldenbean.miner.grab", MemberActionBudget.CAT_GB_MINER);
     }
 
     /**
@@ -175,8 +167,7 @@ public class GoldenBeanRpcCall {
     public static String finishTask(String bizType, String source, String version, String sceneCode, String taskType) {
         String userId = UserIdMap.getCurrentUid();
         String outBizNo = userId + System.currentTimeMillis();
-        return ApplicationHook.requestString("com.alipay.antieptask.finishTaskantorchard",
-                "[{\"bizType\":\"" + bizType + "\",\"finishBusinessInfo\":{\"bizType\":\"" + bizType + "\"},\"outBizNo\":\"" + outBizNo + "\",\"sceneCode\":\"" + sceneCode + "\",\"source\":\"" + source + "\",\"taskType\":\"" + taskType + "\",\"version\":\"" + version + "\"}]");
+        return call("com.alipay.antieptask.finishTaskantorchard", "[{\"bizType\":\"" + bizType + "\",\"finishBusinessInfo\":{\"bizType\":\"" + bizType + "\"},\"outBizNo\":\"" + outBizNo + "\",\"sceneCode\":\"" + sceneCode + "\",\"source\":\"" + source + "\",\"taskType\":\"" + taskType + "\",\"version\":\"" + version + "\"}]", "com.alipay.antieptask.finishTaskantorchard", MemberActionBudget.CAT_GB_TASK);
     }
 
     /**
@@ -194,16 +185,14 @@ public class GoldenBeanRpcCall {
      * @param taskType 任务类型
      */
     public static String receiveTaskAward(String bizType, String source, String version, String sceneCode, String taskType) {
-        return ApplicationHook.requestString("com.alipay.antieptask.receiveTaskAwardantorchard",
-                "[{\"bizInfo\":{\"bizType\":\"" + bizType + "\"},\"bizType\":\"" + bizType + "\",\"ignoreLimit\":true,\"sceneCode\":\"" + sceneCode + "\",\"source\":\"" + source + "\",\"taskType\":\"" + taskType + "\",\"version\":\"" + version + "\"}]");
+        return call("com.alipay.antieptask.receiveTaskAwardantorchard", "[{\"bizInfo\":{\"bizType\":\"" + bizType + "\"},\"bizType\":\"" + bizType + "\",\"ignoreLimit\":true,\"sceneCode\":\"" + sceneCode + "\",\"source\":\"" + source + "\",\"taskType\":\"" + taskType + "\",\"version\":\"" + version + "\"}]", "com.alipay.antieptask.receiveTaskAwardantorchard", MemberActionBudget.CAT_GB_TASK);
     }
 
     /**
      * 金豆乐园游戏列表（含 gameCenterDrawRights：usedQuota/quotaLimit/quotaCanUse），用于读取今日已得砸蛋机会
      */
     public static String queryGameCenterList() {
-        return ApplicationHook.requestString("com.alipay.charitygamecenter.queryGameList",
-                "[{\"bizType\":\"GOLDENBEAN\",\"commonDegradeFilterRequest\":{\"deviceLevel\":\"high\",\"platform\":\"Android\",\"unityDeviceLevel\":\"high\"},\"recentAppRecordList\":[]," + "\"requestType\":\"NORMAL\"," + "\"sceneCode\":\"GOLDENBEAN\"," + "\"source\":\"H5\"," + "\"version\":\"" + VERSION + "\"" + "}]");
+        return call("com.alipay.charitygamecenter.queryGameList", "[{\"bizType\":\"GOLDENBEAN\",\"commonDegradeFilterRequest\":{\"deviceLevel\":\"high\",\"platform\":\"Android\",\"unityDeviceLevel\":\"high\"},\"recentAppRecordList\":[]," + "\"requestType\":\"NORMAL\"," + "\"sceneCode\":\"GOLDENBEAN\"," + "\"source\":\"H5\"," + "\"version\":\"" + VERSION + "\"" + "}]", "com.alipay.charitygamecenter.queryGameList", MemberActionBudget.CAT_GB_GAME);
     }
     /**
      * 金豆乐园砸蛋领奖（把攒到的砸蛋机会换成金豆）
@@ -211,7 +200,32 @@ public class GoldenBeanRpcCall {
      * @param batchDrawCount 本次砸蛋次数，通常 1
      */
     public static String drawGameCenterAward(int batchDrawCount) {
-        return ApplicationHook.requestString("com.alipay.charitygamecenter.drawGameCenterAward",
-                "[{\"batchDrawCount\":" + batchDrawCount + ",\"bizType\":\"GOLDENBEAN\",\"requestType\":\"RPC\",\"sceneCode\":\"GOLDENBEAN\",\"source\":\"" + SOURCE + "\",\"version\":\"" + VERSION + "\"}]");
+        return call("com.alipay.charitygamecenter.drawGameCenterAward", "[{\"batchDrawCount\":" + batchDrawCount + ",\"bizType\":\"GOLDENBEAN\",\"requestType\":\"RPC\",\"sceneCode\":\"GOLDENBEAN\",\"source\":\"" + SOURCE + "\",\"version\":\"" + VERSION + "\"}]", "com.alipay.charitygamecenter.drawGameCenterAward", MemberActionBudget.CAT_GB_GAME);
+    }
+
+    /**
+     * 统一请求入口：金豆夺宝的请求此前只有固定节奏，没有每日上限与熔断，
+     * 服务端回次数上限/风控后仍会按原节奏空打。这里统一走金豆闸门，
+     * 未通过（预算/节拍/同 key/熔断）直接返回空对象，调用方按失败分支处理。
+     */
+    private static String call(String api, String body, String key, String category) {
+        if (!GoldenBeansRequestGate.allow(key, category)) {
+            return "{}";
+        }
+        String resp;
+        try {
+            resp = ApplicationHook.requestString(api, body);
+        } catch (Throwable t) {
+            GoldenBeansRequestGate.recordFailure();
+            GoldenBeansRequestGate.sleep();
+            return "{}";
+        }
+        if (resp == null || resp.trim().isEmpty()) {
+            GoldenBeansRequestGate.recordFailure();
+        } else {
+            GoldenBeansRequestGate.record(resp);
+        }
+        GoldenBeansRequestGate.sleep();
+        return resp;
     }
 }

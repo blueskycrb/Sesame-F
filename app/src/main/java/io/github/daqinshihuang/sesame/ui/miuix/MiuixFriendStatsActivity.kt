@@ -1,5 +1,7 @@
 package io.github.daqinshihuang.sesame.ui.miuix
 
+import io.github.daqinshihuang.sesame.ui.settings.SettingsFunctionPolicy
+import androidx.compose.runtime.DisposableEffect
 import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -9,6 +11,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.compose.setContent
+import androidx.lifecycle.lifecycleScope
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -47,10 +50,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.daqinshihuang.sesame.entity.FriendWatch
 import io.github.daqinshihuang.sesame.ui.HostBridge
+import io.github.daqinshihuang.sesame.ui.settings.FriendJumpPolicy
 import io.github.daqinshihuang.sesame.util.FileUtil
 import io.github.daqinshihuang.sesame.util.Log
 import java.io.File
-import java.net.URLEncoder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -83,22 +86,45 @@ class MiuixFriendStatsActivity : MiuixBaseActivity() {
      * 小窗/分屏下本来就是 resumed、只能靠后者。
      */
     fun openFriendProfile(userId: String) {
-        try {
-            // 先落标记：宿主一 resume / 拿到窗口焦点就读它跳转
-            FileUtil.write2File(
-                "$userId\n${System.currentTimeMillis()}",
-                File(FileUtil.MAIN_DIRECTORY_FILE, PENDING_PROFILE_FILE)
-            )
+        if (!FriendJumpPolicy.isUserIdValid(userId)) {
+            Toast.makeText(this, FriendJumpPolicy.emptyUserIdText(), Toast.LENGTH_SHORT).show()
+            return
+        }
+        val marker = File(FileUtil.MAIN_DIRECTORY_FILE, PENDING_PROFILE_FILE)
+        lifecycleScope.launch {
+            // 先落标记：宿主一 resume / 拿到窗口焦点就读它跳转；写盘失败必须出声且不再拉起宿主，
+            // 否则宿主 resume 时读不到标记，用户只看到「点了没反应」。
+            val written = withContext(Dispatchers.IO) {
+                try {
+                    FileUtil.write2File(
+                        FriendJumpPolicy.pendingProfileContent(userId, System.currentTimeMillis()),
+                        marker
+                    )
+                } catch (t: Throwable) {
+                    Log.printStackTrace(t)
+                    false
+                }
+            }
+            if (!written) {
+                Toast.makeText(this@MiuixFriendStatsActivity, FriendJumpPolicy.profileWriteFailedText(), Toast.LENGTH_SHORT).show()
+                return@launch
+            }
             // 再拉起：只有「自身入口」状态，宿主进程内的深链才不会被 appSchemeCheck 拦掉
-            packageManager.getLaunchIntentForPackage(HOST_PACKAGE)?.let {
-                it.addFlags(
+            val intent = packageManager.getLaunchIntentForPackage(HOST_PACKAGE)
+            if (intent == null) {
+                Toast.makeText(this@MiuixFriendStatsActivity, FriendJumpPolicy.profileNoHostText(), Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            try {
+                intent.addFlags(
                     Intent.FLAG_ACTIVITY_NEW_TASK
                         or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
                 )
-                startActivity(it)
+                startActivity(intent)
+            } catch (t: Throwable) {
+                Log.printStackTrace(t)
+                Toast.makeText(this@MiuixFriendStatsActivity, FriendJumpPolicy.profileLaunchFailedText(), Toast.LENGTH_SHORT).show()
             }
-        } catch (t: Throwable) {
-            Log.printStackTrace(t)
         }
     }
 }
@@ -133,8 +159,9 @@ fun FriendStatsScreen(activity: MiuixFriendStatsActivity) {
     val scope = rememberCoroutineScope()
 
     val filtered = remember(friends, query) {
+        val key = SettingsFunctionPolicy.normalizeQuery(query)
         friends?.let { all ->
-            if (query.isBlank()) all else all.filter { it.name.contains(query, ignoreCase = true) }
+            if (key.isEmpty()) all else all.filter { it.name.contains(key, ignoreCase = true) }
         }
     }
 
@@ -161,50 +188,35 @@ fun FriendStatsScreen(activity: MiuixFriendStatsActivity) {
             }
     }
 
+    // 搜索默认收起，只在右上角留图标；展开后顶栏整体换成「返回 + 搜索框」，与日志页一致
+    var searchExpanded by remember { mutableStateOf(false) }
     Scaffold(
         topBar = {
-            LogTopBar(
-                title = "好友统计",
-                onBack = { activity.finish() }
-            )
-        },
-        containerColor = MiuixTheme.colorScheme.surface
-    ) { padding ->
-        Column(Modifier.fillMaxSize().padding(padding)) {
-            // ── 搜索框 ──────────────────────────────────────────────
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                LiquidGlassSearchField(
-                    value = query,
-                    onValueChange = { query = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    leadingIcon = {
-                        Icon(
-                            imageVector = Icons.Filled.Search,
-                            contentDescription = "搜索",
-                            tint = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                            modifier = Modifier.padding(start = 12.dp)
-                        )
-                    },
-                    trailingIcon = {
-                        if (query.isNotEmpty()) {
-                            Text(
-                                "×",
-                                fontSize = 16.sp,
-                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                                modifier = Modifier
-                                    .padding(end = 12.dp)
-                                    .clickable { query = "" }
+            if (searchExpanded) {
+                SearchTopBar(
+                    query = query,
+                    onQueryChange = { query = it },
+                    onCollapse = { searchExpanded = false }
+                )
+            } else {
+                LogTopBar(
+                    title = "好友统计",
+                    onBack = { activity.finish() },
+                    actions = {
+                        top.yukonga.miuix.kmp.basic.IconButton(onClick = { searchExpanded = true }) {
+                            top.yukonga.miuix.kmp.basic.Icon(
+                                imageVector = Icons.Filled.Search,
+                                contentDescription = "展开搜索",
+                                tint = MiuixTheme.colorScheme.onBackground
                             )
                         }
                     }
                 )
             }
-
+        },
+        containerColor = MiuixTheme.colorScheme.surface
+    ) { padding ->
+        Column(Modifier.fillMaxSize().padding(padding)) {
             // ── 排序 ────────────────────────────────────────────────
             // 再点一次当前字段切升/降序；换字段时回到降序（默认想看收得多的）
             Row(
@@ -266,7 +278,7 @@ fun FriendStatsScreen(activity: MiuixFriendStatsActivity) {
                     Text(
                         text = when {
                             shown == null -> "加载中…"
-                            query.isNotEmpty() -> "(无匹配好友)"
+                            SettingsFunctionPolicy.normalizeQuery(query).isNotEmpty() -> "(无匹配好友)"
                             // 统计是收能量流程写出来的，与「好友清理」开关无关：
                             // 空白只代表该账号还没跑过森林，写清楚免得以为功能没生效
                             else -> "还没有该账号的好友统计\n运行一轮蚂蚁森林后自动生成（与好友清理开关无关）"
@@ -309,8 +321,12 @@ fun FriendStatsScreen(activity: MiuixFriendStatsActivity) {
                                 2 -> {
                                     val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE)
                                             as? ClipboardManager
-                                    cm?.setPrimaryClip(ClipData.newPlainText("friendId", target.id))
-                                    Toast.makeText(activity, "已复制好友ID", Toast.LENGTH_SHORT).show()
+                                    if (cm != null) {
+                                        cm.setPrimaryClip(ClipData.newPlainText("friendId", target.id))
+                                        Toast.makeText(activity, SettingsFunctionPolicy.clipboardCopiedText(), Toast.LENGTH_SHORT).show()
+                                    } else {
+                                        Toast.makeText(activity, SettingsFunctionPolicy.clipboardCopyFailedText(), Toast.LENGTH_SHORT).show()
+                                    }
                                 }
                                 3 -> deleteTarget = target
                             }
@@ -318,6 +334,9 @@ fun FriendStatsScreen(activity: MiuixFriendStatsActivity) {
                         }
                         .setNegativeButton("取消") { _, _ -> menuTarget = null }
                         .create()
+                }
+                DisposableEffect(dialog) {
+                    onDispose { if (dialog.isShowing) dialog.dismiss() }
                 }
                 LaunchedEffect(dialog) {
                     dialog.setOnDismissListener { menuTarget = null }
@@ -334,24 +353,42 @@ fun FriendStatsScreen(activity: MiuixFriendStatsActivity) {
                     .setTitle("删除好友")
                     .setMessage("确认删除「${target.name}」？删除后该好友会从支付宝通讯录移除，且不可恢复。")
                     .setPositiveButton("删除") { _, _ ->
-                        HostBridge.send(activity, "deleteFriend", target.id, null, false)
-                        Toast.makeText(activity, "已提交删除，稍后刷新列表", Toast.LENGTH_SHORT).show()
+                        val sent = HostBridge.send(activity, "deleteFriend", target.id, null, false)
+                        Toast.makeText(
+                            activity,
+                            if (sent) SettingsFunctionPolicy.friendDeleteSentText(target.name)
+                            else SettingsFunctionPolicy.friendDeleteFailedText(),
+                            Toast.LENGTH_SHORT
+                        ).show()
                         deleteTarget = null
-                        // 宿主删完会清理本地统计，这里延时重读一次让列表跟上
-                        scope.launch {
-                            kotlinx.coroutines.delay(2500)
-                            friends = withContext(Dispatchers.IO) {
-                                try {
-                                    FriendWatch.getList()
-                                } catch (e: Throwable) {
-                                    Log.printStackTrace(e)
-                                    friends
+                        // 宿主删完会清理本地统计，送达后延时重读一次；页面已退出则不改写状态
+                        if (sent) {
+                            scope.launch {
+                                kotlinx.coroutines.delay(SettingsFunctionPolicy.FRIEND_DELETE_REFRESH_DELAY_MS)
+                                if (!SettingsFunctionPolicy.isActivityAlive(activity.isFinishing, activity.isDestroyed)) {
+                                    return@launch
+                                }
+                                val reloaded = withContext(Dispatchers.IO) {
+                                    try {
+                                        FriendWatch.getList()
+                                    } catch (e: Throwable) {
+                                        Log.printStackTrace(e)
+                                        null
+                                    }
+                                }
+                                if (reloaded != null) {
+                                    friends = reloaded
+                                } else {
+                                    Toast.makeText(activity, SettingsFunctionPolicy.friendListReloadFailedText(), Toast.LENGTH_SHORT).show()
                                 }
                             }
                         }
                     }
                     .setNegativeButton("取消") { _, _ -> deleteTarget = null }
                     .create()
+                }
+                DisposableEffect(dialog) {
+                    onDispose { if (dialog.isShowing) dialog.dismiss() }
                 }
                 LaunchedEffect(dialog) {
                     dialog.setOnDismissListener { deleteTarget = null }
@@ -369,17 +406,20 @@ fun FriendStatsScreen(activity: MiuixFriendStatsActivity) {
  * <p>走 saId=10000007 + qrcode 的写法，让支付宝以 H5 容器直接打开指定好友的森林，
  * 不需要宿主进程配合，也不会额外弹中转页。
  */
-private fun openFriendForest(activity: MiuixFriendStatsActivity, userId: String) {
-    try {
-        val uid = URLEncoder.encode(userId, "UTF-8")
-        val target = "https://60000002.h5app.alipay.com/www/home.html?userId=$uid"
-        val url = "alipays://platformapi/startapp?saId=10000007&qrcode=" +
-                URLEncoder.encode(target, "UTF-8")
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+private fun openFriendForest(activity: MiuixFriendStatsActivity, userId: String): Boolean {
+    if (!FriendJumpPolicy.isUserIdValid(userId)) {
+        Toast.makeText(activity, FriendJumpPolicy.emptyUserIdText(), Toast.LENGTH_SHORT).show()
+        return false
+    }
+    return try {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(FriendJumpPolicy.forestDeepLink(userId)))
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         activity.startActivity(intent)
+        true
     } catch (t: Throwable) {
         Log.printStackTrace(t)
+        Toast.makeText(activity, FriendJumpPolicy.forestOpenFailedText(), Toast.LENGTH_SHORT).show()
+        false
     }
 }
 

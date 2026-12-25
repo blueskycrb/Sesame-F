@@ -43,6 +43,21 @@ EXCLUDE_FILES = {
     "util/ReloginState.java",
 }
 
+# 融合后「仅编译保留 / 同名共存 / 休眠」实现：同步时一律保留本地，避免反复裁决伪冲突。
+# 清单来源与说明见 app/src/main/java/.../util/CompileOnlyAllowlist.java 与 docs/融合说明与冲突解决.md §2.5/§2.6。
+COMPILE_ONLY_ALLOWLIST_FILE = ROOT / "upstream-sync" / "compile-only-allowlist.json"
+
+
+def load_compile_only_allowlist() -> set[str]:
+    """读取白名单；文件缺失或格式错误时返回空集，保持向后兼容。"""
+    if not COMPILE_ONLY_ALLOWLIST_FILE.is_file():
+        return set()
+    try:
+        data = json.loads(COMPILE_ONLY_ALLOWLIST_FILE.read_text(encoding="utf-8"))
+        return {str(p).lstrip("/") for p in data.get("listed_paths", [])}
+    except (ValueError, OSError):
+        return set()
+
 
 def git(args: list[str], *, check: bool = True, binary: bool = False):
     result = subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=not binary)
@@ -383,6 +398,7 @@ def plan(remote: str, base_commit: str, head: str, policy: str, overlay: dict[st
         return [], [], 0, 0, 0
     base = load_snapshot(base_commit)
     upstream = load_snapshot(head)
+    allowlist = load_compile_only_allowlist()
     conflicts: list[dict] = []
     reviewed = 0
     style_resolved = 0
@@ -405,6 +421,11 @@ def plan(remote: str, base_commit: str, head: str, policy: str, overlay: dict[st
         put(overlay, relative, content)
 
     for relative in sorted(set(base) | set(upstream)):
+        if relative in allowlist:
+            # 备用实现 / 同名共存 / 休眠模块：显式保留本地，不参与三方合并
+            conflicts.append({"remote": remote, "path": relative,
+                              "reason": "仅编译保留白名单（保留本地）", "resolution": "ours"})
+            continue
         before, after = base.get(relative), upstream.get(relative)
         if before == after or "ui" in Path(relative).parts or relative in EXCLUDE_FILES:
             continue
@@ -575,10 +596,12 @@ def main() -> int:
         print(f"同步失败：{error}", file=sys.stderr)
         return 3
 
-    if conflicts and args.conflict == "abort" and not args.write_conflicts:
+    # 白名单条目标记为「已按策略处理」，不算未解决冲突，因此不触发中止
+    unresolved = [item for item in conflicts if "resolution" not in item]
+    if unresolved and args.conflict == "abort" and not args.write_conflicts:
         report = write_report(stamp, heads, bases, conflicts, skipped, overlay, reviewed,
                               style_resolved, severity_restored, "发现冲突，未修改工作区")
-        print(f"发现 {len(conflicts)} 个文件仍有冲突（已自动消解 {style_resolved} 处等价冲突），"
+        print(f"发现 {len(unresolved)} 个文件仍有冲突（已自动消解 {style_resolved} 处等价冲突），"
               f"未修改工作区。报告：{report}", file=sys.stderr)
         return 4
     # 候选合并结果：干净文件来自 overlay；仍有冲突的文件用带标记的候选覆盖。
@@ -587,7 +610,7 @@ def main() -> int:
     for item in conflicts:
         if "candidate" in item:
             to_write[item["path"]] = item["candidate"]
-    has_markers = bool(conflicts) and args.conflict == "abort"
+    has_markers = bool(unresolved) and args.conflict == "abort"
     if not args.dry_run:
         for relative, content in to_write.items():
             path = target_path(relative)

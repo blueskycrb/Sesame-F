@@ -57,4 +57,13 @@ public class RandomUtil {
     public static String getRandomUUID() {
         return UUID.randomUUID().toString();
     }
+
+    /** 蚂蚁系接口常用的短 UUID：取 UUID 每段后半段拼接（替代 AntFarmRpcCall / OmegakoiTownRpcCall 的重复实现）。 */
+    public static String shortUuid() {
+        StringBuilder sb = new StringBuilder();
+        for (String part : UUID.randomUUID().toString().split("-")) {
+            sb.append(part.substring(part.length() / 2));
+        }
+        return sb.toString();
+    }
 }

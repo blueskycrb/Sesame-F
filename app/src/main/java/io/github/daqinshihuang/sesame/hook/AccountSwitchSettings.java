@@ -8,11 +8,7 @@
 package io.github.daqinshihuang.sesame.hook;
 
 import io.github.daqinshihuang.sesame.util.FileUtil;
-import java.io.ByteArrayOutputStream;
 import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
-import java.nio.charset.StandardCharsets;
 import org.json.JSONObject;
 
 public final class AccountSwitchSettings {
@@ -43,7 +39,7 @@ public final class AccountSwitchSettings {
         try {
             File file = file();
             if (file.isFile() && file.length() <= 16384) {
-                String all = readAll(file);
+                String all = FileUtil.readFromFile(file);
                 JSONObject jSONObject = all.isEmpty() ? new JSONObject() : new JSONObject(all);
                 boolean zOptBoolean = jSONObject.optBoolean("enabled", false);
                 int iOptInt = jSONObject.optInt("intervalSeconds", AccountSwitchIntervalDraft.DEFAULT_SECONDS);
@@ -74,48 +70,12 @@ public final class AccountSwitchSettings {
             jSONObject.put("enabled", z);
             jSONObject.put("intervalSeconds", Math.max(15, Math.min(AccountSwitchIntervalDraft.MAX_SECONDS, i)));
             jSONObject.put("activation", j);
-            writeAll(file(), jSONObject.toString());
+            if (!FileUtil.write2File(jSONObject.toString(), file())) {
+                throw new java.io.IOException("写入账号切换设置失败");
+            }
         } catch (Exception unused) {
             return false;
         }
         return true;
-    }
-
-    private static String readAll(File file) throws Exception {
-        ByteArrayOutputStream byteArrayOutputStream = new ByteArrayOutputStream();
-        FileInputStream fileInputStream = new FileInputStream(file);
-        try {
-            byte[] bArr = new byte[1024];
-            while (true) {
-                int i = fileInputStream.read(bArr);
-                if (i == -1) {
-                    fileInputStream.close();
-                    return new String(byteArrayOutputStream.toByteArray(), StandardCharsets.UTF_8);
-                }
-                byteArrayOutputStream.write(bArr, 0, i);
-            }
-        } catch (Throwable th) {
-            try {
-                fileInputStream.close();
-            } catch (Throwable th2) {
-                th.addSuppressed(th2);
-            }
-            throw th;
-        }
-    }
-
-    private static void writeAll(File file, String str) throws Exception {
-        FileOutputStream fileOutputStream = new FileOutputStream(file);
-        try {
-            fileOutputStream.write(str.getBytes(StandardCharsets.UTF_8));
-            fileOutputStream.close();
-        } catch (Throwable th) {
-            try {
-                fileOutputStream.close();
-            } catch (Throwable th2) {
-                th.addSuppressed(th2);
-            }
-            throw th;
-        }
     }
 }

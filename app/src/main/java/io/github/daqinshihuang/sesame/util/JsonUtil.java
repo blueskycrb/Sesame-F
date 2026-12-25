@@ -6,6 +6,7 @@ import com.fasterxml.jackson.core.JsonFactory;
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.*;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.databind.type.TypeFactory;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -42,6 +43,37 @@ public class JsonUtil {
 
     public static ObjectMapper copyMapper() {
         return MAPPER.copy();
+    }
+
+    /**
+     * 共享映射器的更新读取器：与 {@code copyMapper().readerForUpdating()} 行为一致，
+     * 但不再每次调用都复制整份 ObjectMapper（序列化器/反序列化器/配置缓存）。
+     * <p>配置链（加载、反序列化）是进设置页、切号、任务保存都会走的热路径。
+     */
+    public static ObjectReader readerForUpdating(Object target) {
+        return MAPPER.readerForUpdating(target);
+    }
+
+    /** 共享映射器读取 JSON 树（配置合并/迁移用，避免 copyMapper 开销）。 */
+    public static JsonNode readTree(String json) {
+        try {
+            return MAPPER.readTree(json);
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    public static ObjectNode createObjectNode() {
+        return MAPPER.createObjectNode();
+    }
+
+    public static JsonNode valueToTree(Object value) {
+        return MAPPER.valueToTree(value);
+    }
+
+    /** 用共享映射器按字段覆盖目标对象（等价 {@code copyMapper().updateValue}）。 */
+    public static void updateTo(Object target, Object source) throws JsonMappingException {
+        MAPPER.updateValue(target, source);
     }
 
     public static String toJsonString(Object object) {
@@ -273,6 +305,69 @@ public class JsonUtil {
     }
 
     /**
+     * 合并磁盘配置与内存序列化结果：新增字段以内存为准，当前版本不认识的旧模型/字段保留。
+     * 字段内部不递归合并，避免名单里已删除的项被磁盘旧值回填。
+     */
+    public static String mergeKeepingSourceKeys(String sourceJson, String rewrittenJson) {
+        try {
+            JsonNode source = MAPPER.readTree(sourceJson);
+            JsonNode rewritten = MAPPER.readTree(rewrittenJson);
+            if (rewritten == null) {
+                return sourceJson;
+            }
+            JsonNode merged = mergeNode(source, rewritten, 0);
+            return MAPPER.writerWithDefaultPrettyPrinter().writeValueAsString(merged);
+        } catch (Throwable t) {
+            Log.printStackTrace(t);
+            return null;
+        }
+    }
+
+    /** 只合并到「模型 → 字段」层级，字段值整份采用内存版本。 */
+    private static JsonNode mergeNode(JsonNode source, JsonNode rewritten, int depth) {
+        if (depth >= 3) {
+            return rewritten;
+        }
+        if (source != null && source.isObject() && rewritten != null && rewritten.isObject()) {
+            ObjectNode merged = ((ObjectNode) rewritten).deepCopy();
+            Iterator<Map.Entry<String, JsonNode>> it = source.fields();
+            while (it.hasNext()) {
+                Map.Entry<String, JsonNode> entry = it.next();
+                JsonNode rewrittenValue = merged.get(entry.getKey());
+                if (rewrittenValue == null) {
+                    merged.set(entry.getKey(), entry.getValue().deepCopy());
+                } else {
+                    merged.set(entry.getKey(), mergeNode(entry.getValue(), rewrittenValue, depth + 1));
+                }
+            }
+            return merged;
+        }
+        return rewritten;
+    }
+
+    /** 忽略格式化差异，比较两份 JSON 的实际数据。 */
+    /** 按键值对构造 JSONObject（替代 ParcelJourney / YouthPrivilege 的重复实现）。 */
+    public static JSONObject jsonOf(Object... pairs) {
+        JSONObject object = new JSONObject();
+        for (int i = 0; i + 1 < pairs.length; i += 2) {
+            try {
+                object.put(String.valueOf(pairs[i]), pairs[i + 1]);
+            } catch (Exception ignored) {
+            }
+        }
+        return object;
+    }
+
+    public static boolean isSameData(String jsonA, String jsonB) {
+        try {
+            return MAPPER.readTree(jsonA).equals(MAPPER.readTree(jsonB));
+        } catch (Throwable t) {
+            Log.printStackTrace(t);
+            return false;
+        }
+    }
+
+    /**
      * 改写后的文本是否保留了原文的全部数据：只比两边都有的键，值必须相同。
      * 数组按语义分两类：标量数组按重数比（Set 类名单，顺序无意义）、对象数组按位置比；
      * 两侧独有的键不算差异。用于「格式化回写」前的把关——只允许改格式，不许改数据。
@@ -289,8 +384,19 @@ public class JsonUtil {
      * @param knownPaths 已知键路径集合；传 {@code null} 表示任何键都不许消失（严格模式）
      */
     public static boolean isRewriteLossless(String sourceJson, String rewrittenJson, Set<String> knownPaths) {
+        return isRewriteLossless(sourceJson, rewrittenJson, knownPaths, null);
+    }
+
+    /**
+     * 同上，再放行 {@code ignoredValuePaths} 里的「值必然不同」的键。
+     * <p>用于字段元数据这类由代码决定的属性（如数值的 maxLimit）：恢复别的版本配置后，
+     * 磁盘上的旧上限与当前代码上限天然不同，既不是用户数据丢失，也不该让整份配置永久拒绝回写。
+     */
+    public static boolean isRewriteLossless(String sourceJson, String rewrittenJson,
+                                            Set<String> knownPaths, Set<String> ignoredValuePaths) {
         try {
-            return dataContainedIn(MAPPER.readTree(sourceJson), MAPPER.readTree(rewrittenJson), "", knownPaths);
+            return dataContainedIn(MAPPER.readTree(sourceJson), MAPPER.readTree(rewrittenJson), "",
+                    knownPaths, ignoredValuePaths);
         } catch (Throwable t) {
             Log.printStackTrace(t);
             // 判定不了就不写
@@ -311,8 +417,15 @@ public class JsonUtil {
      * 同上，忽略 {@code knownPaths} 之外允许消失的键，好让日志报出真正的数据差异。
      */
     public static String describeRewriteDiff(String sourceJson, String rewrittenJson, Set<String> knownPaths) {
+        return describeRewriteDiff(sourceJson, rewrittenJson, knownPaths, null);
+    }
+
+    /** 同上，跳过 {@code ignoredValuePaths} 中由代码决定的元数据差异。 */
+    public static String describeRewriteDiff(String sourceJson, String rewrittenJson,
+                                             Set<String> knownPaths, Set<String> ignoredValuePaths) {
         try {
-            return describeDiff(MAPPER.readTree(sourceJson), MAPPER.readTree(rewrittenJson), "", knownPaths);
+            return describeDiff(MAPPER.readTree(sourceJson), MAPPER.readTree(rewrittenJson), "",
+                    knownPaths, ignoredValuePaths);
         } catch (Throwable t) {
             Log.printStackTrace(t);
             return "";
@@ -356,6 +469,11 @@ public class JsonUtil {
     }
 
     private static String describeDiff(JsonNode source, JsonNode rewritten, String path, Set<String> knownPaths) {
+        return describeDiff(source, rewritten, path, knownPaths, null);
+    }
+
+    private static String describeDiff(JsonNode source, JsonNode rewritten, String path, Set<String> knownPaths,
+                                       Set<String> ignoredValuePaths) {
         if (source == null || source.isNull()) {
             return "";
         }
@@ -375,7 +493,7 @@ public class JsonUtil {
                     }
                     return childPath + " : 回写后键消失";
                 }
-                String diff = describeDiff(entry.getValue(), rewrittenValue, childPath, knownPaths);
+                String diff = describeDiff(entry.getValue(), rewrittenValue, childPath, knownPaths, ignoredValuePaths);
                 if (!diff.isEmpty()) {
                     return diff;
                 }
@@ -408,11 +526,15 @@ public class JsonUtil {
                 return path + " : 数组变短，" + source.size() + " -> " + rewritten.size();
             }
             for (int i = 0; i < source.size(); i++) {
-                String diff = describeDiff(source.get(i), rewritten.get(i), path + "[" + i + "]", knownPaths);
+                String diff = describeDiff(source.get(i), rewritten.get(i), path + "[" + i + "]", knownPaths,
+                        ignoredValuePaths);
                 if (!diff.isEmpty()) {
                     return diff;
                 }
             }
+            return "";
+        }
+        if (ignoredValuePaths != null && ignoredValuePaths.contains(path)) {
             return "";
         }
         return source.equals(rewritten) ? "" : path + " : " + describeNode(source) + " -> " + describeNode(rewritten);
@@ -428,6 +550,11 @@ public class JsonUtil {
     }
 
     private static boolean dataContainedIn(JsonNode source, JsonNode rewritten, String path, Set<String> knownPaths) {
+        return dataContainedIn(source, rewritten, path, knownPaths, null);
+    }
+
+    private static boolean dataContainedIn(JsonNode source, JsonNode rewritten, String path, Set<String> knownPaths,
+                                           Set<String> ignoredValuePaths) {
         if (source == null || source.isNull()) {
             return true;
         }
@@ -447,7 +574,7 @@ public class JsonUtil {
                     }
                     return false;
                 }
-                if (!dataContainedIn(entry.getValue(), rewrittenValue, childPath, knownPaths)) {
+                if (!dataContainedIn(entry.getValue(), rewrittenValue, childPath, knownPaths, ignoredValuePaths)) {
                     return false;
                 }
             }
@@ -481,10 +608,14 @@ public class JsonUtil {
                 return false;
             }
             for (int i = 0; i < source.size(); i++) {
-                if (!dataContainedIn(source.get(i), rewritten.get(i), path + "[" + i + "]", knownPaths)) {
+                if (!dataContainedIn(source.get(i), rewritten.get(i), path + "[" + i + "]", knownPaths,
+                        ignoredValuePaths)) {
                     return false;
                 }
             }
+            return true;
+        }
+        if (ignoredValuePaths != null && ignoredValuePaths.contains(path)) {
             return true;
         }
         return source.equals(rewritten);

@@ -11,6 +11,7 @@ import io.github.daqinshihuang.sesame.util.MessageUtil;
 import io.github.daqinshihuang.sesame.util.Statistics;
 import io.github.daqinshihuang.sesame.util.Status;
 import io.github.daqinshihuang.sesame.util.TimeUtil;
+import io.github.daqinshihuang.sesame.util.TodayLedger;
 import io.github.daqinshihuang.sesame.util.idMap.UserIdMap;
 
 /**
@@ -50,6 +51,9 @@ final class AntForestWater {
         }
         Map<String, Integer> friendMap = host.waterFriendList.getValue();
         for (Map.Entry<String, Integer> friendEntry : friendMap.entrySet()) {
+            if (ForestRequestGate.isStopped()) {
+                break;
+            }
             String uid = friendEntry.getKey();
             if (host.selfId.equals(uid)) {
                 continue;
@@ -74,7 +78,7 @@ final class AntForestWater {
                         break;
                     }
                     JSONObject jo = responseJo;
-                    TimeUtil.sleep(100);
+                    ForestRequestGate.pause(100);
                     if (MessageUtil.checkResultCode(TAG, jo)) {
                         String bizNo = jo.getString("bizNo");
                         KVNode<Integer, Boolean> waterCountKVNode = returnFriendWater(uid, bizNo, remainCount, waterEnergy);
@@ -100,6 +104,10 @@ final class AntForestWater {
         if (AntForestV2.hasErrorWait || io.github.daqinshihuang.sesame.model.base.TaskCommon.skipForestActionIfRestricted("返水")) {
             return new KVNode<>(0, true);
         }
+        // 处罚期间浇水同样会被拒，直接跳过
+        if (AntForestEnergy.isPunishedToday()) {
+            return new KVNode<>(0, true);
+        }
         int wateredTimes = 0;
         boolean isContinue = true;
         try {
@@ -108,6 +116,9 @@ final class AntForestWater {
             int energyId = getEnergyId(waterEnergy);
             label:
             for (int waterCount = 1; waterCount <= count; waterCount++) {
+                if (ForestRequestGate.isStopped()) {
+                    break;
+                }
                 s = AntForestRpcCall.transferEnergy(userId, bizNo, energyId, host.waterFriendEnergySendChat.getValue() ? "Y" : "N");
                 jo = new JSONObject(s);
                 String restrictDesc = jo.optString("resultDesc");
@@ -116,7 +127,7 @@ final class AntForestWater {
                     io.github.daqinshihuang.sesame.model.base.TaskCommon.checkForestRestrict(restrictDesc);
                     break;
                 }
-                TimeUtil.sleep(1500);
+                ForestRequestGate.pause(1500);
 
                 String resultCode = jo.optString("resultCode", "");
                 if (resultCode.isEmpty()) {
@@ -125,11 +136,20 @@ final class AntForestWater {
                     break label;
                 }
                 switch (resultCode) {
+                    case "USER_HAS_BEEN_PUNISHED":
+                        // 账号被处罚：当天停收停浇，不再重发
+                        AntForestEnergy.markPunishedToday(jo.optString("resultDesc", ""));
+                        break label;
                     case "SUCCESS":
                         //记录浇水次数
                         Status.wateringFriendToday(userId);
                         Statistics.addData(Statistics.DataType.WATERINGCOUNT, 1);
                         int currentEnergy = jo.getJSONObject("userBaseInfo").getInt("currentEnergy");
+                        String showName = UserIdMap.getShowName(userId);
+                        TodayLedger.actual("浇水次数", 1, "次", "给[" + showName + "]浇水"
+                                + waterEnergy + "g，余额" + currentEnergy + "g");
+                        TodayLedger.actual("浇水消耗", waterEnergy, "g", null);
+                        TodayLedger.snapshot("能量余额", currentEnergy + "g");
                         Log.forest("好友浇水🚿给[" + UserIdMap.getShowName(userId) + "]浇" + waterEnergy + "g#剩余能量[" + currentEnergy + "g]");
                         Toast.show("好友浇水🚿给[" + UserIdMap.getShowName(userId) + "]浇" + waterEnergy + "g");
                         wateredTimes++;
@@ -183,6 +203,9 @@ final class AntForestWater {
         boolean reSet = true;
         Map<String, Integer> friendMap = host.waterFriendList.getValue();
         for (Map.Entry<String, Integer> friendEntry : friendMap.entrySet()) {
+            if (ForestRequestGate.isStopped()) {
+                break;
+            }
             String uid = friendEntry.getKey();
             if (host.selfId.equals(uid)) {
                 continue;
@@ -197,6 +220,9 @@ final class AntForestWater {
         }
         if (reSet) {
             for (Map.Entry<String, Integer> friendEntry : friendMap.entrySet()) {
+                if (ForestRequestGate.isStopped()) {
+                    break;
+                }
                 String uid = friendEntry.getKey();
                 if (host.selfId.equals(uid)) {
                     continue;

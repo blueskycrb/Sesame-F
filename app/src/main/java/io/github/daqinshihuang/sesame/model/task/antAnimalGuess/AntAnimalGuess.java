@@ -88,6 +88,7 @@ public class AntAnimalGuess extends ModelTask {
             if (!animalGuess.getValue()) {
                 return;
             }
+            AnimalGuessRequestGate.beginRound();
             String accessCode = loadAccessCode();
             if (accessCode == null || accessCode.isEmpty()) {
                 return;
@@ -338,7 +339,11 @@ public class AntAnimalGuess extends ModelTask {
             } else {
                 Log.other(DISPLAY_NAME + "：领取「" + name + "」失败（" + AnimalSportsRpc.retText(reward) + "）");
             }
-            TimeUtil.sleep(400);
+            AnimalGuessRequestGate.pause(400);
+            if (AnimalGuessRequestGate.isStopped()) {
+                Log.other(DISPLAY_NAME + "：已熔断（" + AnimalGuessRequestGate.stopDetail() + "），结束本轮领奖");
+                break;
+            }
         }
         if (claimed == 0) {
             Log.record(DISPLAY_NAME + "：暂无可领取的任务奖励");

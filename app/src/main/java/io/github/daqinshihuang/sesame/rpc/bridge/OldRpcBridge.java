@@ -6,11 +6,13 @@ import io.github.daqinshihuang.sesame.data.RuntimeInfo;
 import io.github.daqinshihuang.sesame.entity.RpcEntity;
 import io.github.daqinshihuang.sesame.hook.ApplicationHook;
 import io.github.daqinshihuang.sesame.model.normal.base.BaseModel;
+import io.github.daqinshihuang.sesame.rpc.RpcStats;
 import io.github.daqinshihuang.sesame.rpc.intervallimit.RpcIntervalLimit;
 import io.github.daqinshihuang.sesame.util.*;
 
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.util.concurrent.TimeoutException;
 
 public class OldRpcBridge implements RpcBridge {
 
@@ -76,6 +78,24 @@ public class OldRpcBridge implements RpcBridge {
 
     @Override
     public RpcEntity requestObject(RpcEntity rpcEntity, int tryCount, int retryInterval) {
+        String method = rpcEntity == null ? null : rpcEntity.getRequestMethod();
+        // 只有该接口失败退避过才会真正等待；正常态零开销
+        ThrottleFeedback.awaitBefore(method);
+        long rpcStart = System.currentTimeMillis();
+        RpcEntity result = null;
+        try {
+            result = doRequestObject(rpcEntity, tryCount, retryInterval);
+            return result;
+        } finally {
+            RpcStats.onRpc(System.currentTimeMillis() - rpcStart);
+            // 只回报失败：成功复位交给 ServerGuard 的分类，否则会把刚记下的风控退避立刻抹掉
+            if (result == null) {
+                ThrottleFeedback.onRpcFailure(method);
+            }
+        }
+    }
+
+    private RpcEntity doRequestObject(RpcEntity rpcEntity, int tryCount, int retryInterval) {
         // 本代已作废就不再发请求，避免旧代继续消耗资产
         if (RunGeneration.isStale()) {
             throw new TaskCancelledException();
@@ -102,12 +122,18 @@ public class OldRpcBridge implements RpcBridge {
                 try {
                     RpcIntervalLimit.enterIntervalLimit(method);
                     if (rpcCallMethod.getParameterTypes().length == 12) {
-                        resp = rpcCallMethod.invoke(
+                        resp = RpcCallTimeout.invoke(rpcCallMethod,
                                 null, method, args, "", true, null, null, false, curH5PageImpl, 0, "", false, -1);
                     } else {
-                        resp = rpcCallMethod.invoke(
+                        resp = RpcCallTimeout.invoke(rpcCallMethod,
                                 null, method, args, "", true, null, null, false, curH5PageImpl, 0, "", false, -1, "");
                     }
+                } catch (TimeoutException e) {
+                    Log.record("RPC 请求超时（30秒），跳过本次：" + method);
+                    return null;
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return null;
                 } catch (Throwable t) {
                     rpcEntity.setError();
                     Log.error("old rpc request | id: " + id + " | method: " + method + " err:");
@@ -127,11 +153,20 @@ public class OldRpcBridge implements RpcBridge {
                                         }
                                     }
                                 } else if (msg.contains("[1004]") && "alipay.antmember.forest.h5.collectEnergy".equals(method)) {
-                                    if (BaseModel.getWaitWhenException().getValue() > 0) {
-                                        long waitTime = System.currentTimeMillis() + BaseModel.getWaitWhenException().getValue();
+                                    /*
+                                     * 1004 是「系统忙」的请求级软拒绝，不是账号被限制：
+                                     * 以前这里直接按「异常等待时间」(默认 60 分钟) 把森林整模块停掉，
+                                     * 实机日志里 23:59 命中一次就停到次日 00:59，整段收能量窗口无人值守。
+                                     * 现在交给森林降档：L1 只放慢、L2 起才给短冷却（上限 3 分钟）。
+                                     */
+                                    String uid = io.github.daqinshihuang.sesame.util.idMap.UserIdMap.getCurrentUid();
+                                    long pause = io.github.daqinshihuang.sesame.model.task.antForest.ForestCollectThrottle
+                                            .softRejectPauseMs(uid, BaseModel.getWaitWhenException().getValue());
+                                    if (pause > 0) {
+                                        long waitTime = System.currentTimeMillis() + pause;
                                         RuntimeInfo.getInstance().put(RuntimeInfo.RuntimeInfoKey.ForestPauseTime, waitTime);
                                         NotificationUtil.updateStatusText("异常");
-                                        Log.record("触发异常,等待至" + TimeUtil.getCommonDate(waitTime));
+                                        Log.record("系统繁忙[1004]#森林冷却至" + TimeUtil.getCommonDate(waitTime));
                                     }
                                     if (retryInterval < 0) {
                                         try {

@@ -11,6 +11,7 @@ import android.os.Looper;
 import java.security.SecureRandom;
 
 import androidx.core.content.ContextCompat;
+import io.github.daqinshihuang.sesame.BuildConfig;
 import java.util.Locale;
 
 /**
@@ -22,10 +23,12 @@ public final class HostBridge {
     private static final String TAG = "HostBridge";
     private static final String HOST_PACKAGE = "com.eg.android.AlipayGphone";
     private static final String ACTION_PAIR_REQUEST = HOST_PACKAGE + ".sesame_f.pair.request";
-    private static final String ACTION_PAIR_RESULT = "io.github.daqinshihuang.sesame.pair.result";
+    private static final String ACTION_PAIR_RESULT = BuildConfig.APPLICATION_ID + ".pair.result";
     private static final String ACTION_CONTROL = HOST_PACKAGE + ".sesame_f.control";
     private static final String SP_NAME = "sesame_f_host_bridge";
     private static final String KEY_TOKEN = "token";
+    /** 宿主本地 HTTP 的实际端口：8080 被占用时宿主会换备用端口，配对回包会带过来 */
+    private static final String KEY_PORT = "http_port";
     /** 配对回包的等待窗口：宿主没在跑时没必要一直挂着 receiver */
     private static final long PAIR_TIMEOUT_MS = 10_000L;
 
@@ -43,6 +46,15 @@ public final class HostBridge {
 
     public static boolean isPaired(Context context) {
         return getToken(context) != null;
+    }
+
+    /** 宿主本地 HTTP 端口；未配对或宿主未上报时返回 0，调用方回退默认 8080 */
+    public static int getPort(Context context) {
+        if (context == null) {
+            return 0;
+        }
+        int port = prefs(context).getInt(KEY_PORT, 0);
+        return port > 0 && port <= 65535 ? port : 0;
     }
 
     /**
@@ -67,6 +79,7 @@ public final class HostBridge {
     public static void clearToken(Context context) {
         if (context != null) {
             prefs(context).edit().remove(KEY_TOKEN).apply();
+            onStorageStatus(context, false);
         }
     }
 
@@ -99,6 +112,10 @@ public final class HostBridge {
                         return;
                     }
                     prefs(app).edit().putString(KEY_TOKEN, token).apply();
+                    int port = intent.getIntExtra("port", 0);
+                    if (port > 0 && port <= 65535) {
+                        prefs(app).edit().putInt(KEY_PORT, port).apply();
+                    }
                     android.util.Log.i(TAG, "paired with host");
                 } finally {
                     unregisterQuietly(app, this);
@@ -116,6 +133,8 @@ public final class HostBridge {
         Intent request = new Intent(ACTION_PAIR_REQUEST);
         // 定向：不设包名会被同设备任意应用收到
         request.setPackage(HOST_PACKAGE);
+        // 宿主被系统冻结/停止时也要能收到配对请求，否则表现为"改了设置要等重启才生效"
+        request.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
         request.putExtra("challenge", challenge);
         try {
             app.sendBroadcast(request);
@@ -125,25 +144,329 @@ public final class HostBridge {
         new Handler(Looper.getMainLooper()).postDelayed(() -> unregisterQuietly(app, receiver), PAIR_TIMEOUT_MS);
     }
 
-    /** 发受控动作，{@code op} 须是宿主白名单里的取值；广播单向，结果只在 status 回包与日志里 */
-    public static void send(Context context, String op, String userId, String group, boolean exec) {
-        send(context, op, userId, group, null, exec);
+    /**
+     * 发受控动作，{@code op} 须是宿主白名单里的取值。
+     *
+     * @return 是否真的把广播发了出去（false：参数为空、尚未配对、广播发送异常）
+     */
+    public static boolean send(Context context, String op, String userId, String group, boolean exec) {
+        return send(context, op, userId, group, null, exec);
     }
 
     /** 带 data 的重载：扩展页的走路路径 ID 这类参数走这里 */
-    public static void send(Context context, String op, String userId, String group, String data,
+    public static boolean send(Context context, String op, String userId, String group, String data,
                             boolean exec) {
         if (context == null || op == null) {
-            return;
+            return false;
         }
         final Context app = context.getApplicationContext();
         String token = getToken(app);
         if (token == null) {
-            // 还没有令牌：先配对，用户下次操作时通常就通了
+            // 还没有令牌：先配对，用户下次操作时通常就通了；本次未发出，调用方需要如实提示
             requestPair(app);
+            return false;
+        }
+        return controlBroadcast(app, op, userId, group, data, exec, token);
+    }
+
+    /** 配置推送最小间隔：连点保存时避免连续发大广播 */
+    private static volatile long lastConfigPushAt = 0L;
+    private static final long CONFIG_PUSH_MIN_INTERVAL_MS = 3000L;
+
+    /** 载荷上限：广播 extras 走 Binder，超过 1MB 会抛 TransactionTooLargeException 把模块自己带崩 */
+    private static final int CONFIG_PUSH_MAX_CHARS = 192 * 1024;
+
+    /**
+     * 整包推送的串行锁。
+     * <p>onPause 推送、保存后推送、导入后推送可能同时进入；每轮分片之间要 sleep 1.3 秒，
+     * 一旦两轮交错，宿主按 total 收片就会撞上 1 秒频控丢片、把两轮的分片拼成半份配置，
+     * 表现是「配置推了但没生效」。这里让它们排队。
+     */
+    private static final Object CONFIG_PUSH_LOCK = new Object();
+
+    private static boolean needsConfigPush;
+    private static long nextPushAt;
+    private static final java.util.Map<String,String> confirmed = new java.util.HashMap<>();
+    private static final Handler syncHandler = new Handler(Looper.getMainLooper());
+    private static Runnable pendingPush;
+    private static boolean sending;
+    private static int generation;
+
+    public static synchronized void onStorageStatus(Context context, boolean fallback) {
+        if (needsConfigPush == fallback) return;
+        needsConfigPush = fallback;
+        generation++;
+        confirmed.clear();
+        sending = false;
+        if (pendingPush != null) syncHandler.removeCallbacks(pendingPush);
+        pendingPush = null;
+        if (fallback) pushConfig(context);
+    }
+
+    public static synchronized void pushConfig(Context context) {
+        if (!needsConfigPush || context == null) return;
+        Context app = context.getApplicationContext();
+        String token = getToken(app);
+        if (token == null) return;
+        long delay = nextPushAt - android.os.SystemClock.elapsedRealtime();
+        if (sending || delay > 0) {
+            if (pendingPush == null) {
+                pendingPush = () -> {
+                    synchronized (HostBridge.class) {
+                        pendingPush = null;
+                        pushConfig(app);
+                    }
+                };
+                syncHandler.postDelayed(pendingPush, Math.max(1000L, delay));
+            }
             return;
         }
-        controlBroadcast(app, op, userId, group, data, exec, token);
+        sending = true;
+        int sentGeneration = generation;
+        nextPushAt = android.os.SystemClock.elapsedRealtime() + CONFIG_PUSH_MIN_INTERVAL_MS;
+        new Thread(() -> {
+            synchronized (CONFIG_PUSH_LOCK) {
+                sendChangedConfig(app, token, sentGeneration);
+            }
+        }, "Sesame-AutoConfig").start();
+    }
+
+    private static void sendChangedConfig(Context app, String token, int sentGeneration) {
+        try {
+            org.json.JSONObject files = new org.json.JSONObject();
+            collectConfig(io.github.daqinshihuang.sesame.util.FileUtil.MAIN_DIRECTORY_FILE, "", files, 0);
+            synchronized (HostBridge.class) {
+                if (generation != sentGeneration || !needsConfigPush) return;
+                java.util.Map<String,String> changes = ConfigPushDiff.changed(files, confirmed);
+                String payload = new org.json.JSONObject().put("files", files).toString();
+                if (changes.isEmpty() || payload.length() > CONFIG_PUSH_MAX_CHARS) {
+                    sending = false;
+                    if (!changes.isEmpty()) android.util.Log.w(TAG, "Automatic config sync exceeds size limit");
+                    return;
+                }
+                Intent request = new Intent(ACTION_CONTROL).setPackage(HOST_PACKAGE)
+                        .putExtra("op", "pushConfig").putExtra("token", token).putExtra("data", payload);
+                app.sendOrderedBroadcast(request, null, new BroadcastReceiver() {
+                    @Override public void onReceive(Context ignored, Intent intent) {
+                        synchronized (HostBridge.class) {
+                            if (sentGeneration != generation) return;
+                            sending = false;
+                            if (getResultCode() == android.app.Activity.RESULT_OK) confirmed.putAll(changes);
+                        }
+                    }
+                }, syncHandler, android.app.Activity.RESULT_CANCELED, null, null);
+            }
+        } catch (Exception e) {
+            synchronized (HostBridge.class) {
+                if (generation == sentGeneration) sending = false;
+            }
+            android.util.Log.w(TAG, "Automatic config sync failed", e);
+        }
+    }
+
+    /**
+     * 立即推送一次配置，不做节流。
+     * <p>供「配置导入」这类必须先让宿主拿到文件、再让宿主重载的流程使用：
+     * 导入只写了 App 侧目录，而两个进程的主目录可能不同（Android 17 宿主会降级到私有目录），
+     * 只发 restart 的话宿主重读的还是它自己那份旧文件，会按「新账号」建默认配置。
+     *
+     * @return 是否真的发出了推送（false：未配对、没有可推文件或载荷超限）
+     */
+    public static boolean pushConfigNow(Context context) {
+        return pushConfigNow(context, null, false);
+    }
+
+    /**
+     * 推送配置并可要求宿主在写入完成后重载执行。配对尚未完成时等待本次配对结果，
+     * 不再把“已发起配对”误当成本次导入失败的原因。
+     */
+    public static boolean pushConfigNow(Context context, String userId, boolean exec) {
+        if (context == null) {
+            return false;
+        }
+        final Context app = context.getApplicationContext();
+        String token = awaitPair(app);
+        if (token == null) {
+            return false;
+        }
+        // 分片推送必须独占：并发进来的另一轮会把分片交错发出去，宿主收不齐就会丢配置
+        synchronized (CONFIG_PUSH_LOCK) {
+            return pushConfigLocked(app, userId, exec, token);
+        }
+    }
+
+    /** 真正执行一次整包/分片推送；调用方必须持有 {@link #CONFIG_PUSH_LOCK}。 */
+    private static boolean pushConfigLocked(Context app, String userId, boolean exec, String token) {
+        try {
+            org.json.JSONObject files = new org.json.JSONObject();
+            int total = collectConfig(io.github.daqinshihuang.sesame.util.FileUtil.MAIN_DIRECTORY_FILE, "", files, 0);
+            if (total == 0) {
+                return false;
+            }
+            String payload = files.toString();
+            if (payload.length() + 16 <= CONFIG_PUSH_MAX_CHARS) {
+                org.json.JSONObject root = new org.json.JSONObject();
+                root.put("files", files);
+                lastConfigPushAt = System.currentTimeMillis();
+                return controlBroadcast(app, "pushConfig", userId, null, root.toString(), exec, token);
+            }
+            /*
+             * 超过单条广播上限时不再整包丢弃：按文件切成多片发，最后一片带 exec。
+             * 以前这里直接 return false，大配置（全局配置一次性下发尤其容易超）永远送不到宿主，
+             * 宿主就只能反复按默认配置启动，看起来就是「反复重启 / 改了没生效」。
+             */
+            java.util.List<org.json.JSONObject> batches = splitConfigBatches(files);
+            int parts = batches.size();
+            android.util.Log.i(TAG, "push config split into " + parts + " parts: " + payload.length());
+            boolean ok = true;
+            for (int i = 0; i < parts; i++) {
+                org.json.JSONObject root = new org.json.JSONObject();
+                root.put("files", batches.get(i));
+                root.put("part", i + 1);
+                root.put("total", parts);
+                ok &= controlBroadcast(app, "pushConfig", userId, null, root.toString(),
+                        exec && i == parts - 1, token);
+                if (i < parts - 1) {
+                    // 宿主对 pushConfig 有 1 秒频控，片与片之间必须留间隔，否则后面的片会被直接丢掉
+                    try {
+                        Thread.sleep(1300L);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return false;
+                    }
+                }
+            }
+            return ok;
+        } catch (Throwable t) {
+            android.util.Log.w(TAG, "push config failed", t);
+            return false;
+        }
+    }
+
+    /** 把整包配置按总字符数切成若干片，每片都远小于单条广播上限。 */
+    private static java.util.List<org.json.JSONObject> splitConfigBatches(org.json.JSONObject files) {
+        int limit = CONFIG_PUSH_MAX_CHARS / 2;
+        java.util.List<org.json.JSONObject> batches = new java.util.ArrayList<>();
+        org.json.JSONObject current = new org.json.JSONObject();
+        int size = 0;
+        java.util.Iterator<String> keys = files.keys();
+        while (keys.hasNext()) {
+            String rel = keys.next();
+            String content = files.optString(rel, "");
+            int cost = org.json.JSONObject.quote(rel).length() + org.json.JSONObject.quote(content).length() + 2;
+            if (cost + 64 > CONFIG_PUSH_MAX_CHARS) throw new IllegalArgumentException("Single config exceeds broadcast budget");
+            if (size > 0 && size + cost > limit) {
+                batches.add(current);
+                current = new org.json.JSONObject();
+                size = 0;
+            }
+            try {
+                current.put(rel, content);
+            } catch (org.json.JSONException e) {
+                continue;
+            }
+            size += cost;
+        }
+        if (size > 0) {
+            batches.add(current);
+        }
+        if (batches.isEmpty()) {
+            batches.add(files);
+        }
+        return batches;
+    }
+
+    /** 在导入后台线程内等待本次配对完成，拿到令牌后继续同一轮推送。 */
+    private static String awaitPair(Context app) {
+        String token = getToken(app);
+        if (token != null) {
+            return token;
+        }
+        requestPair(app);
+        long deadline = System.currentTimeMillis() + PAIR_TIMEOUT_MS;
+        while (System.currentTimeMillis() < deadline) {
+            token = getToken(app);
+            if (token != null) {
+                return token;
+            }
+            try {
+                Thread.sleep(100L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return null;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 只推用户配置与需要跨进程保留的手动数据。
+     * 统计、运行状态、接口缓存和任务快照由宿主自行维护，不能拿界面侧旧副本覆盖。
+     */
+    private static boolean isConfigPushPath(String path) {
+        if ("appConfig.json".equals(path) || "config_v2.json".equals(path)
+                || "global_config_v2.json".equals(path) || "token_config.json".equals(path)
+                || "accountIndex.json".equals(path) || "friendWatch.json".equals(path)
+                || "config/config_common.json".equals(path)) {
+            return true;
+        }
+        // 旧版账号配置迁移前也允许送达宿主
+        if (path.startsWith("config/config_v2-") && path.endsWith(".json")
+                && path.indexOf('/', 7) < 0) {
+            return true;
+        }
+        if (!path.startsWith("config/")) {
+            return false;
+        }
+        String accountPath = path.substring(7);
+        int slash = accountPath.indexOf('/');
+        if (slash <= 0 || slash != accountPath.lastIndexOf('/')) {
+            return false;
+        }
+        String name = accountPath.substring(slash + 1);
+        return "config_v2.json".equals(name) || "memberBenefit.json".equals(name)
+                || "memberBenefitDetail.json".equals(name) || "friendWatch.json".equals(name);
+    }
+
+    /** 收集允许推送的 JSON，最多覆盖 config/账号/ 这一层 */
+    private static int collectConfig(java.io.File dir, String prefix, org.json.JSONObject out, int depth) {
+        if (dir == null || depth > 2) {
+            return 0;
+        }
+        java.io.File[] list = dir.listFiles();
+        if (list == null) {
+            return 0;
+        }
+        int count = 0;
+        for (java.io.File f : list) {
+            String name = f.getName();
+            if (f.isDirectory()) {
+                if ("log".equals(name) || "bak".equals(name)) {
+                    continue;
+                }
+                count += collectConfig(f, prefix + name + "/", out, depth + 1);
+                continue;
+            }
+            String relativePath = prefix + name;
+            if (!name.endsWith(".json") || (!isConfigPushPath(relativePath) && !ConfigPushDiff.allowed(relativePath))) {
+                continue;
+            }
+            long len = f.length();
+            if (len <= 0 || len > 256 * 1024) {
+                continue;
+            }
+            String content = io.github.daqinshihuang.sesame.util.FileUtil.readFromFile(f);
+            if (content == null || content.isEmpty()) {
+                continue;
+            }
+            try {
+                out.put(relativePath, content);
+                count++;
+            } catch (org.json.JSONException ignored) {
+                // 单个键写入失败不应影响其他配置文件
+            }
+        }
+        return count;
     }
 
     private static boolean controlBroadcast(Context app, String op, String userId, String group,
@@ -166,6 +489,8 @@ public final class HostBridge {
             if (exec) {
                 intent.putExtra("exec", true);
             }
+            // 同上：停止态宿主也要收到控制广播
+            intent.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
             app.sendBroadcast(intent);
             return true;
         } catch (Throwable t) {

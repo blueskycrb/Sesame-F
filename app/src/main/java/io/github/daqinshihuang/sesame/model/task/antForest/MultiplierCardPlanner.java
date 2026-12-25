@@ -168,6 +168,9 @@ final class MultiplierCardPlanner {
 
         boolean hasExpiring() {
             for (PropItem item : props) {
+                if (ForestRequestGate.isStopped()) {
+                    break;
+                }
                 if (item.expireTime > 0) {
                     return true;
                 }
@@ -201,6 +204,9 @@ final class MultiplierCardPlanner {
 
         boolean isEmpty() {
             for (CardStock stock : cards) {
+                if (ForestRequestGate.isStopped()) {
+                    break;
+                }
                 if (stock.count > 0) {
                     return false;
                 }
@@ -210,6 +216,9 @@ final class MultiplierCardPlanner {
 
         void sortProps() {
             for (CardStock stock : cards) {
+                if (ForestRequestGate.isStopped()) {
+                    break;
+                }
                 // 优先使用限时（背包会过期）的卡，最早过期的排最前；不限时卡排最后
                 Collections.sort(stock.props, new Comparator<PropItem>() {
                     @Override
@@ -345,6 +354,9 @@ final class MultiplierCardPlanner {
 
             StringBuilder routeText = new StringBuilder();
             for (Step step : plan.route) {
+                if (ForestRequestGate.isStopped()) {
+                    break;
+                }
                 if (routeText.length() > 0) {
                     routeText.append(" → ");
                 }
@@ -358,6 +370,9 @@ final class MultiplierCardPlanner {
             int executed = 0;
             String beforeState = currentText;
             for (Step step : plan.route) {
+                if (ForestRequestGate.isStopped()) {
+                    break;
+                }
                 // 只执行第一天的份额，第二天开始由下一次运行重新计算
                 if (step.day != 1) {
                     break;
@@ -439,7 +454,7 @@ final class MultiplierCardPlanner {
                 if (!afterState.isEmpty()) {
                     beforeState = afterState;
                 }
-                TimeUtil.sleep(600);
+                ForestRequestGate.pause(600);
             }
 
             if (executed == 0) {
@@ -480,9 +495,12 @@ final class MultiplierCardPlanner {
     private static JSONObject consumeWithVerifyRetry(PropItem item, boolean secondConfirm) {
         JSONObject result = consumeProp(item, secondConfirm);
         for (int retry = 1; retry <= VERIFY_RETRY_TIMES && MessageUtil.isSecurityVerify(result); retry++) {
+            if (ForestRequestGate.isStopped()) {
+                break;
+            }
             Log.record("倍卡规划🧮 使用[" + item.propName + "]需要安全验证，等待验证后重试("
                     + retry + "/" + VERIFY_RETRY_TIMES + ")");
-            TimeUtil.sleep(VERIFY_WAIT_MILLIS);
+            ForestRequestGate.pause(VERIFY_WAIT_MILLIS);
             result = consumeProp(item, secondConfirm);
         }
         return result;
@@ -559,6 +577,9 @@ final class MultiplierCardPlanner {
             }
             long now = System.currentTimeMillis();
             for (int i = 0; i < userPropVOS.length(); i++) {
+                if (ForestRequestGate.isStopped()) {
+                    break;
+                }
                 JSONObject prop = userPropVOS.optJSONObject(i);
                 if (prop == null || !"robExpandCard".equals(prop.optString("propGroup"))) {
                     continue;
@@ -590,6 +611,9 @@ final class MultiplierCardPlanner {
                 return inventory;
             }
             for (int i = 0; i < forestPropVOList.length(); i++) {
+                if (ForestRequestGate.isStopped()) {
+                    break;
+                }
                 JSONObject entry = forestPropVOList.optJSONObject(i);
                 if (entry == null || !"robExpandCard".equals(entry.optString("propGroup"))) {
                     continue;
@@ -685,6 +709,9 @@ final class MultiplierCardPlanner {
 
     private static boolean isAllowedMinutes(int minutes) {
         for (int allowed : ALLOWED_MINUTES) {
+            if (ForestRequestGate.isStopped()) {
+                break;
+            }
             if (allowed == minutes) {
                 return true;
             }
@@ -698,6 +725,9 @@ final class MultiplierCardPlanner {
         }
         int rate = (int) Math.round((factor - 1) * 10);
         for (int allowed : ALLOWED_RATES) {
+            if (ForestRequestGate.isStopped()) {
+                break;
+            }
             if (allowed == rate) {
                 return rate;
             }
@@ -724,6 +754,9 @@ final class MultiplierCardPlanner {
         long[] counts = new long[n];
         boolean[] expiring = new boolean[n];
         for (int i = 0; i < n; i++) {
+            if (ForestRequestGate.isStopped()) {
+                break;
+            }
             CardStock stock = inventory.cards.get(i);
             cardMinutes[i] = stock.minutes;
             cardRate[i] = stock.rate;
@@ -733,6 +766,9 @@ final class MultiplierCardPlanner {
 
         long totalDoubleStock = 0;
         for (int i = 0; i < n; i++) {
+            if (ForestRequestGate.isStopped()) {
+                break;
+            }
             if (cardRate[i] == 10) {
                 totalDoubleStock += counts[i];
             }
@@ -746,10 +782,16 @@ final class MultiplierCardPlanner {
 
         double maxBeforeEnergy = 0;
         for (int rate : ALLOWED_RATES) {
+            if (ForestRequestGate.isStopped()) {
+                break;
+            }
             maxBeforeEnergy = Math.max(maxBeforeEnergy, limitHundredths(rate, config) * (double) DAY * rate / 100.0);
         }
         long lastTargetCardEnergy = 0;
         for (int i = 0; i < n; i++) {
+            if (ForestRequestGate.isStopped()) {
+                break;
+            }
             if (cardRate[i] == targetRate && counts[i] > 0) {
                 lastTargetCardEnergy = Math.max(lastTargetCardEnergy, (long) cardMinutes[i] * cardRate[i]);
             }
@@ -783,6 +825,9 @@ final class MultiplierCardPlanner {
         long start = System.currentTimeMillis();
 
         while (!stack.isEmpty()) {
+            if (ForestRequestGate.isStopped()) {
+                break;
+            }
             Node state = stack.pop();
             String key = Arrays.toString(state.used) + ":" + state.rate + (daily ? ":" + state.waste : "");
             if (daily) {
@@ -826,6 +871,9 @@ final class MultiplierCardPlanner {
             long remaining15Energy = 0;
             long bestDoubleEnergy = 0;
             for (int i = 0; i < n; i++) {
+                if (ForestRequestGate.isStopped()) {
+                    break;
+                }
                 long left = counts[i] - state.used[i];
                 if (left <= 0) {
                     continue;
@@ -885,6 +933,9 @@ final class MultiplierCardPlanner {
             }
 
             for (int oi = order.length - 1; oi >= 0; oi--) {
+                if (ForestRequestGate.isStopped()) {
+                    break;
+                }
                 int i = order[oi];
                 if (state.used[i] >= counts[i]) {
                     continue;
@@ -916,6 +967,9 @@ final class MultiplierCardPlanner {
 
         List<Step> route = new ArrayList<>();
         for (Node state = best; state != null && state.parent != null; state = state.parent) {
+            if (ForestRequestGate.isStopped()) {
+                break;
+            }
             route.add(new Step(state.card, cardMinutes[state.card], cardRate[state.card],
                     state.energy / state.rate, state.day));
         }
@@ -930,6 +984,9 @@ final class MultiplierCardPlanner {
     private static int[] buildOrder(int[] cardMinutes, int[] cardRate, final boolean[] expiring) {
         Integer[] indices = new Integer[cardMinutes.length];
         for (int i = 0; i < indices.length; i++) {
+            if (ForestRequestGate.isStopped()) {
+                break;
+            }
             indices[i] = i;
         }
         Arrays.sort(indices, new Comparator<Integer>() {
@@ -954,6 +1011,9 @@ final class MultiplierCardPlanner {
         });
         int[] order = new int[indices.length];
         for (int i = 0; i < indices.length; i++) {
+            if (ForestRequestGate.isStopped()) {
+                break;
+            }
             order[i] = indices[i];
         }
         return order;
@@ -1003,6 +1063,9 @@ final class MultiplierCardPlanner {
     private static boolean laterDoubleDays(int[] a, int[] b) {
         int length = Math.max(a.length, b.length);
         for (int i = length - 1; i >= 0; i--) {
+            if (ForestRequestGate.isStopped()) {
+                break;
+            }
             int left = i < a.length ? a[i] : -1;
             int right = i < b.length ? b[i] : -1;
             if (left != right) {
@@ -1045,6 +1108,9 @@ final class MultiplierCardPlanner {
     private static String describeInventory(Inventory inventory) {
         StringBuilder sb = new StringBuilder();
         for (CardStock stock : inventory.cards) {
+            if (ForestRequestGate.isStopped()) {
+                break;
+            }
             if (stock.count <= 0) {
                 continue;
             }

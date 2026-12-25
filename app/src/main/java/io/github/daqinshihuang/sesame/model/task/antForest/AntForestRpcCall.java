@@ -9,7 +9,9 @@ import org.json.JSONObject;
 import io.github.daqinshihuang.sesame.entity.AlipayVersion;
 import io.github.daqinshihuang.sesame.entity.RpcEntity;
 import io.github.daqinshihuang.sesame.hook.ApplicationHook;
+import io.github.daqinshihuang.sesame.model.task.antMember.MemberActionBudget;
 import io.github.daqinshihuang.sesame.util.RandomUtil;
+import io.github.daqinshihuang.sesame.util.Log;
 import io.github.daqinshihuang.sesame.util.StringUtil;
 
 import java.util.List;
@@ -41,39 +43,223 @@ public class AntForestRpcCall {
     private static String getUniqueId() {
         return String.valueOf(System.currentTimeMillis()) + RandomUtil.nextLong();
     }
+
+    /*
+     * 统一请求入口：所有森林 RPC（本类 123 处、GreenLifeRpcCall 5 处、EcoLifeRpcCall 5 处、
+     * GreenPlantBrowse 1 处、AntForestEnergy 批量收取的 requestObject）都经此门控。
+     * 固定顺序：门控(allow) → 发请求 → 登记结果(record) → 统一节拍(sleep)；异常同样登记失败并节拍。
+     * 闸门拒绝返回 "{}"，森林调用方普遍直接 new JSONObject(resp) 并按 checkResultCode 判成功。
+     */
+    public static String call(String api, String data) {
+        return call(api, data, null, 3, -1);
+    }
+
+    static String call(String api, String data, String headers) {
+        return call(api, data, headers, 3, -1);
+    }
+
+    static String call(String api, String data, int tryCount, int retryInterval) {
+        return call(api, data, null, tryCount, retryInterval);
+    }
+
+    static String call(RpcEntity entity) {
+        if (entity == null) {
+            return "{}";
+        }
+        return call(entity.getRequestMethod(), entity.getRequestData(), entity.getRequestRelation(), 3, -1);
+    }
+
+    private static String call(String api, String data, String headers, int tryCount, int retryInterval) {
+        String category = categoryOf(api, data);
+        if (!ForestRequestGate.allow(requestKey(api, data), category)) {
+            return "{}";
+        }
+        String resp;
+        try {
+            resp = ApplicationHook.requestString(api, data, headers, tryCount, retryInterval);
+        } catch (Throwable t) {
+            ForestRequestGate.recordFailure();
+            Log.record("蚂蚁森林 RPC异常：" + api + "[" + t.getClass().getSimpleName() + "]");
+            ForestRequestGate.sleep();
+            return "{}";
+        }
+        ForestRequestGate.record(resp);
+        ForestRequestGate.sleep();
+        return resp;
+    }
+
+    /** 同 key 口径：接口路径 + 关键参数（从请求体提取 userId / taskId / propId 等）。 */
+    static String requestKey(String api, String data) {
+        String name = api == null ? "" : api.trim();
+        String detail = detailOf(data);
+        return detail.isEmpty() ? name : name + "|" + detail;
+    }
+
+    /** 从请求体提取稳定标识，用于同一轮内区分不同好友/任务/道具，避免互相挤占同 key 上限。 */
+    private static String detailOf(String data) {
+        if (data == null || data.isEmpty()) {
+            return "";
+        }
+        String[] keys = {"userId", "targetUserId", "targetUser", "taskId", "propId", "propGroup",
+                "bizType", "gameId", "activityId", "shopId", "spuId", "teamId", "treeId",
+                "seedId", "friendId", "bubbleId", "moleId", "sceneCode", "labelType"};
+        for (String k : keys) {
+            String v = extractValue(data, k);
+            if (!v.isEmpty()) {
+                return k + "=" + v;
+            }
+        }
+        return "";
+    }
+
+    private static String extractValue(String data, String key) {
+        String pat = "\"" + key + "\"";
+        int i = data.indexOf(pat);
+        if (i < 0) {
+            return "";
+        }
+        i += pat.length();
+        while (i < data.length() && Character.isWhitespace(data.charAt(i))) {
+            i++;
+        }
+        if (i >= data.length() || data.charAt(i) != ':') {
+            return "";
+        }
+        i++;
+        while (i < data.length() && Character.isWhitespace(data.charAt(i))) {
+            i++;
+        }
+        if (i >= data.length()) {
+            return "";
+        }
+        char c = data.charAt(i);
+        if (c == '"') {
+            int end = data.indexOf('"', i + 1);
+            return end > i + 1 ? data.substring(i + 1, end) : "";
+        }
+        int j = i;
+        while (j < data.length() && (Character.isDigit(data.charAt(j)) || data.charAt(j) == '-' || data.charAt(j) == '.')) {
+            j++;
+        }
+        return j > i ? data.substring(i, j) : "";
+    }
+
+    /** 接口路径 → 森林分类（forest.*），按接口族归到 10 类预算。 */
+    static String categoryOf(String api, String data) {
+        String name = api == null ? "" : api.trim();
+        String lower = name.toLowerCase(java.util.Locale.ROOT);
+        String arg = data == null ? "" : data.toLowerCase(java.util.Locale.ROOT);
+        // 大富翁：地图 / 骰子 / 事件 / 生物
+        if (lower.startsWith("alipay.antisle.monopoly.")) {
+            return MemberActionBudget.CAT_FOREST_MONOPOLY;
+        }
+        // 巡护与保护地
+        if (lower.endsWith(".queryuserpatrol") || lower.endsWith(".querymypatrolrecord")
+                || lower.endsWith(".switchuserpatrol") || lower.endsWith(".patrolgo")
+                || lower.endsWith(".patrolkeepgoing") || lower.endsWith(".exchangepatrolchance")) {
+            return MemberActionBudget.CAT_FOREST_PATROL;
+        }
+        // 合种与好友：合种浇水 / 真爱合种 / 换树
+        if (lower.endsWith(".teamwater") || lower.endsWith(".loveteamhome")
+                || lower.startsWith("alipay.greenmatrix.rpc.h5.love.")
+                || lower.endsWith(".querytreeforexchange") || lower.endsWith(".exchangetree")) {
+            return MemberActionBudget.CAT_FOREST_TEAM;
+        }
+        // 游戏与能量雨：乐园 / 能量雨 / 打地鼠 / 对战 / 抽抽乐 / 广告答题
+        if (lower.contains("energyrain") || lower.contains("whackmole")
+                || lower.startsWith("com.alipay.charitygamecenter.")
+                || lower.startsWith("com.alipay.antiepdrawprod.")
+                || lower.endsWith(".queryadcontent") || lower.endsWith(".submitquizanswer")
+                || lower.endsWith(".queryoptionalplay")
+                || lower.endsWith(".matchenergychallenge") || lower.endsWith(".querypvphomeinfo")
+                || lower.endsWith(".querypvpbattlerecords") || lower.endsWith(".receivepvprewards")
+                || (lower.endsWith(".querymiscinfo") && arg.contains("pvp"))
+                || (lower.endsWith(".updateuserconfig") && arg.contains("pvp"))
+                || lower.contains("drawopengreen")) {
+            return MemberActionBudget.CAT_FOREST_GAME;
+        }
+        // 道具与装扮
+        if (lower.endsWith(".queryproplist") || lower.endsWith(".queryanimalproplist")
+                || lower.endsWith(".consumeprop") || lower.endsWith(".giveprop")
+                || lower.endsWith(".collectprop") || lower.endsWith(".listuserdressforbackpack")
+                || lower.endsWith(".weardress") || lower.endsWith(".takeoffdress")) {
+            return MemberActionBudget.CAT_FOREST_PROP;
+        }
+        // 收能量与偷能量 / 返能 / 赠能 / 保护罩
+        if (lower.endsWith(".collectenergy") || lower.endsWith(".collectrebornenergy")
+                || lower.endsWith(".forfriendcollectenergy") || lower.endsWith(".transferenergy")
+                || lower.endsWith(".collectanimalrobenergy") || lower.endsWith(".collectfriendgiftbox")
+                || lower.endsWith(".collectrobexpandenergy") || lower.endsWith(".protectbubble")) {
+            return MemberActionBudget.CAT_FOREST_COLLECT;
+        }
+        // 任务与领奖 / 签到
+        if ((lower.startsWith("com.alipay.antieptask.") || lower.startsWith("com.alipay.antiep.")
+                || lower.startsWith("com.alipay.antieprights.")
+                || lower.startsWith("alipay.membertangram."))
+                && !lower.endsWith(".itemlist") && !lower.endsWith(".itemdetail")
+                || lower.endsWith(".querytasklist") || lower.endsWith(".querytasklistv2")
+                || lower.endsWith(".queryyouthprivilegetasklist") || lower.endsWith(".receiveyouthprivilegetaskaward")
+                || lower.endsWith(".studentquerycheckinmodel") || lower.endsWith(".studentcheckin")
+                || lower.endsWith(".vitalitysign") || lower.endsWith(".querycommonsign")
+                || lower.endsWith(".takelookend") || lower.endsWith(".popuptask")
+                || lower.endsWith(".exchangetimesfromtaskopengreen")) {
+            return MemberActionBudget.CAT_FOREST_TASK;
+        }
+        // 商城与绿色生活：活力值商店 / 森林集市 / 绿色行动 / 绿植浏览
+        if (lower.startsWith("alipay.iblib.channel.") || lower.startsWith("com.alipay.creditapollon.")
+                || lower.startsWith("com.alipay.antpwgrowth.")
+                || lower.startsWith("alipay.bizfmcg.greenlife.")
+                || lower.startsWith("alipay.ecolife.rpc.")
+                || lower.startsWith("com.alipay.ugshopping.")
+                || lower.endsWith(".exchangebenefit") || lower.endsWith(".queryvitalitystoreindex")
+                || lower.endsWith(".itemlist") || lower.endsWith(".itemdetail")) {
+            return MemberActionBudget.CAT_FOREST_MALL;
+        }
+        // 主页与状态
+        if (lower.endsWith(".queryhomepage") || lower.endsWith(".querydynamicsindex")
+                || lower.endsWith(".queryenergyranking") || lower.endsWith(".querytopenergyranking")
+                || lower.endsWith(".querytopenergychallengeranking") || lower.endsWith(".queryfriendhomepage")
+                || lower.endsWith(".filluserrobflag") || lower.endsWith(".queryusertag")
+                || lower.endsWith(".querymiscinfo") || lower.endsWith(".updateuserconfig")
+                || lower.endsWith(".pagingqueryenergyrecord")
+                || lower.endsWith(".querycommonuserinfo") || lower.endsWith(".queryuserpet")
+                || lower.endsWith(".queryanimalpet")) {
+            return MemberActionBudget.CAT_FOREST_HOME;
+        }
+        return MemberActionBudget.CAT_FOREST_OTHER;
+    }
     
     public static String queryEnergyRanking() {
-        return ApplicationHook.requestString("alipay.antmember.forest.h5.queryEnergyRanking", "[{\"periodType" + "\":\"total\",\"rankType\":\"energyRank\",\"source\":\"chInfo_ch_appcenter__chsub_9patch\"," + "\"version\":\"" + VERSION + "\"}]", "{\"pathList\":[\"friendRanking\",\"myself\"," +
+        return call("alipay.antmember.forest.h5.queryEnergyRanking", "[{\"periodType" + "\":\"total\",\"rankType\":\"energyRank\",\"source\":\"chInfo_ch_appcenter__chsub_9patch\"," + "\"version\":\"" + VERSION + "\"}]", "{\"pathList\":[\"friendRanking\",\"myself\"," +
                                                                                                                                                                                                                                                      "\"totalDatas\"]}");
     }
     
     public static String fillUserRobFlag(String userIdList) {
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.fillUserRobFlag", "[{\"userIdList\":" + userIdList + "}]", "{\"pathList\":[\"friendRanking\"]}");
+        return call("alipay.antforest.forest.h5.fillUserRobFlag", "[{\"userIdList\":" + userIdList + "}]", "{\"pathList\":[\"friendRanking\"]}");
     }
     
     public static String queryHomePage() {
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.queryHomePage", "[{\"configVersionMap" + "\":{\"wateringBubbleConfig\":\"10\"},\"skipWhackMole\":true," + "\"source" + "\":\"chInfo_ch_appcenter__chsub_9patch\",\"version\":\"" + VERSION + "\"}]", 3, 1000);
+        return call("alipay.antforest.forest.h5.queryHomePage", "[{\"configVersionMap" + "\":{\"wateringBubbleConfig\":\"10\"},\"skipWhackMole\":true," + "\"source" + "\":\"chInfo_ch_appcenter__chsub_9patch\",\"version\":\"" + VERSION + "\"}]", 3, 1000);
     }
     
     public static String queryDynamicsIndex() {
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.queryDynamicsIndex", "[{\"autoRefresh" + "\":false,\"source\":\"chInfo_ch_appcenter__chsub_9patch\",\"version\":\"" + VERSION + "\"}]");
+        return call("alipay.antforest.forest.h5.queryDynamicsIndex", "[{\"autoRefresh" + "\":false,\"source\":\"chInfo_ch_appcenter__chsub_9patch\",\"version\":\"" + VERSION + "\"}]");
     }
     
     //{"periodType":"day","rankType":"robRank","source":"chInfo_ch_appcenter__chsub_9patch","version":"20221001"}被偷
     //{"periodType":"day","rankType":"energyRank","source":"chInfo_ch_appcenter__chsub_9patch","version":"20221001"}获取
     public static String queryTopEnergyRanking(String rankType, String periodType) {
-        return ApplicationHook.requestString("alipay.antmember.forest.h5.queryTopEnergyRanking", "[{\"periodType\":\"" + periodType + "\",\"rankType\":\"" + rankType + "\",\"source\":\"chInfo_ch_appcenter__chsub_9patch\",\"version\":\"" + VERSION + "\"}]");
+        return call("alipay.antmember.forest.h5.queryTopEnergyRanking", "[{\"periodType\":\"" + periodType + "\",\"rankType\":\"" + rankType + "\",\"source\":\"chInfo_ch_appcenter__chsub_9patch\",\"version\":\"" + VERSION + "\"}]");
     }
     
     //PK榜单
     public static String queryTopEnergyChallengeRanking() {
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.queryTopEnergyChallengeRanking", "[{\"source\":\"chInfo_ch_appcenter__chsub_9patch\"}]");
+        return call("alipay.antforest.forest.h5.queryTopEnergyChallengeRanking", "[{\"source\":\"chInfo_ch_appcenter__chsub_9patch\"}]");
     }
     
     //{"activityParam":{},"canRobFlags":"T,F,F,F,F","configVersionMap":{"wateringBubbleConfig":"0"},"currentEnergy":0,"currentVitalityAmount":0,"fromAct":"rankNew","skipWhackMole":false,"source":"chInfo_ch_appcenter__chsub_9patch","userId":"2088842735970535","version":"20250818"}
     public static String queryFriendHomePage(String userId) {
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.queryFriendHomePage",
-                "[{\"canRobFlags" + "\":\"F,F,F,F,F\",\"configVersionMap\":{\"redPacketConfig\":0,\"wateringBubbleConfig\":\"10\"}," + "\"source\":\"chInfo_ch_appcenter__chsub_9patch\",\"userId\":\"" + userId + "\"," + "\"version\":\"" + VERSION + "\"}]", 3, 1000);
+        return call("alipay.antforest.forest.h5.queryFriendHomePage", "[{\"canRobFlags" + "\":\"F,F,F,F,F\",\"configVersionMap\":{\"redPacketConfig\":0,\"wateringBubbleConfig\":\"10\"}," + "\"source\":\"chInfo_ch_appcenter__chsub_9patch\",\"userId\":\"" + userId + "\"," + "\"version\":\"" + VERSION + "\"}]", 3, 1000);
     }
     
     public static RpcEntity getCollectEnergyRpcEntity(String bizType, String userId, long bubbleId) {
@@ -88,7 +274,7 @@ public class AntForestRpcCall {
     }
     
     public static String collectEnergy(String bizType, String userId, Long bubbleId) {
-        return ApplicationHook.requestString(getCollectEnergyRpcEntity(bizType, userId, bubbleId));
+        return call(getCollectEnergyRpcEntity(bizType, userId, bubbleId));
     }
     
     //一键收取
@@ -101,35 +287,35 @@ public class AntForestRpcCall {
     }
     
     public static String collectBatchEnergy(String userId, List<Long> bubbleId) {
-        return ApplicationHook.requestString(getCollectBatchEnergyRpcEntity(userId, bubbleId));
+        return call(getCollectBatchEnergyRpcEntity(userId, bubbleId));
     }
     
     public static String collectRebornEnergy() {
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.collectRebornEnergy", "[{\"source" + "\":\"chInfo_ch_appcenter__chsub_9patch\"}]");
+        return call("alipay.antforest.forest.h5.collectRebornEnergy", "[{\"source" + "\":\"chInfo_ch_appcenter__chsub_9patch\"}]");
     }
     
     public static String transferEnergy(String targetUser, String bizNo, int energyId,String sendChat) {
-        return ApplicationHook.requestString("alipay.antmember.forest.h5.transferEnergy", "[{\"bizNo\":\"" + bizNo + UUID.randomUUID().toString() + "\",\"energyId\":" + energyId + ",\"extInfo" + "\":{\"sendChat\":\""+sendChat+"\"},\"from\":\"friendIndex\"," + "\"source" +
+        return call("alipay.antmember.forest.h5.transferEnergy", "[{\"bizNo\":\"" + bizNo + UUID.randomUUID().toString() + "\",\"energyId\":" + energyId + ",\"extInfo" + "\":{\"sendChat\":\""+sendChat+"\"},\"from\":\"friendIndex\"," + "\"source" +
                                                                                           "\":\"chInfo_ch_appcenter__chsub_9patch\",\"targetUser\":\"" + targetUser + "\"," + "\"transferType\":\"WATERING\",\"version\":\"" + VERSION + "\"}]");
     }
     
     public static String forFriendCollectEnergy(String targetUserId, long bubbleId) {
         String args1 = "[{\"bubbleIds\":[" + bubbleId + "],\"targetUserId\":\"" + targetUserId + "\"}]";
-        return ApplicationHook.requestString("alipay.antmember.forest.h5.forFriendCollectEnergy", args1);
+        return call("alipay.antmember.forest.h5.forFriendCollectEnergy", args1);
     }
     
     public static String vitalitySign() {
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.vitalitySign", "[{\"source" + "\":\"chInfo_ch_appcenter__chsub_9patch\"}]");
+        return call("alipay.antforest.forest.h5.vitalitySign", "[{\"source" + "\":\"chInfo_ch_appcenter__chsub_9patch\"}]");
     }
 
     public static String queryCommonSign(String sceneCode) {
         String args = "[{\"bizType\":\""+sceneCode+"\",\"source\":\"chInfo_ch_appcenter__chsub_9patch\",\"withEntity\":true}]";
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.queryCommonSign", args);
+        return call("alipay.antforest.forest.h5.queryCommonSign", args);
     }
 
     public static String antiepSign(String entityId, String userId, String sceneCode) {
         String args = "[{\"entityId\":\"" + entityId + "\",\"requestType\":\"rpc\",\"sceneCode\":\"" + sceneCode + "\",\"source\":\"ANTFOREST\",\"userId\":\"" + userId + "\"}]";
-        return ApplicationHook.requestString("com.alipay.antiep.sign", args);
+        return call("com.alipay.antiep.sign", args);
     }
 
     public static String batchQueryAndTouchopengreen() throws JSONException {
@@ -143,7 +329,7 @@ public class AntForestRpcCall {
         args.put("sceneCode", "ANTFOREST_VITALITY_TASK");
         args.put("source", "chInfo_ch_appcenter__chsub_9patch");
         String params = "[" + args + "]";
-        return ApplicationHook.requestString("com.alipay.antieprights.batchQueryAndTouchopengreen", params);
+        return call("com.alipay.antieprights.batchQueryAndTouchopengreen", params);
     }
 
     /**
@@ -158,12 +344,12 @@ public class AntForestRpcCall {
     public static String pagingQueryEnergyRecord(long nextId, int pageSize) {
         String args = "[{\"nextId\":" + nextId + ",\"pageSize\":" + pageSize
                 + ",\"source\":\"monopoly\",\"version\":\"20220926\"}]";
-        return ApplicationHook.requestString("alipay.antmember.forest.h5.pagingQueryEnergyRecord", args);
+        return call("alipay.antmember.forest.h5.pagingQueryEnergyRecord", args);
     }
 
     public static String listTaskopengreen() {
         String args = "[{\"extend\":{\"businessSource\":\"ANTFOREST-home_task_list\",\"osType\":\"android\",\"version\":\"20260109\"},\"requestType\":\"RPC\",\"sceneCode\":\"ANTFOREST_VITALITY_TASK\",\"source\":\"chInfo_ch_appcenter__chsub_9patch\"}]";
-        return ApplicationHook.requestString("com.alipay.antieptask.listTaskopengreen", args);
+        return call("com.alipay.antieptask.listTaskopengreen", args);
     }
 
     public static String queryTaskList() {
@@ -172,7 +358,7 @@ public class AntForestRpcCall {
     
     public static String queryTaskList(JSONObject extend) {
         String args = "[{\"extend\":" + extend + ",\"fromAct\":\"home_task_list\"," + "\"source" + "\":\"chInfo_ch_appcenter__chsub_9patch\",\"version\":\"" + VERSION + "\"}]";
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.queryTaskList", args);
+        return call("alipay.antforest.forest.h5.queryTaskList", args);
     }
 
     /**
@@ -188,15 +374,14 @@ public class AntForestRpcCall {
                 + "\",\"osType\":\"android\",\"version\":\"20260109\"}";
         String args = "[{\"extend\":" + extend + ",\"requestType\":\"RPC\",\"sceneCode\":\"ANTFOREST_VITALITY_TASK\",\"source\":\""
                 + source + "\"}]";
-        return ApplicationHook.requestString("com.alipay.antieptask.listTaskopengreen", args);
+        return call("com.alipay.antieptask.listTaskopengreen", args);
     }
 
     /**
      * 青春特权森林道具领奖，sceneCode 固定为 ANTFOREST_VITALITY_TASK。
      */
     public static String receiveYouthPrivilegeTaskAward(String source, String taskType) {
-        return ApplicationHook.requestString("com.alipay.antiep.receiveTaskAward",
-                "[{\"ignoreLimit\":false,\"requestType\":\"RPC\",\"sceneCode\":\"ANTFOREST_VITALITY_TASK\",\"source\":\""
+        return call("com.alipay.antiep.receiveTaskAward", "[{\"ignoreLimit\":false,\"requestType\":\"RPC\",\"sceneCode\":\"ANTFOREST_VITALITY_TASK\",\"source\":\""
                         + source + "\",\"taskType\":\"" + taskType + "\"}]");
     }
 
@@ -207,7 +392,7 @@ public class AntForestRpcCall {
      */
     public static String queryTaskListV2(String firstTaskType) {
         String args = "[{\"extend\":{\"firstTaskType\":\"" + firstTaskType + "\",\"businessSource\":\"ANTFOREST-home_task_list\",\"osType\":\"android\",\"version\":\"20260109\"},\"requestType\":\"RPC\",\"sceneCode\":\"ANTFOREST_VITALITY_TASK\",\"source\":\"chInfo_ch_appcenter__chsub_9patch\"}]";
-        return ApplicationHook.requestString("com.alipay.antieptask.listTaskopengreen", args);
+        return call("com.alipay.antieptask.listTaskopengreen", args);
     }
 
     /**
@@ -217,45 +402,44 @@ public class AntForestRpcCall {
      */
     public static String receiveTaskAwardV2(String taskType) {
         String args = "[{\"ignoreLimit\":false,\"requestType\":\"H5\",\"sceneCode\":\"ANTFOREST_VITALITY_TASK\",\"taskType\":\"" + taskType + "\",\"source\":\"ANTFOREST\"}]";
-        return ApplicationHook.requestString("com.alipay.antiep.receiveTaskAward", args);
+        return call("com.alipay.antiep.receiveTaskAward", args);
     }
 
     /** 青春特权学生签到：查询当日签到模型（含是否已签、可领奖励） */
     public static String studentQqueryCheckInModel() {
         String args = "[{\"chInfo\":\"ch_appcollect__chsub_my-recentlyUsed\",\"skipTaskModule\":false}]";
-        return ApplicationHook.requestString("alipay.membertangram.biz.rpc.student.queryCheckInModel", args);
+        return call("alipay.membertangram.biz.rpc.student.queryCheckInModel", args);
     }
 
     /** 青春特权学生签到：执行签到领红包 */
     public static String studentCheckin() {
         String args = "[{\"source\":\"chInfo_ch_appcenter__chsub_9patch\"}]";
-        return ApplicationHook.requestString("alipay.membertangram.biz.rpc.student.checkIn", args);
+        return call("alipay.membertangram.biz.rpc.student.checkIn", args);
     }
     
     public static String queryEnergyRainHome() {
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.queryEnergyRainHome", "[{\"version\":\"" + VERSION + "\"}]");
+        return call("alipay.antforest.forest.h5.queryEnergyRainHome", "[{\"version\":\"" + VERSION + "\"}]");
     }
     
     public static String queryEnergyRainCanGrantList() {
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.queryEnergyRainCanGrantList", "[{}]");
+        return call("alipay.antforest.forest.h5.queryEnergyRainCanGrantList", "[{}]");
     }
     
     public static String grantEnergyRainChance(String targetUserId) {
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.grantEnergyRainChance", "[{\"targetUserId" + "\":" + targetUserId + "}]");
+        return call("alipay.antforest.forest.h5.grantEnergyRainChance", "[{\"targetUserId" + "\":" + targetUserId + "}]");
     }
     
     public static String startEnergyRain() {
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.startEnergyRain", "[{\"version\":\"" + VERSION + "\"}]");
+        return call("alipay.antforest.forest.h5.startEnergyRain", "[{\"version\":\"" + VERSION + "\"}]");
     }
     
     public static String energyRainSettlement(int saveEnergy, String token) {
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.energyRainSettlement", "[{\"activityPropNums" + "\":0,\"saveEnergy\":" + saveEnergy + ",\"token\":\"" + token + "\",\"version\":\"" + VERSION + "\"}]");
+        return call("alipay.antforest.forest.h5.energyRainSettlement", "[{\"activityPropNums" + "\":0,\"saveEnergy\":" + saveEnergy + ",\"token\":\"" + token + "\",\"version\":\"" + VERSION + "\"}]");
     }
     
     /** 查询游戏列表 */
     public static String queryGameList() {
-        return ApplicationHook.requestString("com.alipay.charitygamecenter.queryGameList",
-                "[{" +
+        return call("com.alipay.charitygamecenter.queryGameList", "[{" +
                 "  \"bizType\": \"ANTFOREST\"," +
                 "  \"commonDegradeFilterRequest\": {" +
                 "    \"deviceLevel\": \"high\"," +
@@ -273,8 +457,7 @@ public class AntForestRpcCall {
      * @param batchDrawCount 批量领取的次数 (例如 1 或 10)
      */
     public static String drawGameCenterAward(int batchDrawCount) {
-        return ApplicationHook.requestString("com.alipay.charitygamecenter.drawGameCenterAward",
-                "[{" +
+        return call("com.alipay.charitygamecenter.drawGameCenterAward", "[{" +
                 "  \"batchDrawCount\": " + batchDrawCount + "," +
                 "  \"bizType\": \"ANTFOREST\"," +
                 "  \"requestType\": \"RPC\"," +
@@ -287,7 +470,7 @@ public class AntForestRpcCall {
      * 查询能量雨/游戏结束列表奖励
      */
     public static String queryEnergyRainEndGameList() {
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.queryEnergyRainEndGameList", "[ {} ]");
+        return call("alipay.antforest.forest.h5.queryEnergyRainEndGameList", "[ {} ]");
     }
     
     /** 初始化/上报游戏任务 */
@@ -297,8 +480,7 @@ public class AntForestRpcCall {
         String randomSuffix = java.util.UUID.randomUUID().toString().substring(0, 8);
         String outBizNo = taskType + "_" + timestamp + "_" + randomSuffix;
         
-        return ApplicationHook.requestString("com.alipay.antiep.initTask",
-                "[{" +
+        return call("com.alipay.antiep.initTask", "[{" +
                 "  \"outBizNo\": \"" + outBizNo + "\"," +
                 "  \"requestType\": \"H5\"," +
                 "  \"sceneCode\": \"ANTFOREST_ENERGY_RAIN_TASK\"," +
@@ -308,12 +490,12 @@ public class AntForestRpcCall {
     }
     
     public static String receiveTaskAward(String sceneCode, String taskType) {
-        return ApplicationHook.requestString("com.alipay.antiep.receiveTaskAward", "[{\"ignoreLimit\":false," + "\"requestType\":\"H5\",\"sceneCode\":\"" + sceneCode + "\",\"source\":\"ANTFOREST\",\"taskType\":\"" + taskType + "\"}]");
+        return call("com.alipay.antiep.receiveTaskAward", "[{\"ignoreLimit\":false," + "\"requestType\":\"H5\",\"sceneCode\":\"" + sceneCode + "\",\"source\":\"ANTFOREST\",\"taskType\":\"" + taskType + "\"}]");
     }
     
     public static String finishTask(String sceneCode, String taskType) {
         String outBizNo = taskType + "_" + RandomUtil.nextDouble();
-        return ApplicationHook.requestString("com.alipay.antiep.finishTask", "[{\"outBizNo\":\"" + outBizNo + "\"," + "\"requestType\":\"H5\",\"sceneCode\":\"" + sceneCode + "\"," + "\"source\":\"ANTFOREST\",\"taskType\":\"" + taskType + "\"}]");
+        return call("com.alipay.antiep.finishTask", "[{\"outBizNo\":\"" + outBizNo + "\"," + "\"requestType\":\"H5\",\"sceneCode\":\"" + sceneCode + "\"," + "\"source\":\"ANTFOREST\",\"taskType\":\"" + taskType + "\"}]");
     }
     
     /**
@@ -321,12 +503,11 @@ public class AntForestRpcCall {
      * 的完成条件就是这个动作本身，不是标题里写的那件事；参数固定、可安全重放。
      */
     public static String takeLookEnd() {
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.takeLookEnd",
-                "[{\"contactsStatus\":\"N\",\"source\":\"chInfo_ch_appcenter__chsub_9patch\",\"version\":\"20250716\"}]");
+        return call("alipay.antforest.forest.h5.takeLookEnd", "[{\"contactsStatus\":\"N\",\"source\":\"chInfo_ch_appcenter__chsub_9patch\",\"version\":\"20250716\"}]");
     }
 
     public static String popupTask() {
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.popupTask", "[{\"fromAct\":\"pop_task\"," + "\"needInitSign\":false,\"source\":\"chInfo_ch_appcenter__chsub_9patch\",\"statusList\":[\"TODO\"," + "\"FINISHED\"],\"version\":\"" + VERSION + "\"}]");
+        return call("alipay.antforest.forest.h5.popupTask", "[{\"fromAct\":\"pop_task\"," + "\"needInitSign\":false,\"source\":\"chInfo_ch_appcenter__chsub_9patch\",\"statusList\":[\"TODO\"," + "\"FINISHED\"],\"version\":\"" + VERSION + "\"}]");
     }
     
     public static String queryPropList(boolean onlyGive) {
@@ -344,7 +525,7 @@ public class AntForestRpcCall {
                 + (StringUtil.isEmpty(nextCursor) ? "" : ",\"nextCursor\":\"" + nextCursor + "\"")
                 + ",\"pageQuery\":true,\"source\":\"chInfo_ch_appcenter__chsub_9patch\","
                 + "\"version\":\"" + VERSION + "\"}]";
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.queryPropList", args);
+        return call("alipay.antforest.forest.h5.queryPropList", args);
     }
     
     // 查询可派遣伙伴（分页，nextCursor 为空查第一页）
@@ -355,81 +536,79 @@ public class AntForestRpcCall {
         } else {
             requestData = "[{\"excludePropTypes\":[],\"nextCursor\":\"" + nextCursor + "\",\"pageQuery\":true,\"source\":\"chInfo_ch_appcenter__chsub_9patch\"}]";
         }
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.queryAnimalPropList", requestData);
+        return call("alipay.antforest.forest.h5.queryAnimalPropList", requestData);
     }
     
     // 派遣动物伙伴
     public static String consumeProp(String propGroup, String propType, Boolean replace) {
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.consumeProp", "[{\"propGroup\":\"" + propGroup + "\",\"propType\":\"" + propType + "\",\"replace\":\"" + (replace ? "true" : "false") + "\",\"sToken\":\"" + System.currentTimeMillis() + "_" + RandomUtil.getRandomString(8) +
+        return call("alipay.antforest.forest.h5.consumeProp", "[{\"propGroup\":\"" + propGroup + "\",\"propType\":\"" + propType + "\",\"replace\":\"" + (replace ? "true" : "false") + "\",\"sToken\":\"" + System.currentTimeMillis() + "_" + RandomUtil.getRandomString(8) +
                                                                                        "\",\"source\":\"chInfo_ch_appcenter__chsub_9patch\"}]");
     }
     
     public static String giveProp(String giveConfigId, String propId, String targetUserId) {
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.giveProp", "[{\"giveConfigId\":\"" + giveConfigId + "\",\"propId\":\"" + propId + "\",\"source\":\"self_corner" + "\",\"targetUserId\":\"" + targetUserId + "\"}]");
+        return call("alipay.antforest.forest.h5.giveProp", "[{\"giveConfigId\":\"" + giveConfigId + "\",\"propId\":\"" + propId + "\",\"source\":\"self_corner" + "\",\"targetUserId\":\"" + targetUserId + "\"}]");
     }
     
     public static String collectProp(String giveConfigId, String giveId) {
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.collectProp", "[{\"giveConfigId\":\"" + giveConfigId + "\",\"giveId\":\"" + giveId + "\",\"source" + "\":\"chInfo_ch_appcenter__chsub_9patch\"}]");
+        return call("alipay.antforest.forest.h5.collectProp", "[{\"giveConfigId\":\"" + giveConfigId + "\",\"giveId\":\"" + giveId + "\",\"source" + "\":\"chInfo_ch_appcenter__chsub_9patch\"}]");
     }
     
     //{"propGroup":"doubleClick","propId":"0fa28fd0eqb61b1615bib0gy1i8b2130","propType":"LIMIT_TIME_ENERGY_DOUBLE_CLICK","sToken":"1765587286732_b5409fdd","secondConfirm":false,"source":"chInfo_ch_appcenter__chsub_9patch","timezoneId":"Asia/Shanghai","version":"20250813"}]}
     public static String consumeProp(String propGroup, String propId, String propType, Boolean secondConfirm) {
         String sToken = System.currentTimeMillis() + "_" + getRandomString(8);
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.consumeProp", "[{\"propGroup\":\"" + propGroup + "\",\"propId\":\"" + propId + "\",\"propType\":\"" + propType + "\",\"sToken\":\"" + sToken + "\",\"secondConfirm\":" + secondConfirm + ",\"source" +
+        return call("alipay.antforest.forest.h5.consumeProp", "[{\"propGroup\":\"" + propGroup + "\",\"propId\":\"" + propId + "\",\"propType\":\"" + propType + "\",\"sToken\":\"" + sToken + "\",\"secondConfirm\":" + secondConfirm + ",\"source" +
                                                                                        "\":\"chInfo_ch_appcenter__chsub_9patch\",\"timezoneId\":\"Asia/Shanghai\",\"version\":\"" + VERSION + "\"}]");
         
     }
     public static String consumeProp(String propGroup, String propId, String propType) {
         String sToken = System.currentTimeMillis() + "_" + getRandomString(8);
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.consumeProp",
-                "[{\"propGroup\":\"" + propGroup + "\",\"propId\":\"" + propId + "\",\"propType\":\"" + propType + "\",\"sToken\":\"" + sToken + "\",\"source\":\"chInfo_ch_appcenter__chsub_9patch\"," + "\"timezoneId\":\"Asia" + "/Shanghai\",\"version\":\"" + VERSION + "\"}]");
+        return call("alipay.antforest.forest.h5.consumeProp", "[{\"propGroup\":\"" + propGroup + "\",\"propId\":\"" + propId + "\",\"propType\":\"" + propType + "\",\"sToken\":\"" + sToken + "\",\"source\":\"chInfo_ch_appcenter__chsub_9patch\"," + "\"timezoneId\":\"Asia" + "/Shanghai\",\"version\":\"" + VERSION + "\"}]");
         
     }
     
     //{"queryBizType":"usingProp","source":"SELF_HOME","version":"20240201"}]}
     public static String queryMiscInfo() {
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.queryMiscInfo", "[{\"queryBizType\":\"usingProp\",\"source\":\"SELF_HOME\",\"version\":\"20240201\"}]");
+        return call("alipay.antforest.forest.h5.queryMiscInfo", "[{\"queryBizType\":\"usingProp\",\"source\":\"SELF_HOME\",\"version\":\"20240201\"}]");
     }
     
     /** 活力值商店每页条数：服务端按此分页，翻页时用同一个值推进 startIndex */
     public static final int VITALITY_ITEM_PAGE_SIZE = 20;
 
     public static String itemList(String labelType, int startIndex) {
-        return ApplicationHook.requestString("com.alipay.antiep.itemList", "[{\"extendInfo\":\"{}\",\"fromSpuId\":\"\",\"labelType\":\"" + labelType + "\",\"pageSize\":" + VITALITY_ITEM_PAGE_SIZE + ",\"requestType\":\"rpc\"," + "\"sceneCode\":\"ANTFOREST_VITALITY\",\"source\":\"afEntry\",\"startIndex\":" + startIndex + "}]");
+        return call("com.alipay.antiep.itemList", "[{\"extendInfo\":\"{}\",\"fromSpuId\":\"\",\"labelType\":\"" + labelType + "\",\"pageSize\":" + VITALITY_ITEM_PAGE_SIZE + ",\"requestType\":\"rpc\"," + "\"sceneCode\":\"ANTFOREST_VITALITY\",\"source\":\"afEntry\",\"startIndex\":" + startIndex + "}]");
     }
     
     public static String itemDetail(String spuId) {
-        return ApplicationHook.requestString("com.alipay.antiep.itemDetail", "[{\"requestType\":\"rpc\"," + "\"sceneCode\":\"ANTFOREST_VITALITY\",\"source\":\"afEntry\",\"spuId\":\"" + spuId + "\"}]");
+        return call("com.alipay.antiep.itemDetail", "[{\"requestType\":\"rpc\"," + "\"sceneCode\":\"ANTFOREST_VITALITY\",\"source\":\"afEntry\",\"spuId\":\"" + spuId + "\"}]");
     }
     
     public static String queryVitalityStoreIndex() {
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.queryVitalityStoreIndex", "[{\"source" + "\":\"afEntry\"}]");
+        return call("alipay.antforest.forest.h5.queryVitalityStoreIndex", "[{\"source" + "\":\"afEntry\"}]");
     }
     
     public static String exchangeBenefit(String spuId, String skuId) {
-        return ApplicationHook.requestString("com.alipay.antcommonweal.exchange.h5.exchangeBenefit",
-                "[{\"sceneCode" + "\":\"ANTFOREST_VITALITY\",\"requestId\":\"" + System.currentTimeMillis() + "_" + RandomUtil.getRandom(17) + "\",\"spuId\":\"" + spuId + "\",\"skuId\":\"" + skuId + "\",\"source" + "\":\"GOOD_DETAIL\"}]");
+        return call("com.alipay.antcommonweal.exchange.h5.exchangeBenefit", "[{\"sceneCode" + "\":\"ANTFOREST_VITALITY\",\"requestId\":\"" + System.currentTimeMillis() + "_" + RandomUtil.getRandom(17) + "\",\"spuId\":\"" + spuId + "\",\"skuId\":\"" + skuId + "\",\"source" + "\":\"GOOD_DETAIL\"}]");
     }
     
     public static String testH5Rpc(String operationTpye, String requestDate) {
-        return ApplicationHook.requestString(operationTpye, requestDate);
+        return call(operationTpye, requestDate);
     }
     
     /* 巡护保护地 */
     public static String queryUserPatrol() {
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.queryUserPatrol", "[{\"source\":\"ant_forest" + "\",\"timezoneId\":\"Asia/Shanghai\"}]");
+        return call("alipay.antforest.forest.h5.queryUserPatrol", "[{\"source\":\"ant_forest" + "\",\"timezoneId\":\"Asia/Shanghai\"}]");
     }
     
     public static String queryMyPatrolRecord() {
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.queryMyPatrolRecord", "[{\"source" + "\":\"ant_forest\",\"timezoneId\":\"Asia/Shanghai\"}]");
+        return call("alipay.antforest.forest.h5.queryMyPatrolRecord", "[{\"source" + "\":\"ant_forest\",\"timezoneId\":\"Asia/Shanghai\"}]");
     }
     
     public static String switchUserPatrol(String targetPatrolId) {
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.switchUserPatrol", "[{\"source" + "\":\"ant_forest\",\"targetPatrolId\":" + targetPatrolId + ",\"timezoneId\":\"Asia/Shanghai\"}]");
+        return call("alipay.antforest.forest.h5.switchUserPatrol", "[{\"source" + "\":\"ant_forest\",\"targetPatrolId\":" + targetPatrolId + ",\"timezoneId\":\"Asia/Shanghai\"}]");
     }
     
     public static String patrolGo(int nodeIndex, int patrolId) {
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.patrolGo", "[{\"nodeIndex\":" + nodeIndex + ",\"patrolId\":" + patrolId + ",\"source\":\"ant_forest\",\"timezoneId\":\"Asia/Shanghai\"}]");
+        return call("alipay.antforest.forest.h5.patrolGo", "[{\"nodeIndex\":" + nodeIndex + ",\"patrolId\":" + patrolId + ",\"source\":\"ant_forest\",\"timezoneId\":\"Asia/Shanghai\"}]");
     }
     
     public static String patrolKeepGoing(int nodeIndex, int patrolId, String eventType) {
@@ -448,15 +627,15 @@ public class AntForestRpcCall {
                 args = "[{\"nodeIndex\":" + nodeIndex + ",\"patrolId\":" + patrolId + ",\"reactParam\":{}," + "\"source\":\"ant_forest\",\"timezoneId\":\"Asia/Shanghai\"}]";
                 break;
         }
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.patrolKeepGoing", args);
+        return call("alipay.antforest.forest.h5.patrolKeepGoing", args);
     }
     
     public static String exchangePatrolChance(int costStep) {
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.exchangePatrolChance", "[{\"costStep\":" + costStep + ",\"source\":\"ant_forest\",\"timezoneId\":\"Asia/Shanghai\"}]");
+        return call("alipay.antforest.forest.h5.exchangePatrolChance", "[{\"costStep\":" + costStep + ",\"source\":\"ant_forest\",\"timezoneId\":\"Asia/Shanghai\"}]");
     }
     
     public static String AnimalConsumeProp(String propGroup, String propId, String propType) {
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.consumeProp", "[{\"propGroup\":\"" + propGroup + "\",\"propId\":\"" + propId + "\",\"propType\":\"" + propType + "\",\"source\":\"ant_forest\",\"timezoneId\":\"Asia/Shanghai\"}]");
+        return call("alipay.antforest.forest.h5.consumeProp", "[{\"propGroup\":\"" + propGroup + "\",\"propId\":\"" + propId + "\",\"propType\":\"" + propType + "\",\"source\":\"ant_forest\",\"timezoneId\":\"Asia/Shanghai\"}]");
     }
     
     /* 新版保护地 */
@@ -467,45 +646,40 @@ public class AntForestRpcCall {
     }
     
     public static String queryMonopolyEntryInfo() {
-        return ApplicationHook.requestString("alipay.antisle.monopoly.h5.queryMonopolyEntryInfo", monopolyPayload(""));
+        return call("alipay.antisle.monopoly.h5.queryMonopolyEntryInfo", monopolyPayload(""));
     }
 
     /* 新版保护地：地图页（含全部保护地列表 regionList 与当前保护地全部展区 currentRegionMapList） */
     public static String queryMonopolyMapPage() {
-        return ApplicationHook.requestString("alipay.antisle.monopoly.h5.queryMonopolyMapPage",
-                "[{\"source\":\"monopoly_home_animal\",\"uniqueId\":\"" + RandomUtil.getRandomString(16) + "\"}]");
+        return call("alipay.antisle.monopoly.h5.queryMonopolyMapPage", "[{\"source\":\"monopoly_home_animal\",\"uniqueId\":\"" + RandomUtil.getRandomString(16) + "\"}]");
     }
 
     /* 新版保护地：切换当前巡护的保护地（regionCode 为查询地图页得到的区域码） */
     public static String switchMonopolyRegion(String regionCode) {
-        return ApplicationHook.requestString("alipay.antisle.monopoly.h5.switchMonopolyRegion",
-                "[{\"regionCode\":\"" + regionCode + "\",\"source\":\"monopoly_home_animal\",\"uniqueId\":\""
+        return call("alipay.antisle.monopoly.h5.switchMonopolyRegion", "[{\"regionCode\":\"" + regionCode + "\",\"source\":\"monopoly_home_animal\",\"uniqueId\":\""
                         + RandomUtil.getRandomString(16) + "\"}]");
     }
 
     /* 新版保护地：查询证书兑换项目（响应含 currentEnergy 当前能量与 energy 所需能量） */
     public static String queryMonopolyExchangeTree(String projectId) {
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.queryTreeForExchange",
-                "[{\"projectId\":\"" + projectId + "\",\"source\":\"monopoly_exchange_mappage\",\"version\":\"20240704\"}]");
+        return call("alipay.antforest.forest.h5.queryTreeForExchange", "[{\"projectId\":\"" + projectId + "\",\"source\":\"monopoly_exchange_mappage\",\"version\":\"20240704\"}]");
     }
 
     /* 新版保护地任务前置访问：source 取自任务跳转链接。 */
     public static String queryMonopolyTreeForExchange(String projectId, String source) {
         String src = (source == null || source.isEmpty()) ? "monopoly_exchange_mappage" : source;
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.queryTreeForExchange",
-                "[{\"projectId\":\"" + projectId + "\",\"source\":\"" + src + "\",\"version\":\"20240704\"}]");
+        return call("alipay.antforest.forest.h5.queryTreeForExchange", "[{\"projectId\":\"" + projectId + "\",\"source\":\"" + src + "\",\"version\":\"20240704\"}]");
     }
 
     /* 新版保护地：兑换解锁证书，消耗能量；projectId 按数字下发，sToken 为 13 位毫秒时间戳 */
     public static String exchangeMonopolyTree(String projectId) {
-        return ApplicationHook.requestString("alipay.antmember.forest.h5.exchangeTree",
-                "[{\"projectId\":" + projectId + ",\"sToken\":\"" + System.currentTimeMillis()
+        return call("alipay.antmember.forest.h5.exchangeTree", "[{\"projectId\":" + projectId + ",\"sToken\":\"" + System.currentTimeMillis()
                         + "\",\"source\":\"monopoly_exchange_mappage\",\"version\":\"20230501\"}]");
     }
 
     /* 领取新版保护地首页道具（当日巡护机会） */
     public static String triggerMonopolyHomeProps() {
-        return ApplicationHook.requestString("alipay.antisle.monopoly.h5.triggerHomePageProps", monopolyPayload(""));
+        return call("alipay.antisle.monopoly.h5.triggerHomePageProps", monopolyPayload(""));
     }
     
     /* 掷骰子前进；首次进入地图时服务端要求带引导参数 */
@@ -513,110 +687,98 @@ public class AntForestRpcCall {
         String extra = guideRoll
                 ? ",\"extParams\":\"{\\\"guideRoll\\\":true,\\\"source\\\":\\\"newUserGuide\\\"}\""
                 : "";
-        return ApplicationHook.requestString("alipay.antisle.monopoly.h5.rollDice", monopolyPayload(extra));
+        return call("alipay.antisle.monopoly.h5.rollDice", monopolyPayload(extra));
     }
     
     /* 确认新版保护地事件（CHARITY 领取 / SPECIAL 跳过） */
     public static String confirmMonopolyEvent(String eventId, String actionKey) {
         String extra = ",\"eventId\":\"" + eventId + "\",\"status\":\"CONFIRMED\""
                 + ",\"decisionData\":{\"actionKey\":\"" + actionKey + "\",\"source\":\"ROLL_DICE_STEP\"}";
-        return ApplicationHook.requestString("alipay.antisle.monopoly.h5.eventConfirm", monopolyPayload(extra));
+        return call("alipay.antisle.monopoly.h5.eventConfirm", monopolyPayload(extra));
     }
     
     /* 新版保护地任务列表 */
     public static String listMonopolyTasks(String regionCode, String sceneCode) {
         // regionCode 必须放在 extend 内，服务端才按区域返回完整任务列表
-        return ApplicationHook.requestString("com.alipay.antieptask.listTaskopengreen",
-                "[{\"extend\":{\"regionCode\":\"" + regionCode + "\"},\"sceneCode\":\"" + sceneCode + "\",\"source\":\"ANTFOREST\","
+        return call("com.alipay.antieptask.listTaskopengreen", "[{\"extend\":{\"regionCode\":\"" + regionCode + "\"},\"sceneCode\":\"" + sceneCode + "\",\"source\":\"ANTFOREST\","
                         + "\"requestType\":\"RPC\",\"zoneId\":\"Asia/Shanghai\",\"uniqueId\":\"" + RandomUtil.getRandomString(16) + "\"}]");
     }
     
     /* 新版保护地任务完成 */
     public static String finishMonopolyTask(String taskType, String sceneCode) {
-        return ApplicationHook.requestString("com.alipay.antieptask.finishTaskopengreen",
-                "[{\"taskType\":\"" + taskType + "\",\"sceneCode\":\"" + sceneCode + "\",\"source\":\"ANTFOREST\","
+        return call("com.alipay.antieptask.finishTaskopengreen", "[{\"taskType\":\"" + taskType + "\",\"sceneCode\":\"" + sceneCode + "\",\"source\":\"ANTFOREST\","
                         + "\"requestType\":\"H5\",\"outBizNo\":\"" + taskType + "_" + System.currentTimeMillis() + "_" + RandomUtil.getRandomString(8) + "\"}]");
     }
     
     /* 新版保护地任务领奖 */
     public static String receiveMonopolyTask(String taskType, String sceneCode) {
-        return ApplicationHook.requestString("com.alipay.antieptask.receiveTaskAwardopengreen",
-                "[{\"taskType\":\"" + taskType + "\",\"sceneCode\":\"" + sceneCode + "\",\"source\":\"ANTFOREST\","
+        return call("com.alipay.antieptask.receiveTaskAwardopengreen", "[{\"taskType\":\"" + taskType + "\",\"sceneCode\":\"" + sceneCode + "\",\"source\":\"ANTFOREST\","
                         + "\"requestType\":\"RPC\",\"ignoreLimit\":false}]");
     }
     
     /* 新版动物伙伴：查询当前占用与可领能量 */
     public static String queryUsingCreatureInfo(String targetUserId) {
-        return ApplicationHook.requestString("alipay.antisle.monopoly.h5.queryUsingCreatureInfo",
-                "[{\"source\":\"chInfo_ch_appcenter__chsub_9patch\",\"targetUserId\":\"" + targetUserId + "\","
+        return call("alipay.antisle.monopoly.h5.queryUsingCreatureInfo", "[{\"source\":\"chInfo_ch_appcenter__chsub_9patch\",\"targetUserId\":\"" + targetUserId + "\","
                         + "\"uniqueId\":\"" + RandomUtil.getRandomString(16) + "\",\"version\":\"20260623\"}]");
     }
     
     /* 新版动物伙伴：领取派遣能量 */
     public static String collectMonopolyCreatureEnergy(String creatureCode, String shortDay) {
-        return ApplicationHook.requestString("alipay.antisle.monopoly.h5.collectMonopolyCreatureEnergy",
-                "[{\"creatureCode\":\"" + creatureCode + "\",\"shortDay\":\"" + shortDay + "\","
+        return call("alipay.antisle.monopoly.h5.collectMonopolyCreatureEnergy", "[{\"creatureCode\":\"" + creatureCode + "\",\"shortDay\":\"" + shortDay + "\","
                         + "\"source\":\"chInfo_ch_appcenter__chsub_9patch\",\"uniqueId\":\"" + RandomUtil.getRandomString(16) + "\"}]");
     }
     
     /* 新版动物伙伴：派遣 */
     public static String assignMonopolyCreature(String creatureCode) {
         String extra = ",\"creatureCode\":\"" + creatureCode + "\",\"secondConfirm\":false";
-        return ApplicationHook.requestString("alipay.antisle.monopoly.h5.assignMonopolyCreature", monopolyPayload(extra));
+        return call("alipay.antisle.monopoly.h5.assignMonopolyCreature", monopolyPayload(extra));
     }
     
     public static String collectAnimalRobEnergy(String propId, String propType, String shortDay) {
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.collectAnimalRobEnergy", "[{\"propId\":\"" + propId + "\",\"propType\":\"" + propType + "\",\"shortDay\":\"" + shortDay + "\"," + "\"source\":\"chInfo_ch_appcenter__chsub_9patch\",\"version\":\"" + VERSION + "\"}]");
+        return call("alipay.antforest.forest.h5.collectAnimalRobEnergy", "[{\"propId\":\"" + propId + "\",\"propType\":\"" + propType + "\",\"shortDay\":\"" + shortDay + "\"," + "\"source\":\"chInfo_ch_appcenter__chsub_9patch\",\"version\":\"" + VERSION + "\"}]");
     }
     
     /* 复活能量 */
     public static String protectBubble(String targetUserId) {
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.protectBubble", "[{\"source" + "\":\"ANT_FOREST_H5\",\"targetUserId\":\"" + targetUserId + "\",\"version\":\"" + VERSION + "\"}]");
+        return call("alipay.antforest.forest.h5.protectBubble", "[{\"source" + "\":\"ANT_FOREST_H5\",\"targetUserId\":\"" + targetUserId + "\",\"version\":\"" + VERSION + "\"}]");
     }
     
-    /* 森林礼盒 */
+    /* 森林礼盒（好友种树礼盒） */
     public static String collectFriendGiftBox(String targetId, String targetUserId) {
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.collectFriendGiftBox", "[{\"source" + "\":\"chInfo_ch_appcenter__chsub_9patch\",\"targetId\":\"" + targetId + "\",\"targetUserId\":\"" + targetUserId + "\"}]");
+        return call("alipay.antforest.forest.h5.collectFriendGiftBox", "[{\"source" + "\":\"chInfo_ch_appcenter__chsub_9patch\",\"targetId\":\"" + targetId + "\",\"targetUserId\":\"" + targetUserId + "\"}]");
     }
     
     /**
      * 6秒拼手速 打地鼠
      */
     public static String startWhackMole(String source) {
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.startWhackMole", "[{\"source\":\"" + source + "\"}]");
+        return call("alipay.antforest.forest.h5.startWhackMole", "[{\"source\":\"" + source + "\"}]");
     }
     
     public static String startWhackMole() throws JSONException
     {
         JSONObject param = new JSONObject();
         param.put("source", "senlinguangchangdadishu");
-        return ApplicationHook.requestString(
-                "alipay.antforest.forest.h5.startWhackMole",
-                "[" + param + "]"
-        );
+        return call("alipay.antforest.forest.h5.startWhackMole", "[" + param + "]");
     }
     
     /**
      * 打单个地鼠
      */
     public static String whackMole(long moleId, String token, String source) {
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.whackMole", "[{\"moleId\":" + moleId + ",\"source\":\"" + source + "\",\"token\":\"" + token + "\",\"version\":\"" + VERSION + "\"}]");
+        return call("alipay.antforest.forest.h5.whackMole", "[{\"moleId\":" + moleId + ",\"source\":\"" + source + "\",\"token\":\"" + token + "\",\"version\":\"" + VERSION + "\"}]");
     }
     
     public static String oldwhackMole(long moleId, String token, String source) {
-        return ApplicationHook.requestString(
-                "alipay.antforest.forest.h5.whackMole",
-                "[{\"moleId\":" + moleId + ",\"source\":\"" + source + "\",\"token\":\"" + token + "\",\"version\":\"" + VERSION + "\"}]");
+        return call("alipay.antforest.forest.h5.whackMole", "[{\"moleId\":" + moleId + ",\"source\":\"" + source + "\",\"token\":\"" + token + "\",\"version\":\"" + VERSION + "\"}]");
     }
     public static String oldstartWhackMole(String source) {
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.startWhackMole", "[{\"source\":\"" + source + "\"}]");
+        return call("alipay.antforest.forest.h5.startWhackMole", "[{\"source\":\"" + source + "\"}]");
     }
     
     //兼容模式结算
     public static String oldsettlementWhackMole(String token, List<String> moleIdList, String source) {
-        return ApplicationHook.requestString(
-                "alipay.antforest.forest.h5.settlementWhackMole",
-                "[{\"moleIdList\":["
+        return call("alipay.antforest.forest.h5.settlementWhackMole", "[{\"moleIdList\":["
                 + String.join(",", moleIdList)
                 + "],\"settlementScene\":\"NORMAL\",\"source\":\"" + source + "\",\"token\":\""
                 + token
@@ -626,21 +788,21 @@ public class AntForestRpcCall {
     }
     
     public static String settlementWhackMole(String token, List<String> moleIdList, String source) {
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.settlementWhackMole", "[{\"moleIdList\":[" + String.join(",", moleIdList) + "],\"settlementScene\":\"NORMAL\",\"source\":\"" + source + "\",\"token\":\"" + token + "\",\"version\":\"" + VERSION + "\"}]");
+        return call("alipay.antforest.forest.h5.settlementWhackMole", "[{\"moleIdList\":[" + String.join(",", moleIdList) + "],\"settlementScene\":\"NORMAL\",\"source\":\"" + source + "\",\"token\":\"" + token + "\",\"version\":\"" + VERSION + "\"}]");
     }
     
     public static String closeWhackMole() {
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.updateUserConfig", "[{\"configMap" + "\":{\"whackMole\":\"N\"},\"source\":\"chInfo_ch_appcenter__chsub_9patch\"}]");
+        return call("alipay.antforest.forest.h5.updateUserConfig", "[{\"configMap" + "\":{\"whackMole\":\"N\"},\"source\":\"chInfo_ch_appcenter__chsub_9patch\"}]");
     }
     
     /* 翻倍额外能量收取 */
     public static String collectRobExpandEnergy(String propId, String propType) {
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.collectRobExpandEnergy", "[{\"propId\":\"" + propId + "\",\"propType\":\"" + propType + "\",\"source" + "\":\"chInfo_ch_appcenter__chsub_9patch\"}]");
+        return call("alipay.antforest.forest.h5.collectRobExpandEnergy", "[{\"propId\":\"" + propId + "\",\"propType\":\"" + propType + "\",\"source" + "\":\"chInfo_ch_appcenter__chsub_9patch\"}]");
     }
     
     /* 医疗健康 */
     public static String medical_health_feeds_query() {
-        return ApplicationHook.requestString("alipay.iblib.channel.build.query", "[{\"activityCode" + "\":\"medical_health_feeds_query\",\"activityId\":\"2023072600001207\",\"body\":{\"apiVersion\":\"3" + ".1" + ".0\",\"bizId\":\"B213\",\"businessCode\":\"JKhealth\"," + "\"businessId" +
+        return call("alipay.iblib.channel.build.query", "[{\"activityCode" + "\":\"medical_health_feeds_query\",\"activityId\":\"2023072600001207\",\"body\":{\"apiVersion\":\"3" + ".1" + ".0\",\"bizId\":\"B213\",\"businessCode\":\"JKhealth\"," + "\"businessId" +
                                                                                  "\":\"O2023071900061804\"," + "\"cityCode\":\"330100\",\"cityName\":\"杭州\",\"exclContentIds\":[],\"filterItems\":[]," + "\"latitude\":\"\"," + "\"longitude\":\"\"," + "\"moduleParam" +
                                                                                  "\":{\"COMMON_FEEDS_BLOCK_2024041200243259\":{}}," + "\"pageCode\":\"YM2024041200137150\",\"pageNo\":1,\"pageSize\":10," + "\"pid\":\"BC_PD_20230713000008526\"," + "\"queryQuizActivityFeed\":1," + "\"scenceCode" +
                                                                                  "\":\"HEALTH_CHANNEL\"," + "\"schemeParams\":{},\"scope\":\"PARTIAL\",\"selectedTabCode\":\"\",\"sourceType\":\"miniApp\"," + "\"specialItemId\":\"\",\"specialItemType\":\"\"," + "\"tenantCode" +
@@ -648,79 +810,79 @@ public class AntForestRpcCall {
     }
     
     public static String query_forest_energy() {
-        return ApplicationHook.requestString("alipay.iblib.channel.data", "[{\"activityCode\":\"query_forest_energy" + "\",\"activityId\":\"2024052300762675\"," + "\"appId\":\"2021003141652419\"," + "\"body\":{\"scene\":\"FEEDS\"},\"version\":\"2.0\"}]");
+        return call("alipay.iblib.channel.data", "[{\"activityCode\":\"query_forest_energy" + "\",\"activityId\":\"2024052300762675\"," + "\"appId\":\"2021003141652419\"," + "\"body\":{\"scene\":\"FEEDS\"},\"version\":\"2.0\"}]");
     }
     
     public static String produce_forest_energy(String uniqueId) {
-        return ApplicationHook.requestString("alipay.iblib.channel.data", "[{\"activityCode\":\"produce_forest_energy" + "\",\"activityId\":\"2024052300762674\",\"appId\":\"2021003141652419\"," + "\"body\":{\"scene\":\"FEEDS\"," + "\"uniqueId\":\"" + uniqueId + "\"},\"version\":\"2.0\"}]");
+        return call("alipay.iblib.channel.data", "[{\"activityCode\":\"produce_forest_energy" + "\",\"activityId\":\"2024052300762674\",\"appId\":\"2021003141652419\"," + "\"body\":{\"scene\":\"FEEDS\"," + "\"uniqueId\":\"" + uniqueId + "\"},\"version\":\"2.0\"}]");
     }
     
     public static String harvest_forest_energy(int energy, String id) {
-        return ApplicationHook.requestString("alipay.iblib.channel.data", "[{\"activityCode\":\"harvest_forest_energy" + "\",\"activityId\":\"2024052300762676\",\"appId\":\"2021003141652419\"," + "\"body\":{\"bubbles" + "\":[{\"energy\":" + energy + ",\"id\":\"" + id + "\"}],\"scene\":\"FEEDS\"},"
+        return call("alipay.iblib.channel.data", "[{\"activityCode\":\"harvest_forest_energy" + "\",\"activityId\":\"2024052300762676\",\"appId\":\"2021003141652419\"," + "\"body\":{\"bubbles" + "\":[{\"energy\":" + energy + ",\"id\":\"" + id + "\"}],\"scene\":\"FEEDS\"},"
                                                                           + "\"version\":\"2" + ".0\"}]");
     }
     
     // 查询森林能量
     public static String queryForestEnergy(String scene) {
         String args = "[{\"activityCode\":\"query_forest_energy\",\"activityId\":\"2024052300762675\"," + "\"body" + "\":{\"scene\":\"" + scene + "\"},\"version\":\"2.0\"}]";
-        return ApplicationHook.requestString("alipay.iblib.channel.data", args);
+        return call("alipay.iblib.channel.data", args);
     }
     
     // 生成森林能量
     public static String produceForestEnergy(String scene) {
         long uniqueId = System.currentTimeMillis();
         String args = "[{\"activityCode\":\"produce_forest_energy\",\"activityId\":\"2024052300762674\"," + "\"body" + "\":{\"scene\":\"" + scene + "\",\"uniqueId\":\"" + uniqueId + "\"},\"version\":\"2.0\"}]";
-        return ApplicationHook.requestString("alipay.iblib.channel.data", args);
+        return call("alipay.iblib.channel.data", args);
     }
     
     // 领取森林能量
     public static String harvestForestEnergy(String scene, JSONArray bubbles) {
         String args = "[{\"activityCode\":\"harvest_forest_energy\",\"activityId\":\"2024052300762676\"," + "\"body" + "\":{\"bubbles\":" + bubbles + ",\"scene\":\"" + scene + "\"},\"version\":\"2.0\"}]";
-        return ApplicationHook.requestString("alipay.iblib.channel.data", args);
+        return call("alipay.iblib.channel.data", args);
     }
     
     // 森林皮肤
     public static String listUserDressForBackpack(String positionType) {
         String args = "[{\"positionType\":\"" + positionType + "\"," + "\"source" + "\":\"chInfo_ch_appcenter__chsub_9patch\"," + "\"version\":\"" + VERSION + "\"}]";
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.listUserDressForBackpack", args);
+        return call("alipay.antforest.forest.h5.listUserDressForBackpack", args);
     }
     
     public static String wearDress(String dressType) {
         String args = "[{\"dressType\":\"" + dressType + "\"," + "\"outBizNo\":\"" + dressType + RandomUtil.nextDouble() + "\"," + "\"source\":\"chInfo_ch_appcenter__chsub_9patch\"}]";
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.wearDress", args);
+        return call("alipay.antforest.forest.h5.wearDress", args);
     }
     
     public static String takeOffDress(String dressType, String position) {
         String args = "[{\"dressType\":\"" + dressType + "\"," + "\"outBizNo\":\"" + dressType + RandomUtil.nextDouble() + "\"," + "\"position\":\"" + position + "\"," + "\"source" + "\":\"chInfo_ch_appcenter__chsub_9patch\"}]";
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.takeOffDress", args);
+        return call("alipay.antforest.forest.h5.takeOffDress", args);
     }
     
     //绿色租赁
     public static String checkUserSecondSceneChance() {
         String requestData = "[{\"requestSceneCode\":\"rentBrowse\"}]";
-        return ApplicationHook.requestString("com.alipay.creditapollon.biz.rpc.api.rent.green" + ".checkUserSecondSceneChance", requestData);
+        return call("com.alipay.creditapollon.biz.rpc.api.rent.green" + ".checkUserSecondSceneChance", requestData);
     }
     
     public static String generateEnergy() {
         String requestData = "[{\"requestSceneCode\":\"rentBrowse\"}]";
-        return ApplicationHook.requestString("com.alipay.creditapollon.biz.rpc.api.rent.green.generateEnergy", requestData);
+        return call("com.alipay.creditapollon.biz.rpc.api.rent.green.generateEnergy", requestData);
     }
     
     //切换到组队版
     public static String flowHubEntrance() {
         String requestData = "[{\"bizType\":\"ANTFOREST\",\"flowEntranceId\":\"FOREST_PLAY_GROUND\",\"source\":\"ANTFOREST\"}]";
-        return ApplicationHook.requestString("com.alipay.antpwgrowth.flowHubEntrance", requestData);
+        return call("com.alipay.antpwgrowth.flowHubEntrance", requestData);
     }
     
     //真爱合种查询
     public static String loveteamHome() {
         String requestData = "[{\"source\":\"chInfo_ch_appcenter__chsub_9patch\"}]";
-        return ApplicationHook.requestString("alipay.greenmatrix.rpc.h5.love.loveHome", requestData);
+        return call("alipay.greenmatrix.rpc.h5.love.loveHome", requestData);
     }
     
     public static String loveteamWater(String teamId, int waterNum) {
         String requestData = "[{\"donateNum\":" + waterNum + ",\"source\":\"chInfo_ch_appcenter__chsub_9patch" + "\",\"teamId\":\"" + teamId + "\"}]";
-        return ApplicationHook.requestString("alipay.greenmatrix.rpc.h5.love.teamWater", requestData);
+        return call("alipay.greenmatrix.rpc.h5.love.teamWater", requestData);
     }
     
     //森林寻宝助力
@@ -730,7 +892,7 @@ public class AntForestRpcCall {
     // "source":"chouchoule"}
     public static String shareComponentRecall(String sceneCode, String shareId) {
         String requestData = "[{\"iepShareChannelType\":\"qrcode\",\"requestType\":\"RPC\",\"sceneCode\":\"" + StringUtil.escapeJson(sceneCode) + "\"," + "\"shareId\":\"" + StringUtil.escapeJson(shareId) + "\",\"source\":\"chouchoule\"}]";
-        return ApplicationHook.requestString("com.alipay.antiep.shareComponentRecall", requestData);
+        return call("com.alipay.antiep.shareComponentRecall", requestData);
         
     }
     
@@ -740,7 +902,7 @@ public class AntForestRpcCall {
     // "source":"chouchoule","userId":"2088942477411601"}]}
     public static String confirmShareRecall(String activityId, String p2pSceneCode, String shareId, String userId) {
         String requestData = "[{\"beSharedBizExtInfo\":{\"drawActivityId\":\"" + StringUtil.escapeJson(activityId) + "\",\"inviterUid\":\"" + StringUtil.escapeJson(userId) + "\"},\"requestType\":\"RPC\",\"sceneCode\":\"" + StringUtil.escapeJson(p2pSceneCode) + "\",\"shareId\":\"" + StringUtil.escapeJson(shareId) + "\",\"source\":\"chouchoule\",\"userId\":\"" + StringUtil.escapeJson(userId) + "\"}]";
-        return ApplicationHook.requestString("com.alipay.antiep.confirmShareRecall", requestData);
+        return call("com.alipay.antiep.confirmShareRecall", requestData);
     }
     
     /**
@@ -748,7 +910,7 @@ public class AntForestRpcCall {
      */
     public static String enterDrawActivityopengreen(String activityId, String sceneCode, String source) {
         String requestData = "[{\"activityId\":\"" + activityId + "\",\"requestType\":\"RPC\",\"sceneCode\":\"" + sceneCode + "\"," + "\"source\":\"" + source + "\"}]";
-        return ApplicationHook.requestString("com.alipay.antiepdrawprod.enterDrawActivityopengreen", requestData);
+        return call("com.alipay.antiepdrawprod.enterDrawActivityopengreen", requestData);
     }
     
     /**
@@ -757,7 +919,7 @@ public class AntForestRpcCall {
     public static String listTaskopengreen(String sceneCode, String source) {
         //        [{"requestType":"RPC","sceneCode":"ANTFOREST_NORMAL_DRAW_TASK","source":"task_entry"}]
         String requestData = "[{\"requestType\":\"RPC\",\"sceneCode\":\"" + sceneCode + "\",\"source\":\"" + source + "\"}]";
-        return ApplicationHook.requestString("com.alipay.antieptask.listTaskopengreen", requestData);
+        return call("com.alipay.antieptask.listTaskopengreen", requestData);
     }
     
     /**
@@ -765,7 +927,7 @@ public class AntForestRpcCall {
      */
     public static String receiveTaskAwardopengreen(String source, String sceneCode, String taskType) {
         String requestData = "[{\"ignoreLimit\":true,\"requestType\":\"RPC\",\"sceneCode\":\"" + sceneCode + "\"," + "\"source\":\"" + source + "\",\"taskType\":\"" + taskType + "\"}]";
-        return ApplicationHook.requestString("com.alipay.antieptask.receiveTaskAwardopengreen", requestData);
+        return call("com.alipay.antieptask.receiveTaskAwardopengreen", requestData);
     }
     
     /**
@@ -779,7 +941,7 @@ public class AntForestRpcCall {
         //        "source":"task_entry","taskSceneCode":"ANTFOREST_NORMAL_DRAW_TASK",
         //        "taskType":"NORMAL_DRAW_EXCHANGE_VITALITY"}]
         String requestData = "[{\"activityId\":\"" + activityId + "\",\"requestType\":\"RPC\",\"sceneCode\":\"" + sceneCode + "\"," + "\"source\":\"" + source + "\",\"taskSceneCode\":\"" + taskSceneCode + "\",\"taskType\":\"" + taskType + "\"}]";
-        return ApplicationHook.requestString("com.alipay.antiepdrawprod.exchangeTimesFromTaskopengreen", requestData);
+        return call("com.alipay.antiepdrawprod.exchangeTimesFromTaskopengreen", requestData);
     }
     
     /**
@@ -790,7 +952,7 @@ public class AntForestRpcCall {
         // "sceneCode":"ANTFOREST_NORMAL_DRAW_TASK","source":"ADBASICLIB","taskType":"FOREST_NORMAL_DRAW_XLIGHT_1"}]
         String taskTypeRandom = taskType + "_" + System.currentTimeMillis() + "_" + RandomUtil.getRandomString(8);
         String requestData = "[{\"outBizNo\":\"" + taskTypeRandom + "\",\"requestType\":\"RPC\",\"sceneCode\":\"" + sceneCode + "\",\"source\":\"ADBASICLIB\",\"taskType\":\"" + taskType + "\"}]";
-        return ApplicationHook.requestString("com.alipay.antiep.finishTask", requestData);
+        return call("com.alipay.antiep.finishTask", requestData);
     }
     
     /**
@@ -801,7 +963,7 @@ public class AntForestRpcCall {
     // "userId":"2088842736213752"
     public static String drawopengreen(String activityId, String sceneCode, String source, String userId) {
         String requestData = "[{\"activityId\":\"" + activityId + "\",\"requestType\":\"RPC\",\"sceneCode\":\"" + sceneCode + "\"," + "\"source\":\"" + source + "\",\"userId\":\"" + userId + "\"}]";
-        return ApplicationHook.requestString("com.alipay.antiepdrawprod.drawopengreen", requestData);
+        return call("com.alipay.antiepdrawprod.drawopengreen", requestData);
     }
     
     /**
@@ -814,7 +976,7 @@ public class AntForestRpcCall {
     public static String finishTaskopengreen(String taskType, String sceneCode) {
         String taskTypeRandom = taskType + "_" + System.currentTimeMillis() + "_" + RandomUtil.getRandomString(8);
         String requestData = "[{\"outBizNo\":\"" + taskTypeRandom + "\",\"requestType\":\"RPC\",\"sceneCode\":\"" + sceneCode + "\",\"source\":\"task_entry\",\"taskType\":\"" + taskType + "\"}]";
-        return ApplicationHook.requestString("com.alipay.antieptask.finishTaskopengreen", requestData);
+        return call("com.alipay.antieptask.finishTaskopengreen", requestData);
     }
     
     /** 更新用户配置：inTeam=Y 表示在队伍中，N 表示不在队伍中 */
@@ -822,7 +984,7 @@ public class AntForestRpcCall {
         String inTeamValue = inTeam ? "Y" : "N";
         String args = "[{" + "\"configMap\":{\"inTeam\":\"" + inTeamValue + "\"}," + "\"source\":\"chInfo_ch_appcenter__chsub_9patch\"" + "}]";
         
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.updateUserConfig", args);
+        return call("alipay.antforest.forest.h5.updateUserConfig", args);
     }
     
     /**
@@ -838,43 +1000,115 @@ public class AntForestRpcCall {
         String rand = RandomUtil.getRandomString(8);
         String sToken = ts + "_" + rand;
         String args = "[{" + "\"energyCount\":" + energyCount + "," + "\"sToken\":\"" + sToken + "\"," + "\"source\":\"chInfo_ch_appcenter__chsub_9patch\"," + "\"teamId\":\"" + teamId + "\"" + "}]";
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.teamWater", args);
+        return call("alipay.antforest.forest.h5.teamWater", args);
     }
     
     /** 查询 MiscInfo（组队额度等）；teamId 实际按 {@code targetUserId} 字段传给服务端 */
     public static String queryMiscInfo(String queryBizType, String teamId) {
         String args = "[{\"queryBizType\":\"" + queryBizType + "\",\"source\":\"SELF_HOME\",\"targetUserId\":\"" + teamId + "\",\"version\":\"" + VERSION + "\"}]";
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.queryMiscInfo", args);
+        return call("alipay.antforest.forest.h5.queryMiscInfo", args);
     }
 
     public static String queryUserTag() {
         String args = "[{}]";
-        return ApplicationHook.requestString("alipay.antmember.h5.queryUserTag", args);
+        return call("alipay.antmember.h5.queryUserTag", args);
     }
 
     public static String updateUserConfigEnergyPvp(boolean energyPvp) {
         String energyPvpValue = energyPvp ? "Y" : "N";
         String args = "[{" + "\"configMap\":{\"energyPvp\":\"" + energyPvpValue + "\"}," + "\"source\":\"chInfo_ch_appcenter__chsub_9patch\"" + "}]";
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.updateUserConfig", args);
+        return call("alipay.antforest.forest.h5.updateUserConfig", args);
     }
 
     public static String checkRewardqueryMiscInfo() {
         String args = "[{\"extInfo\":\"{\\\"checkReward\\\":true}\",\"queryBizType\":\"energyPvpInfo\",\"source\":\"chInfo_ch_appcenter__chsub_9patch\"}]";
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.queryMiscInfo", args);
+        return call("alipay.antforest.forest.h5.queryMiscInfo", args);
     }
 
     public static String receivePvpRewards() {
         String args = "[{\"source\":\"chInfo_ch_appcenter__chsub_9patch\"}]";
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.receivePvpRewards", args);
+        return call("alipay.antforest.forest.h5.receivePvpRewards", args);
     }
 
     public static String queryPvpHomeInfo() {
         String args = "[{\"queryWaitToReceive\":true,\"source\":\"chInfo_ch_appcenter__chsub_9patch\"}]";
-        return ApplicationHook.requestString("alipay.antforest.forest.h5.queryPvpHomeInfo", args);
+        return call("alipay.antforest.forest.h5.queryPvpHomeInfo", args);
+    }
+
+    /* ==================== 1V1 能量挑战：匹配 / 战绩 / 能量补给站竞猜 ==================== */
+
+    /** 发起 1V1 匹配（服务端按当前能量池自动配对手） */
+    public static String matchEnergyChallenge() {
+        try {
+            JSONObject jo = new JSONObject();
+            jo.put("source", "chInfo_ch_appcenter__chsub_9patch");
+            return call("alipay.antforest.forest.h5.matchEnergyChallenge", "[" + jo + "]");
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    public static String queryPvpBattleRecords(int pageSize) {
+        try {
+            JSONObject jo = new JSONObject();
+            jo.put("pageSize", Math.max(1, pageSize));
+            jo.put("source", "chInfo_ch_appcenter__chsub_9patch");
+            return call("alipay.antforest.forest.h5.queryPvpBattleRecords", "[" + jo + "]");
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    /** 竞猜题目：adId / adSlotId 必须用 pvp 首页 quizAdSlotInfo 下发的原值 */
+    public static String queryPvpQuizContent(String adId, String adSlotId) {
+        try {
+            JSONObject jo = new JSONObject();
+            jo.put("adId", adId);
+            jo.put("adSlotId", adSlotId);
+            jo.put("fromAct", "pvp_home_energy_supply_station");
+            jo.put("source", "pvpHome");
+            return call("alipay.antforest.forest.h5.ad.queryAdContent", "[" + jo + "]");
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    /** 提交竞猜答案：userAnswer 是选项的 answerId，不是选项文本 */
+    public static String submitPvpQuizAnswer(String adId, String questionId, String answerId) {
+        try {
+            JSONObject jo = new JSONObject();
+            jo.put("adId", adId);
+            jo.put("questionId", questionId);
+            jo.put("userAnswer", answerId);
+            jo.put("fromAct", "pvp_home_energy_supply_station");
+            jo.put("source", "pvpHome");
+            return call("alipay.antforest.forest.h5.ad.submitQuizAnswer", "[" + jo + "]");
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    /** 竞猜奖品回查：按业务号查抽奖结果 */
+    public static String queryPvpQuizReward(String outBizNo) {
+        try {
+            JSONObject extInfo = new JSONObject();
+            JSONArray bizIds = new JSONArray();
+            bizIds.put(outBizNo);
+            extInfo.put("welfareLotteryBizIdList", bizIds);
+            extInfo.put("welfareLotterySceneCode", "ANTFOREST_1v1BATTLE_DRAW");
+            JSONObject jo = new JSONObject();
+            jo.put("queryBizType", "queryWelfareLotteryResult");
+            jo.put("extInfo", extInfo.toString());
+            jo.put("source", "chInfo_ch_appcenter__chsub_9patch");
+            jo.put("version", "20270201");
+            return call("alipay.antforest.forest.h5.queryMiscInfo", "[" + jo + "]");
+        } catch (Throwable t) {
+            return "";
+        }
     }
 
     public static String queryOptionalPlay() {
         String args1 = "[{\"bizType\":\"ANTFOREST\",\"commonDegradeFilterRequest\":{\"appMode\":\"normal\",\"deviceLevel\":\"high\",\"platform\":\"Android\",\"unityDeviceLevel\":\"high\"},\"playTypeList\":[\"TASK_TRIGGER\",\"TOP_UP_COUPON\"],\"recentAppRecordList\":[],\"requestType\":\"RPC\",\"sceneCode\":\"ANTFOREST_COMMON\",\"source\":\"chInfo_ch_appcenter__chsub_9patch\",\"version\":\"" + VERSION + "\"}]";
-        return ApplicationHook.requestString("com.alipay.charitygamecenter.queryOptionalPlay", args1);
+        return call("com.alipay.charitygamecenter.queryOptionalPlay", args1);
     }
 }

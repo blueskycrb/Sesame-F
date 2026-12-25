@@ -15,6 +15,7 @@ import io.github.daqinshihuang.sesame.util.JsonUtil;
 import io.github.daqinshihuang.sesame.util.Log;
 import io.github.daqinshihuang.sesame.util.MessageUtil;
 import io.github.daqinshihuang.sesame.util.TaskIconUtil;
+import io.github.daqinshihuang.sesame.ui.settings.WriteResultPolicy;
 
 /**
  * 游戏任务收集表（所有账号共用）：key=任务名[描述]，value=出现过的任务列表类（listTitle）集合。
@@ -365,7 +366,9 @@ public class MiniGameTaskListMap {
 
     /** 图标表落盘, 并预下载涉及到的图标（已缓存的跳过）。 */
     public synchronized static void saveIcons() {
-        FileUtil.write2File(JsonUtil.toJsonString(iconMap), FileUtil.getMiniGameTaskIconMapFile());
+        if (!WriteResultPolicy.isSaved(FileUtil.write2File(JsonUtil.toJsonString(iconMap), FileUtil.getMiniGameTaskIconMapFile()))) {
+            Log.err("MiniGameTaskListMap", WriteResultPolicy.failedText("小游戏图标表"));
+        }
         TaskIconUtil.predownload(iconMap.values());
     }
 

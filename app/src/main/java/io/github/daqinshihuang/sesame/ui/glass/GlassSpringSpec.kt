@@ -8,25 +8,27 @@ object GlassSpringSpec {
      * 位置弹簧：临界阻尼（1.0），滑动到位**不冲过目标**——欠阻尼会越过目标再回来，
      * 视觉上就是「跑偏」。刚度适中保证滑行顺滑不发硬。
      */
-    val value = spring<Float>(dampingRatio = 1.0f, stiffness = 360f)
-    val velocity = spring<Float>(dampingRatio = 0.90f, stiffness = 500f)
+    val value = spring<Float>(dampingRatio = 1.0f, stiffness = 1000f)
+    val velocity = spring<Float>(dampingRatio = 0.5f, stiffness = 300f)
     /**
      * 鼓起进度弹簧：必须单调（临界阻尼），因为它驱动着色透明度 / 折射带宽度，
      * 一旦过冲到负值就会闪黑边、抖动。
      */
-    val press = spring<Float>(dampingRatio = 1.0f, stiffness = 500f)
-    /** 缩放弹簧：两轴共用一条曲线，保留很轻的液态回弹而不过冲跳动。 */
-    val scaleX = spring<Float>(dampingRatio = 0.85f, stiffness = 380f)
-    val scaleY = spring<Float>(dampingRatio = 0.85f, stiffness = 380f)
+    val press = spring<Float>(dampingRatio = 1.0f, stiffness = 1000f)
+    /** 缩放弹簧：保留很轻的液态回弹而不过冲跳动。 */
+    val scaleX = spring<Float>(dampingRatio = 0.6f, stiffness = 250f)
+    val scaleY = spring<Float>(dampingRatio = 0.7f, stiffness = 250f)
 
     /** 统一胶囊的按压倍率；整栏不再跟随缩放，胶囊的膨胀是唯一按压反馈，因此略放大。 */
     const val PRESSED_SCALE = 1.18f
-    /** 拖拽拉伸上限 */
-    const val STRETCH_LIMIT = 0.16f
+    /** 拖拽拉伸上限（横向 ±0.2，纵向按一半收窄） */
+    const val STRETCH_LIMIT = 0.20f
+    /** 松手后等待落位再回落缩放的容差：索引跨度的 2.5%（四格布局约 0.075 格） */
+    const val RELEASE_SNAP_TOLERANCE = 0.025f
     const val FOCUS_SCALE = 1.1f
     const val REST_ALPHA = 0.10f
 
-    /** 液滴与选中胶囊统一几何：相对 cell 的内边距（dp）。 */
+    /** 液滴与选中胶囊统一几何：相对 cell 的内边距（dp）。纵向 4dp → 胶囊高 56dp（栏高 64dp）。 */
     const val CAPSULE_H_INSET_DP = 6f
-    const val CAPSULE_V_INSET_DP = 7f
+    const val CAPSULE_V_INSET_DP = 4f
 }

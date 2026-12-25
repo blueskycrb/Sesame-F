@@ -17,7 +17,7 @@ public class ManualTaskModel extends ModelTask {
 
     @Override
     public String getName() {
-        return "手动任务";
+        return "手动";
     }
 
     @Override

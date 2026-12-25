@@ -14,6 +14,8 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 import io.github.daqinshihuang.sesame.data.ConfigV2;
+import io.github.daqinshihuang.sesame.ui.settings.ConfigSaveResultPolicy;
+import io.github.daqinshihuang.sesame.ui.settings.AutoBlackListSavePolicy;
 import io.github.daqinshihuang.sesame.data.ModelFields;
 import io.github.daqinshihuang.sesame.model.base.TaskCommon;
 import io.github.daqinshihuang.sesame.data.modelFieldExt.SelectModelField;
@@ -136,6 +138,27 @@ public class MessageUtil {
                 case "B_USER_SHOP_OPENING":      // 摆摊：已在营业中
                 case "10000801":                 // 财资凭证点数不足
                 case "MAP_BRANCH_STATUS_WRONG":  // 地图分支已变化，下一轮重试
+                case "AE13116030004263":         // 蚂蚁保障：当前账号没有生效中的合约条款
+                case "2600000021":               // 森林寻宝：账号资产不足，兑换不了
+                case "USER_PATROL_CURRENT_NODE_DIFFERENT":   // 保护地：节点已被推进，本轮状态过期
+                case "RAIN_ENERGY_GRANTED_CHANCE_NOT_ENOUGH": // 能量雨：今日机会已用完
+                case "RAIN_ENERGY_DAILY_CHANCE_NOT_ENOUGH":  // 能量雨：今日机会已用完，可邀请好友助力
+                case "RAIN_ENERGY_GRANT_CHANCE_NOT_ENOUGH":  // 能量雨：没有可赠送的机会
+                case "RAIN_ENERGY_GRANT_EXCEED":             // 能量雨：今天已赠送过好友
+                case "TEAM_NOT_ACTIVATED":                   // 农场小队未激活/未加入，文案是"服务器开小差"但实为常态
+                case "CLUB_MEMBER_TRADE_PROTECT":            // 亲密家庭：对方今日已互动，"给Ta一段独处的时间吧"
+                case "NO_TOUCH_CHANCE":                      // 亲密家庭：今日互动次数已满
+                case "CAMP_TRIGGER_ERROR":                   // 活动任务：该任务不可触发，跳过并交由黑名单判定
+                case "400000004":                            // 任务未完成不能领奖
+                case "600000027":                            // 人传人接受分享已达当日上限
+                case "600000028":                            // 人传人完成分享已达当日上限
+                case "600000031":                            // 人传人被邀请过于频繁
+                case "331":                                  // 农场：饲料槽已满
+                case "311":                                  // 农场：小鸡还在吃，"还没吃完呢"
+                case "3D16":                                 // 农场：加速卡今日已达上限
+                case "DRAW_MACHINE01":                       // 抽奖次数不足
+                case "NPC_ANIMAL05":                         // 农场：NPC小鸡雇佣冷却中，下一轮再雇
+                case "BUSINESS_CONCURRENCE_INTERCEPT":       // 同一操作并发拦截，下一轮重试即可
                     return true;
                 default:
             }
@@ -143,6 +166,11 @@ public class MessageUtil {
         for (String field : FAIL_TEXT_FIELDS) {
             String text = jo.optString(field, "");
             if (text.contains("次数超过限制") || text.contains("已全部满额")) {
+                return true;
+            }
+            // 上面这些业务码的文案兜底：字段名各接口不统一，缺码时按文案同样归为常态
+            if (text.contains("有效的合约条款不存在") || text.contains("用户资产不足")
+                    || text.contains("暂无可用机会")) {
                 return true;
             }
             // 关系/幂等类常态返回：非好友、已打卡、小鸡已起床、未绑定淘宝等，均非程序故障
@@ -159,6 +187,13 @@ public class MessageUtil {
             // 都是「这轮做不了」而不是程序故障，反复按失败记录只会把日志刷红
             if (text.contains("次数超过上限") || text.contains("没有可砸蛋机会")
                     || text.contains("加饭卡生效中") || text.contains("无状态转换处理")) {
+                return true;
+            }
+            // 缺码接口的文案兜底：食槽满、任务未完成不能领奖、今日互动已满、抽奖次数不足等
+            if (text.contains("饲料槽已满") || text.contains("还没吃完")
+                    || text.contains("任务未完成") || text.contains("今日已满")
+                    || text.contains("给Ta一段独处的时间吧") || text.contains("抽奖次数不足")
+                    || text.contains("每天只能赠送一个好友")) {
                 return true;
             }
         }
@@ -257,6 +292,13 @@ public class MessageUtil {
      * <p>原始响应属异常，统一进异常日志（不进运行日志），运行日志只留过程类。
      * <p>注意：这里不拦截、不退避、不跳过——请求该发照发，只是少写几行日志。
      */
+    /** 日志里只保留 JSON 前后各 200 字符，避免整包失败应答把错误日志撑爆 */
+    private static String briefJson(String s) {
+        if (s == null) return "null";
+        if (s.length() <= 400) return s;
+        return s.substring(0, 200) + "...(len=" + s.length() + ")..." + s.substring(s.length() - 200);
+    }
+
     public static void printErrorMessage(String tag, JSONObject jo, String errorMessageField) {
         try {
             String memo = jo.getString(errorMessageField);
@@ -286,7 +328,14 @@ public class MessageUtil {
                 return;
             }
             if (isUnsupportedRpc(jo)) {
-                Log.error(tag + ", " + jo.toString());
+                /*
+                 * 400000040 已被 ServerGuard 按接口冷却，后续都是本地回放同一份应答；
+                 * 每次回放都写一条 ERROR 会把异常日志刷成几十 KB（用户看到的就是「一直在报错」）。
+                 * 这里按 tag 每天只记一条，真实接口是否恢复由冷却到期后的首次请求决定。
+                 */
+                if (shouldLogOncePerDay("unsupported::" + tag)) {
+                    Log.error(tag + ", " + briefJson(jo.toString()));
+                }
                 return;
             }
             if (isServerBusy(jo)) {
@@ -294,11 +343,11 @@ public class MessageUtil {
                     return;
                 }
                 // 102 高频错误：只打一行 JSON（去掉文案行，避免每次都刷两条）
-                Log.error(tag + ", " + jo.toString());
+                Log.error(tag + ", " + briefJson(jo.toString()));
                 return;
             }
             recordFailure(tag, memo);
-            Log.error(memo + ", " + jo.toString());
+            Log.error(memo + ", " + briefJson(jo.toString()));
         } catch (Throwable t) {
             Log.err(TAG, "printErrorMessage err:", t);
         }
@@ -688,7 +737,7 @@ public class MessageUtil {
         PRESET_BLACKLIST.put("AntFarm|AntFarmDoFarmTaskList", setOf(
                 "线上支付", "用花呗完成一笔支付"));
         PRESET_BLACKLIST.put("AntFarm|AntFarmDrawMachineTaskList", setOf(
-                "伸出援手 点亮希望", "消耗饲料换机会"));
+                "伸出援手 点亮希望"));
         PRESET_BLACKLIST.put("AntOrchard|AntOrchardTaskList", setOf(
                 "完成1笔旧衣回收", "完成1单手机数码回收"));
         // 芝麻粒：仍预置拉黑的只剩真实交易/履约类（下单/租赁/订酒店/回收/雇佣/付钱/查车）
@@ -729,6 +778,35 @@ public class MessageUtil {
      */
     public static String[] autoBlackListTarget(String listField) {
         return BLACKLIST_LIST_TARGETS.get(listField);
+    }
+
+    /**
+     * 无客户端代报通道、由游戏服务端按真实游玩计数的任务专用自动拉黑入口。
+     * <p>已由用户手动或预置加入黑名单的条目不接管为自动项，避免自动解禁动用户数据。
+     */
+    public static boolean autoBlackListGameTask(String listField, String blackKey) {
+        if (listField == null || listField.isEmpty() || blackKey == null || blackKey.isEmpty()) {
+            return false;
+        }
+        String[] target = autoBlackListTarget(listField);
+        if (target == null) {
+            Log.i(TAG, "自动拉黑列表未登记:" + listField);
+            return false;
+        }
+        try {
+            AutoBlackListMap.ensureLoaded();
+            String key = autoBlackKey(target[0], listField, blackKey);
+            SelectModelField field = findTaskListField(target[0], listField);
+            if (field != null && field.getValue() != null && field.getValue().contains(blackKey)
+                    && !AutoBlackListMap.getMap().containsKey(key)) {
+                return false;
+            }
+        } catch (Throwable t) {
+            Log.err(TAG, "autoBlackListGameTask err:", t);
+            return false;
+        }
+        MarkTaskBlackList(target[0], listField, target[1], blackKey);
+        return true;
     }
 
     /**
@@ -1010,7 +1088,9 @@ public class MessageUtil {
                 record.lastDay = today;
                 record.blackDay = 0L;
                 AutoBlackListMap.put(key, record.format());
-                AutoBlackListMap.save();
+                if (!AutoBlackListSavePolicy.isSaved(AutoBlackListMap.save())) {
+                    Log.err(TAG, AutoBlackListSavePolicy.confirmHitSaveFailedText(), null);
+                }
                 Log.record("自动拉黑🕵️[" + TaskListName + "][" + taskTitle + "]可疑错误第"
                         + record.hits + "/" + BLACKLIST_CONFIRM_HITS + "次命中，暂不拉黑");
                 return;
@@ -1079,9 +1159,12 @@ public class MessageUtil {
                 }
                 changed = true;
             }
-            AutoBlackListMap.save();
-            if (changed) {
-                ConfigV2.save(UserIdMap.getCurrentUid(), false);
+            boolean autoBlackSaved = AutoBlackListSavePolicy.isSaved(AutoBlackListMap.save());
+            if (changed && !ConfigSaveResultPolicy.isSaved(ConfigV2.save(UserIdMap.getCurrentUid(), false))) {
+                Log.err(TAG, ConfigSaveResultPolicy.expiredBlacklistSaveFailedText(), null);
+            }
+            if (!autoBlackSaved) {
+                Log.err(TAG, AutoBlackListSavePolicy.sweepExpiredSaveFailedText(), null);
             }
         } catch (Throwable t) {
             Log.err(TAG, "sweepExpiredBlackList err:", t);
@@ -1102,12 +1185,15 @@ public class MessageUtil {
         RELEASED_DEFAULTS.put("AntOcean|AntOceanFishBlackList", new String[]{
                 "玩一玩向僵尸开炮"});
         RELEASED_DEFAULTS.put("AntForestV2|AntForestVitalityTaskList", new String[]{
-                "三国大冒险过1关征战", "到店支付得50g能量"});
+                "三国大冒险过1关征战", "到店支付得50g能量",
+                "每日浇水免费拿绿植", "去淘宝签到领红包", "逛一逛今日头条", "去淘宝花花乐领红包",
+                "领专属福利红包", "逛余额宝领红包", "逛一逛趣头条"});
         RELEASED_DEFAULTS.put("AntForestV2|AntForestHuntTaskList", new String[]{
                 "【限时】玩游戏得2次机会", "去乐园开宝箱得机会"});
         RELEASED_DEFAULTS.put("AntFarm|AntFarmDrawMachineTaskList", new String[]{
                 "【限时】玩游戏得新机会", "【限时】玩游戏得3次机会", "限时玩游戏得新机会",
-                "【限时】开宝箱得2次机会", "【限时】开宝箱得3次机会"});
+                "【限时】开宝箱得2次机会", "【限时】开宝箱得3次机会",
+                "消耗饲料换机会", "【限时】去玩打个螺丝"});
         RELEASED_DEFAULTS.put("AntOrchard|AntOrchardTaskList", new String[]{
                 "逛助农好货得肥料", "钓鱼1次", "逛一逛闪购外卖", "逛好物最高得1500肥料"});
         // 芝麻粒游戏/浏览/签到类：服务端对 taskFeedback 不校验是否真参与过，未报名任务一发即 success
@@ -1152,11 +1238,83 @@ public class MessageUtil {
                     }
                 }
             }
-            if (changed) {
-                ConfigV2.save(UserIdMap.getCurrentUid(), false);
+            if (changed && !ConfigSaveResultPolicy.isSaved(ConfigV2.save(UserIdMap.getCurrentUid(), false))) {
+                Log.err(TAG, ConfigSaveResultPolicy.releasedDefaultsSaveFailedText(), null);
             }
         } catch (Throwable t) {
             Log.err(TAG, "sweepReleasedDefaults err:", t);
+        }
+    }
+
+    /** 一次性误拉黑释放清单：{模块名, 黑名单字段, 条目键}，只含非交易纯浏览/访问即得/自然存量达标项 */
+    private static final String[][] MIS_BLACKLIST_RELEASE_ITEMS = {
+            {"AntOrchard", "OrchardChouChouLeTaskList", "攒3000支金豆得1次机会"},
+            {"AntOrchard", "OrchardChouChouLeTaskList", "攒5000支金豆得1次机会"},
+            {"AntOrchard", "OrchardChouChouLeTaskList", "攒8000支金豆得2次机会"},
+            {"AntOrchard", "OrchardChouChouLeTaskList", "攒2.5万支金豆得3次机会"},
+            {"AntOrchard", "OrchardChouChouLeTaskList", "攒3.5万支金豆得3次机会"},
+            {"AntOrchard", "AntOrchardTaskList", "今天吃点啥？逛逛闪购"},
+            {"AntOrchard", "AntOrchardTaskList", "逛一逛菜鸟领好礼"},
+            {"AntOrchard", "AntOrchardTaskList", "逛一逛玩赚支付宝"},
+            {"AntOrchard", "AntOrchardTaskList", "逛一逛淘金币"},
+            {"AntOrchard", "AntOrchardTaskList", "逛一逛闲鱼"},
+            {"AntFarm", "AntKitchenTaskList", "王者征途完成10个任务"},
+            {"AntFarm", "AntFarmDoFarmTaskList", "逛我的快递包裹游历"},
+            {"AntStall", "AntStallTaskList", "逛羊舍喂小羊"},
+            {"AntStall", "AntStallTaskList", "去快手逛一逛"},
+            {"AntStall", "AntStallTaskList", "去一淘APP逛逛"},
+            {"AntOcean", "AntOceanFishBlackList", "逛支付宝回收"}
+    };
+
+    /** 第二版迁移：释放曾被 taskType 含 huishou 字样误判重新永久拉黑的纯浏览项 */
+    private static final String[][] MIS_BLACKLIST_RELEASE_V2_ITEMS = {
+            {"AntOcean", "AntOceanFishBlackList", "逛支付宝回收"}
+    };
+    /**
+     * 一次性释放历史误拉黑的可自动任务：通过 ConfigV2/SelectModelField 自身 API 移除，成功后落独立标记文件。
+     * <p>只迁移一次，之后用户手动再拉黑完全有效；同时清掉对应自动拉黑记录，避免残留 blackDay=-1 记录。
+     */
+    public static void releaseMisBlacklistedTasksOnce() {
+        runMisBlackListRelease("blacklist_misrelease_v1.done", MIS_BLACKLIST_RELEASE_ITEMS);
+        runMisBlackListRelease("blacklist_misrelease_v2.done", MIS_BLACKLIST_RELEASE_V2_ITEMS);
+    }
+
+    private static void runMisBlackListRelease(String markerName, String[][] items) {
+        try {
+            String uid = UserIdMap.getCurrentUid();
+            if (uid == null || uid.trim().isEmpty()) {
+                return;
+            }
+            java.io.File marker = new java.io.File(FileUtil.MAIN_DIRECTORY_FILE, markerName);
+            if (marker.exists()) {
+                return;
+            }
+            AutoBlackListMap.load();
+            boolean configChanged = false;
+            boolean autoChanged = false;
+            for (String[] row : items) {
+                String module = row[0], listField = row[1], item = row[2];
+                SelectModelField field = findTaskListField(module, listField);
+                if (field != null && field.getValue() != null && field.getValue().contains(item)) {
+                    field.remove(item);
+                    configChanged = true;
+                    Log.record("黑名单治理🧹释放误拉黑任务[" + item + "]重新交给自动流程");
+                }
+                String abKey = autoBlackKey(module, listField, item);
+                if (AutoBlackListMap.get(abKey) != null) {
+                    AutoBlackListMap.remove(abKey);
+                    autoChanged = true;
+                }
+            }
+            boolean configSaved = !configChanged || ConfigV2.save(uid, false);
+            if (autoChanged) {
+                AutoBlackListMap.save();
+            }
+            if (configSaved) {
+                FileUtil.write2File("1", marker);
+            }
+        } catch (Throwable t) {
+            Log.err(TAG, "runMisBlackListRelease err:", t);
         }
     }
 
@@ -1318,7 +1476,9 @@ public class MessageUtil {
                 record.blackDay = todayIndex();
             }
             AutoBlackListMap.put(key, record.format());
-            AutoBlackListMap.save();
+            if (!AutoBlackListSavePolicy.isSaved(AutoBlackListMap.save())) {
+                Log.err(TAG, AutoBlackListSavePolicy.autoBlackSaveFailedText(), null);
+            }
         } catch (Throwable t) {
             Log.printStackTrace(TAG, t);
         }
@@ -1338,7 +1498,9 @@ public class MessageUtil {
             record.retry = BLACKLIST_MAX_RETRY;
             record.blackDay = AutoBlackRecord.PERMANENT;
             AutoBlackListMap.put(key, record.format());
-            AutoBlackListMap.save();
+            if (!AutoBlackListSavePolicy.isSaved(AutoBlackListMap.save())) {
+                Log.err(TAG, AutoBlackListSavePolicy.permanentSaveFailedText(), null);
+            }
         } catch (Throwable t) {
             Log.printStackTrace(TAG, t);
         }

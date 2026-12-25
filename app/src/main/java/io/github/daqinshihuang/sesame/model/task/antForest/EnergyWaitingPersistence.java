@@ -9,6 +9,7 @@ package io.github.daqinshihuang.sesame.model.task.antForest;
 
 import io.github.daqinshihuang.sesame.util.FileUtil;
 import io.github.daqinshihuang.sesame.util.Log;
+import io.github.daqinshihuang.sesame.ui.settings.WriteResultPolicy;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -67,7 +68,9 @@ public class EnergyWaitingPersistence {
             for (EnergyWaitingTask task : tasks) {
                 array.put(toJson(task));
             }
-            FileUtil.write2File(array.toString(), getStoreFile());
+            if (!WriteResultPolicy.isSaved(FileUtil.write2File(array.toString(), getStoreFile()))) {
+                Log.err(TAG, WriteResultPolicy.failedText("能量等待队列"));
+            }
         } catch (Throwable t) {
             Log.printStackTrace(t);
         }

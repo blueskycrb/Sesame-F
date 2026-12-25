@@ -47,7 +47,13 @@ public class GameCenter {
         REWARD_READY_STATUS.add("FINISHED");
     }
 
-    private static int waitMs = 600;
+    /**
+     * 游戏中心请求闸门：独立于主轮的节拍/守卫（手动运行与零点提现也会单独进入），
+     * 共享会员每日预算；节拍 600ms + 0~350ms 抖动，守卫单轮 240 次、24 轮、单 key 3 次。
+     */
+    private static final MemberRequestGate GATE = new MemberRequestGate("gameCenter",
+            new MemberActionPacer(240, 600L, 350L, 3), new MemberLoopGuard(240, 24, 3, 3, 3),
+            BaseAntMember::consumeBudget);
 
     /** 信息记录（info 日志）快照：每天/每轮只输出一行，综合金币、现金、签到、抽奖、任务等现状。 */
     private static final String INFO_KEY = "GameCenter::info";
@@ -68,6 +74,8 @@ public class GameCenter {
             Log.info(loadInfoLine());
             return;
         }
+        // 每轮重置闸门节拍/守卫，避免上一轮的熔断残留
+        GATE.beginRound();
         infoSignIn = "";
         infoPointBallReceive = 0;
         infoPointBallTotal = 0;
@@ -106,12 +114,7 @@ public class GameCenter {
                 return doP2eDrawGold();
             }
         });
-        // 赚现金提现：按需求暂停，不自动提交
-        // allHandled &= step("p2eCashExchange", new Step() {
-        //     public boolean run() {
-        //         return doP2eCashExchange();
-        //     }
-        // });
+        // 零点兑换由独立定时器处理，普通任务不触发。
         if (allHandled) {
             Status.flagToday(FLAG_GAME_CENTER_DONE);
             Log.i("游戏中心🎮[全部处理完成]");
@@ -222,7 +225,7 @@ public class GameCenter {
     // ------------------------------------------------------------- 1. 游戏中心签到
 
     private static boolean doSignIn() {
-        JSONObject root = json(GameCenterRpcCall.querySignInBall());
+        JSONObject root = call(MemberActionBudget.CAT_GAME_SIGN, GameCenterRpcCall::querySignInBall);
         if (!ok(root)) {
             infoSignIn = "查询失败";
             Log.i("游戏中心🎮[签到查询失败]#" + messageOf(root));
@@ -245,7 +248,7 @@ public class GameCenter {
             Log.i("游戏中心🎮[今日已签到]");
             return true;
         }
-        JSONObject sign = json(GameCenterRpcCall.continueSignIn());
+        JSONObject sign = call(MemberActionBudget.CAT_GAME_SIGN, GameCenterRpcCall::continueSignIn);
         if (!ok(sign)) {
             infoSignIn = "签到失败";
             Log.i("游戏中心🎮[签到失败]#" + messageOf(sign));
@@ -305,7 +308,7 @@ public class GameCenter {
     // ------------------------------------------------------------- 3. 乐豆
 
     private static boolean doPointBall() {
-        JSONObject root = json(GameCenterRpcCall.queryPointBallList());
+        JSONObject root = call(MemberActionBudget.CAT_GAME_POINT_BALL, GameCenterRpcCall::queryPointBallList);
         if (!ok(root)) {
             Log.i("游戏中心🎮[查询待收乐豆失败]#" + messageOf(root));
             return false;
@@ -316,7 +319,7 @@ public class GameCenter {
             Log.i("游戏中心🎮[暂无可领取乐豆]");
             return true;
         }
-        JSONObject batch = json(GameCenterRpcCall.batchReceivePointBall());
+        JSONObject batch = call(MemberActionBudget.CAT_GAME_POINT_BALL, GameCenterRpcCall::batchReceivePointBall);
         if (!ok(batch)) {
             Log.i("游戏中心🎮[一键领取乐豆失败]#" + messageOf(batch));
             return false;
@@ -340,6 +343,7 @@ public class GameCenter {
      */
     public static void runP2eTasksWithToast() {
         try {
+            GATE.beginRound();
             doP2eTasks(true);
         } catch (Throwable t) {
             Log.printStackTrace(TAG, t);
@@ -369,11 +373,15 @@ public class GameCenter {
         int lastCompleted = -1;
         int lastTotal = -1;
         for (int round = 1; round <= MAX_ROUND; round++) {
+            if (GATE.isStopped() || !GATE.tryNextRound()) {
+                break;
+            }
             if (round > 1) {
                 TimeUtil.sleep(500 + (long) (Math.random() * 1500));
             }
-            JSONObject home = json(GameCenterRpcCall.queryP2eHomePage());
-            JSONObject taskPage = json(GameCenterRpcCall.queryP2eTaskList(sessionId));
+            JSONObject home = call(MemberActionBudget.CAT_GAME_P2E_POLL, GameCenterRpcCall::queryP2eHomePage);
+            JSONObject taskPage = call(MemberActionBudget.CAT_GAME_P2E_POLL,
+                    () -> GameCenterRpcCall.queryP2eTaskList(sessionId));
             boolean homeOk = ok(home);
             boolean taskOk = ok(taskPage);
             if (homeOk) {
@@ -432,6 +440,9 @@ public class GameCenter {
             int throttled = 0;
             StringBuilder roundActions = new StringBuilder();
             for (JSONObject task : tasks) {
+                if (GATE.isStopped()) {
+                    break;
+                }
                 String taskId = task.optString("taskId", "");
                 if (taskId.isEmpty()) {
                     continue;
@@ -449,7 +460,7 @@ public class GameCenter {
                     if (sent != null && round - sent < SEND_GAP) {
                         // 刚发过 send，服务端还没落账，先等两轮再领。
                         throttled++;
-                        TimeUtil.sleep(waitMs);
+                        GATE.sleep();
                         continue;
                     }
                     // 2026-11-19（gc19）：send 最多发 2 次。服务端若两轮都没推进，就不再重复打，
@@ -459,7 +470,11 @@ public class GameCenter {
                         if (complained.add("send2:" + taskId)) {
                             Log.i("游戏中心🎮赚现金任务[" + title + "]#已发送 2 次仍未确认，本轮跳过");
                         }
-                        TimeUtil.sleep(waitMs);
+                        GATE.sleep();
+                        continue;
+                    }
+                    if (!GATE.claim("p2eReceive", taskId)) {
+                        GATE.sleep();
                         continue;
                     }
                     if (receive(task)) {
@@ -467,7 +482,7 @@ public class GameCenter {
                         completed++;
                         roundActions.append("receive：").append(title).append("；");
                     }
-                    TimeUtil.sleep(waitMs);
+                    GATE.sleep();
                     continue;
                 }
                 String milestoneId = task.optString("taskMileStoneId", "");
@@ -479,7 +494,9 @@ public class GameCenter {
                 String taskToken = task.optString("taskToken", "");
                 GameCenterMiniGameReporter.Spec spec = GameCenterMiniGameReporter.specOf(task.optString("appId", ""));
                 if (spec != null && !taskToken.isEmpty() && !"LIGHT_TRAN_TASK".equals(taskType)) {
-                    if (!evenRound && vendorReported.add(taskId) && reportMiniGame(task, spec)) {
+                    if (!evenRound && vendorReported.add(taskId)
+                            && GATE.tryRequest("p2eVendor:" + taskId)
+                            && reportMiniGame(task, spec)) {
                         actedThisRound = true;
                         roundActions.append("厂商上报：").append(title).append("；");
                     }
@@ -493,6 +510,7 @@ public class GameCenter {
                         && !"LIGHT_TRAN_TASK".equals(taskType)
                         && MiniGameVendorReporter.supports(vendorAppId)) {
                     if (!evenRound && vendorReported.add(taskId)
+                            && GATE.tryRequest("p2eVendor:" + taskId)
                             && reportVendorMiniGame(task, vendorAppId, title)) {
                         actedThisRound = true;
                         roundActions.append("厂商上报(通用表)：").append(title).append("；");
@@ -507,7 +525,7 @@ public class GameCenter {
                     Integer sentLt = sentRound.get(taskId);
                     if (sentLt != null && round - sentLt < SEND_GAP) {
                         throttled++;
-                        TimeUtil.sleep(waitMs);
+                        GATE.sleep();
                         continue;
                     }
                     Integer ltTimes = sendCount.get(taskId);
@@ -515,7 +533,11 @@ public class GameCenter {
                         if (complained.add("lt2:" + taskId)) {
                             Log.i("游戏中心🎮赚现金任务[" + title + "]#浮球已提交 2 次仍未确认，本轮跳过");
                         }
-                        TimeUtil.sleep(waitMs);
+                        GATE.sleep();
+                        continue;
+                    }
+                    if (!GATE.tryRequest("p2eFloat:" + taskId, 2)) {
+                        GATE.sleep();
                         continue;
                     }
                     sentRound.put(taskId, round);
@@ -528,7 +550,7 @@ public class GameCenter {
                     } else {
                         Log.i("游戏中心🎮赚现金任务[" + title + "]#浮球链路失败，保留待办");
                     }
-                    TimeUtil.sleep(waitMs);
+                    GATE.sleep();
                     continue;
                 }
                 if (isAutoP2eTask(task) && !taskToken.isEmpty()) {
@@ -544,15 +566,20 @@ public class GameCenter {
                     }
                     if (needSignUp && notSigned) {
                         if (!evenRound) {
+                            if (!GATE.claim("p2eSignup", taskId)) {
+                                GATE.sleep();
+                                continue;
+                            }
                             // 2026-11-19（gc18）：报名必须走 platformTaskSignUp（手点抓到的就是它），
                             // 原来错用 v3.doTaskSignup —— 那是另一套任务体系的方法，
                             // 对本页的 P2E 平台任务只会回 success 而不改状态。
-                            JSONObject signResp = json(GameCenterRpcCall.p2ePlatformTaskSignUp(taskId, taskToken,
-                                    actionChannelOf(task), sourceOf(task)));
+                            JSONObject signResp = call(MemberActionBudget.CAT_GAME_P2E_ACT,
+                                    () -> GameCenterRpcCall.p2ePlatformTaskSignUp(taskId, taskToken,
+                                            actionChannelOf(task), sourceOf(task)));
                             if (!ok(signResp)) {
                                 Log.i("游戏中心🎮赚现金任务[" + title + "]#报名失败#" + messageOf(signResp)
                                         + "#原始=" + clip(String.valueOf(signResp)));
-                                TimeUtil.sleep(waitMs);
+                                GATE.sleep();
                                 continue;
                             }
                             Log.i("游戏中心🎮赚现金任务[" + title + "]#报名完成");
@@ -565,23 +592,28 @@ public class GameCenter {
                             // 只有「服务端状态真的推进」（completed/total 变化）或领取成功才计为进展；
                             // 厂商上报仅表示受理，记入 actedThisRound，不再直接计为进展。
                         }
-                        TimeUtil.sleep(waitMs);
+                        GATE.sleep();
                         continue;
                     }
                     if (signedAt != null && round - signedAt < SIGNUP_GAP) {
                         // 刚报名，给服务端留出确认时间。
                         throttled++;
-                        TimeUtil.sleep(waitMs);
+                        GATE.sleep();
                         continue;
                     }
                     Integer alreadySent = sentRound.get(taskId);
                     if (alreadySent != null && round - alreadySent < SEND_GAP) {
                         // send 已受理，等它落账（AG 里 send 后一轮就能领取）。
-                        TimeUtil.sleep(waitMs);
+                        GATE.sleep();
                         continue;
                     }
-                    JSONObject jo = json(GameCenterRpcCall.p2ePlatformTaskComplete(taskId, taskToken,
-                            actionChannelOf(task), sourceOf(task)));
+                    if (!GATE.tryRequest("p2eSend:" + taskId, 2)) {
+                        GATE.sleep();
+                        continue;
+                    }
+                    JSONObject jo = call(MemberActionBudget.CAT_GAME_P2E_ACT,
+                            () -> GameCenterRpcCall.p2ePlatformTaskComplete(taskId, taskToken,
+                                    actionChannelOf(task), sourceOf(task)));
                     sentRound.put(taskId, round);
                     Integer prevCount = sendCount.get(taskId);
                     sendCount.put(taskId, prevCount == null ? 1 : prevCount + 1);
@@ -593,7 +625,7 @@ public class GameCenter {
                     } else {
                         Log.i("游戏中心🎮赚现金任务[" + title + "]#完成失败#" + messageOf(jo));
                     }
-                    TimeUtil.sleep(waitMs);
+                    GATE.sleep();
                     continue;
                 }
                 if (complained.add(taskId)) {
@@ -706,9 +738,11 @@ public class GameCenter {
         String milestoneId = task.optString("taskMileStoneId", "");
         JSONObject jo;
         if (!milestoneId.isEmpty() && !"null".equals(milestoneId)) {
-            jo = json(GameCenterRpcCall.p2eMilestoneReceive(task, sourceOf(task), oriChInfoOf(task)));
+            jo = call(MemberActionBudget.CAT_GAME_P2E_ACT,
+                    () -> GameCenterRpcCall.p2eMilestoneReceive(task, sourceOf(task), oriChInfoOf(task)));
         } else {
-            jo = json(GameCenterRpcCall.p2eTaskReceive(task, actionChannelOf(task), sourceOf(task), oriChInfoOf(task)));
+            jo = call(MemberActionBudget.CAT_GAME_P2E_ACT,
+                    () -> GameCenterRpcCall.p2eTaskReceive(task, actionChannelOf(task), sourceOf(task), oriChInfoOf(task)));
         }
         if (ok(jo)) {
             int gold = task.optInt("goldCoinAmount", 0);
@@ -777,10 +811,17 @@ public class GameCenter {
         }
         String source = sourceOf(task);
         String oriChInfo = oriChInfoOf(task);
-        JSONObject consult = probeFloatingBallConsult(gameId, gameModuleId, source, trafficDriverId, appId);
+        // lambda 捕获需要 effectively final：重新赋值后的值先固化
+        final String fGameId = gameId;
+        final String fGameModuleId = gameModuleId;
+        final String fAppId = appId;
+        final String fSource = source;
+        final String fTrafficDriverId = trafficDriverId;
+        final String fOriChInfo = oriChInfo;
+        JSONObject consult = probeFloatingBallConsult(fGameId, fGameModuleId, fSource, fTrafficDriverId, fAppId);
         List<String> types = new ArrayList<>();
         int duration = seconds;
-        JSONObject consultData = consult.optJSONObject("data");
+        JSONObject consultData = consult == null ? null : consult.optJSONObject("data");
         if (consultData != null) {
             JSONArray typeList = consultData.optJSONArray("floatingBallTypeList");
             if (typeList != null) {
@@ -807,21 +848,27 @@ public class GameCenter {
         int reported = 0;
         boolean ackOk = true;
         while (reported < totalSeconds) {
+            if (GATE.isStopped()) {
+                ackOk = false;
+                break;
+            }
             int chunk = Math.min(reported == 0 ? 31 : 30, totalSeconds - reported);
-            JSONObject ack = json(GameCenterRpcCall.submitUserPlayDurationAction(appId, chunk, source));
-            if (ack != null && ack.has("errorCode")) {
+            JSONObject ack = call(MemberActionBudget.CAT_GAME_P2E_ACT,
+                    () -> GameCenterRpcCall.submitUserPlayDurationAction(fAppId, chunk, fSource));
+            if (ack == null || ack.has("errorCode")) {
                 ackOk = false;
                 Log.i("游戏中心🎮赚现金任务[" + title + "]#浏览时长上报失败#" + messageOf(ack));
                 break;
             }
             reported += chunk;
-            TimeUtil.sleep(600);
+            GATE.sleep();
         }
         if (!ackOk) {
             return false;
         }
-        JSONObject complete = json(GameCenterRpcCall.p2eFloatingBallComplete(gameId, gameModuleId, oriChInfo,
-                source, trafficDriverId, types));
+        JSONObject complete = call(MemberActionBudget.CAT_GAME_P2E_ACT,
+                () -> GameCenterRpcCall.p2eFloatingBallComplete(fGameId, fGameModuleId, fOriChInfo,
+                        fSource, fTrafficDriverId, types));
         if (!ok(complete)) {
             Log.i("游戏中心🎮赚现金任务[" + title + "]#浮球完成失败#" + messageOf(complete));
             return false;
@@ -849,20 +896,24 @@ public class GameCenter {
      */
     private static JSONObject probeFloatingBallConsult(String gameId, String gameModuleId, String source,
                                                        String trafficDriverId, String appId) {
-        JSONObject p2e = json(GameCenterRpcCall.p2eFloatingBallConsult(gameId, gameModuleId, source, trafficDriverId));
-        if (p2e.optBoolean("success", false)) {
+        JSONObject p2e = callSoft(MemberActionBudget.CAT_GAME_P2E_ACT,
+                () -> GameCenterRpcCall.p2eFloatingBallConsult(gameId, gameModuleId, source, trafficDriverId));
+        if (p2e != null && p2e.optBoolean("success", false)) {
             return p2e;
         }
-        JSONObject chan = json(GameCenterRpcCall.channelTaskFloatingBallConsult(gameId, gameModuleId, source, trafficDriverId));
-        if (chan.optBoolean("success", false)) {
+        JSONObject chan = callSoft(MemberActionBudget.CAT_GAME_P2E_ACT,
+                () -> GameCenterRpcCall.channelTaskFloatingBallConsult(gameId, gameModuleId, source, trafficDriverId));
+        if (chan != null && chan.optBoolean("success", false)) {
             return chan;
         }
-        JSONObject legacy = json(GameCenterRpcCall.floatingBallConsultLegacy(gameId, gameModuleId, source, trafficDriverId));
-        if (legacy.optBoolean("success", false)) {
+        JSONObject legacy = callSoft(MemberActionBudget.CAT_GAME_P2E_ACT,
+                () -> GameCenterRpcCall.floatingBallConsultLegacy(gameId, gameModuleId, source, trafficDriverId));
+        if (legacy != null && legacy.optBoolean("success", false)) {
             return legacy;
         }
-        String frontEnd = GameCenterRpcCall.floatingBallFrontEndConsultAnswer("", "", source, null);
-        return p2e;
+        callSoft(MemberActionBudget.CAT_GAME_P2E_ACT,
+                () -> GameCenterRpcCall.floatingBallFrontEndConsultAnswer("", "", source, null));
+        return p2e == null ? (chan == null ? legacy : chan) : p2e;
     }
 
     private static boolean isAutoP2eTask(JSONObject task) {
@@ -891,7 +942,7 @@ public class GameCenter {
     // ------------------------------------------------------------- 5. 赚现金签到
 
     private static boolean doP2eSignIn() {
-        JSONObject home = json(GameCenterRpcCall.queryP2eHomePage());
+        JSONObject home = call(MemberActionBudget.CAT_GAME_P2E_SIGN, GameCenterRpcCall::queryP2eHomePage);
         if (!ok(home)) {
             return p2eFailure("赚现金签到查询", home);
         }
@@ -922,7 +973,8 @@ public class GameCenter {
             Log.i("游戏中心🎮[赚现金签到配置缺失]#date=" + date + " index=" + index + " signSequenceId=" + sequenceId);
             return false;
         }
-        JSONObject sign = json(GameCenterRpcCall.p2eSignIn(date, index, sequenceId, GameCenterRpcCall.GAME_CENTER_SOURCE));
+        JSONObject sign = call(MemberActionBudget.CAT_GAME_P2E_SIGN,
+                () -> GameCenterRpcCall.p2eSignIn(date, index, sequenceId, GameCenterRpcCall.GAME_CENTER_SOURCE));
         if (!ok(sign)) {
             return p2eFailure("赚现金签到", sign);
         }
@@ -969,7 +1021,7 @@ public class GameCenter {
     // ------------------------------------------------------------- 6. 赚现金抽金币
 
     private static boolean doP2eDrawGold() {
-        JSONObject home = json(GameCenterRpcCall.queryP2eHomePage());
+        JSONObject home = call(MemberActionBudget.CAT_GAME_P2E_DRAW, GameCenterRpcCall::queryP2eHomePage);
         if (!ok(home)) {
             return p2eFailure("赚现金抽金币查询", home);
         }
@@ -997,11 +1049,16 @@ public class GameCenter {
             Log.i("游戏中心🎮[赚现金抽金币状态未识别]#status=" + status);
             return false;
         }
+        if (GATE.isStopped() || !GATE.consumeBudget(MemberActionBudget.CAT_GAME_P2E_DRAW) || !GATE.tryRequest("p2eDraw")) {
+            return false;
+        }
         JSONObject draw = json(GameCenterRpcCall.p2eDrawGold());
+        GATE.record(draw);
+        GATE.sleep();
         if (!ok(draw)) {
             return p2eFailure("赚现金抽金币", draw);
         }
-        JSONObject after = json(GameCenterRpcCall.queryP2eHomePage());
+        JSONObject after = call(MemberActionBudget.CAT_GAME_P2E_DRAW, GameCenterRpcCall::queryP2eHomePage);
         if (!ok(after)) {
             return p2eFailure("赚现金抽金币回查", after);
         }
@@ -1024,8 +1081,9 @@ public class GameCenter {
 
     // ------------------------------------------------------------- 7. 赚现金提现
 
-    private static boolean doP2eCashExchange() {
-        JSONObject home = json(GameCenterRpcCall.queryP2eHomePage());
+    public static synchronized boolean runMidnightCash(java.util.function.BooleanSupplier claim) {
+        GATE.beginRound();
+        JSONObject home = call(MemberActionBudget.CAT_GAME_CASH, GameCenterRpcCall::queryP2eHomePage);
         if (!ok(home)) {
             return p2eFailure("赚现金提现前状态查询", home);
         }
@@ -1037,7 +1095,7 @@ public class GameCenter {
             Log.i("游戏中心🎮[赚现金提现]#服务端业务受限，本轮不提交");
             return true;
         }
-        JSONObject page = json(GameCenterRpcCall.queryP2eGoldExchangePrizePage());
+        JSONObject page = call(MemberActionBudget.CAT_GAME_CASH, GameCenterRpcCall::queryP2eGoldExchangePrizePage);
         if (!ok(page)) {
             return p2eFailure("赚现金提现档位查询", page);
         }
@@ -1065,7 +1123,7 @@ public class GameCenter {
         long balance = asset == null ? -1 : parseLong(asset.optString("goldAmount", ""));
         JSONObject confirm = prize.optJSONObject("confirmPopup");
         long need = confirm == null ? -1 : parseLong(confirm.optString("consumeGold", ""));
-        if (balance < 0 || need < 0) {
+        if (balance < 0 || need <= 0) {
             Log.i("游戏中心🎮[赚现金提现]#服务端余额或门槛字段缺失");
             return false;
         }
@@ -1077,7 +1135,12 @@ public class GameCenter {
             Log.i("游戏中心🎮[赚现金提现]#服务端缺少动态提交参数");
             return false;
         }
-        JSONObject exchange = json(GameCenterRpcCall.doP2eGoldExchangePrize(prize));
+        if (!claim.getAsBoolean()) {
+            Log.i("游戏中心🎮[零点兑换]#账号、时段或记录状态变化，已取消");
+            return false;
+        }
+        JSONObject exchange = call(MemberActionBudget.CAT_GAME_CASH,
+                () -> GameCenterRpcCall.doP2eGoldExchangePrize(prize));
         JSONObject exchangeData = exchange == null ? null : exchange.optJSONObject("data");
         String exgStatus = exchangeData == null ? "" : upper(exchangeData.optString("exgStatus", ""));
         if (!ok(exchange) || !"SUCCESS".equals(exgStatus)) {
@@ -1089,7 +1152,7 @@ public class GameCenter {
         String tips = exchangeData.optString("arrivalTips", "");
         Log.i("游戏中心🎮[赚现金提现提交成功]#" + amount + "元" + (tips.isEmpty() ? "" : "#" + tips));
 
-        JSONObject rePage = json(GameCenterRpcCall.queryP2eGoldExchangePrizePage());
+        JSONObject rePage = call(MemberActionBudget.CAT_GAME_CASH, GameCenterRpcCall::queryP2eGoldExchangePrizePage);
         if (!ok(rePage)) {
             Log.i("游戏中心🎮[赚现金提现]#提交成功但回查失败");
             return false;
@@ -1301,8 +1364,15 @@ public class GameCenter {
                 }
                 exposedIds.put(exposedItem);
             }
-            if (exposedIds.length() > 0) {
-                GameCenterRpcCall.reportP2eExposedTasks(exposedIds);
+            if (exposedIds.length() > 0 && !GATE.isStopped()
+                    && GATE.consumeBudget(MemberActionBudget.CAT_GAME_EXPOSED)) {
+                try {
+                    GATE.recordText(GameCenterRpcCall.reportP2eExposedTasks(exposedIds));
+                } catch (Throwable t) {
+                    GATE.record(MemberResultPolicy.Outcome.RETRYABLE);
+                    Log.printStackTrace(TAG, t);
+                }
+                GATE.sleep();
             }
         }
         return dedupe(result);
@@ -1413,6 +1483,47 @@ public class GameCenter {
             info = task.optString("oriChInfo", "");
         }
         return info.isEmpty() || "null".equals(info) ? "ch_appcenter__chsub_9patch" : info;
+    }
+
+    /**
+     * 统一请求封装：先扣每日预算再发 RPC，响应分级登记节拍器/守卫，并按节拍等待。
+     * 熔断或预算超限时直接返回 null，调用方按「响应为空」处理。
+     */
+    private static JSONObject call(String category, java.util.function.Supplier<String> rpc) {
+        if (GATE.isStopped() || !GATE.tryRequest() || !GATE.consumeBudget(category)) {
+            return null;
+        }
+        String text;
+        try {
+            text = rpc.get();
+        } catch (Throwable t) {
+            GATE.record(MemberResultPolicy.Outcome.RETRYABLE);
+            Log.printStackTrace(TAG, t);
+            return null;
+        }
+        JSONObject jo = json(text);
+        GATE.record(jo);
+        GATE.sleep();
+        return jo;
+    }
+
+    /** 探路类请求（多族探测）：失败不计入连续失败熔断，仅成功时复位连续失败。 */
+    private static JSONObject callSoft(String category, java.util.function.Supplier<String> rpc) {
+        if (GATE.isStopped() || !GATE.consumeBudget(category)) {
+            return null;
+        }
+        try {
+            JSONObject jo = json(rpc.get());
+            if (jo != null) {
+                GATE.record(MemberResultPolicy.Outcome.SUCCESS);
+            }
+            GATE.sleep();
+            return jo;
+        } catch (Throwable t) {
+            Log.printStackTrace(TAG, t);
+            GATE.sleep();
+            return null;
+        }
     }
 
     private static JSONObject json(String text) {

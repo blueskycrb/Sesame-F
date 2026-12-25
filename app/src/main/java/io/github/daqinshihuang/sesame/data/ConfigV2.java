@@ -26,6 +26,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 import io.github.daqinshihuang.sesame.entity.KVNode;
+import io.github.daqinshihuang.sesame.ui.settings.WriteResultPolicy;
 
 @Data
 public class ConfigV2 {
@@ -132,6 +133,68 @@ public class ConfigV2 {
         return paths;
     }
 
+    /**
+     * 磁盘值与当前代码「必然不同」的字段元数据路径（数值上下限等）。
+     * <p>恢复别的版本配置后，磁盘里存的是旧版本的上限（如 maxLimit 200），
+     * 而当前代码把上限写死成 219 且不可反序列化覆盖。这类差异不属于用户数据丢失，
+     * 若按普通差异处理，每次加载都会判定「不一致」并跳回写，配置永远归一不了。
+     */
+    @JsonIgnore
+    private static Set<String> collectCodeOwnedDiffPaths(String json) {
+        Set<String> paths = new LinkedHashSet<>();
+        try {
+            JsonNode root = JsonUtil.copyMapper().readTree(json);
+            JsonNode map = root == null ? null : root.get("modelFieldsMap");
+            if (map == null || !map.isObject()) {
+                return paths;
+            }
+            java.util.Iterator<Map.Entry<String, JsonNode>> groups = map.fields();
+            while (groups.hasNext()) {
+                Map.Entry<String, JsonNode> group = groups.next();
+                ModelFields fields = INSTANCE.modelFieldsMap.get(group.getKey());
+                if (fields == null || !group.getValue().isObject()) {
+                    continue;
+                }
+                for (Map.Entry<String, JsonNode> fieldNode : iterable(group.getValue())) {
+                    ModelField<?> field = fields.get(fieldNode.getKey());
+                    if (!(field instanceof io.github.daqinshihuang.sesame.data.modelFieldExt.IntegerModelField)
+                            || !fieldNode.getValue().isObject()) {
+                        continue;
+                    }
+                    io.github.daqinshihuang.sesame.data.modelFieldExt.IntegerModelField numberField =
+                            (io.github.daqinshihuang.sesame.data.modelFieldExt.IntegerModelField) field;
+                    String base = "modelFieldsMap." + group.getKey() + "." + fieldNode.getKey();
+                    addIfDifferent(paths, base + ".maxLimit",
+                            fieldNode.getValue().get("maxLimit"), numberField.getMaxLimit());
+                    addIfDifferent(paths, base + ".minLimit",
+                            fieldNode.getValue().get("minLimit"), numberField.getMinLimit());
+                }
+            }
+        } catch (Throwable t) {
+            Log.printStackTrace(TAG, t);
+        }
+        return paths;
+    }
+
+    private static List<Map.Entry<String, JsonNode>> iterable(JsonNode node) {
+        List<Map.Entry<String, JsonNode>> list = new ArrayList<>();
+        java.util.Iterator<Map.Entry<String, JsonNode>> it = node.fields();
+        while (it.hasNext()) {
+            list.add(it.next());
+        }
+        return list;
+    }
+
+    private static void addIfDifferent(Set<String> paths, String path, JsonNode diskValue, Integer codeValue) {
+        if (diskValue == null || diskValue.isNull()) {
+            return;
+        }
+        String disk = diskValue.asText();
+        if (codeValue == null ? !"null".equals(disk) : !String.valueOf(codeValue).equals(disk)) {
+            paths.add(path);
+        }
+    }
+
     public Boolean hasModelFields(String modelCode) {
         return modelFieldsMap.containsKey(modelCode);
     }
@@ -187,6 +250,10 @@ public class ConfigV2 {
     }*/
 
     public static synchronized Boolean isModify(String userId) {
+        if (isGlobalPage(userId) || (!StringUtil.isEmpty(userId) && AppConfig.isGlobalConfigMode(userId))) {
+            // 全局页/全局模式账号走字段增量保存，直接把改动写进目标文件
+            return true;
+        }
         String json = null;
         File configV2File;
         if (StringUtil.isEmpty(userId)) {
@@ -209,7 +276,32 @@ public class ConfigV2 {
         return !collectChangedFields().isEmpty();
     }
 
+    public static final String GLOBAL_USER_ID = "global";
+
+    /** 是否全局配置页：该页只编辑全局覆盖层，不编辑任何账号配置 */
+    public static boolean isGlobalPage(String userId) {
+        return GLOBAL_USER_ID.equals(userId);
+    }
+
+    /** 当前已加载配置对应的账号（未加载时为 null），供卸载判断与清理逻辑使用 */
+    public static synchronized String getCurrentUserId() {
+        return currentUserId;
+    }
+
     public static synchronized Boolean save(String userId, Boolean force) {
+        // 全局页只写全局覆盖层，全局模式账号只写本账号增量：
+        // 两个文件互不整份覆盖，加载时「账号为底 + 全局覆盖」才不会被反向写脏
+        if (isGlobalPage(userId) || (!StringUtil.isEmpty(userId) && AppConfig.isGlobalConfigMode(userId))) {
+            if (currentUserId != null && !currentUserId.equals(userId)) {
+                Map<String, Object> pending = collectChangedFields();
+                load(userId);
+                applyChangedFields(pending);
+            } else if (currentUserId == null && !INSTANCE.init) {
+                load(userId);
+            }
+            return savePartial(isGlobalPage(userId) ? FileUtil.getGlobalConfigV2File()
+                    : FileUtil.getConfigV2File(userId), userId);
+        }
         /*
          * 要保存的账号与内存里当前加载的账号不是同一个时，先把目标账号的配置读进来：
          * 否则会把 A 账号的字段值写进 B 账号的 config_v2.json（账号配置互串）。
@@ -269,8 +361,21 @@ public class ConfigV2 {
         String userName = "";
         File configV2File = null;
         Boolean inheritModuleEnabled = null;
+        // 模型可能被复用（不再每次销毁重建）：先把字段值全部归零，
+        // 磁盘上缺省的键才不会继承上一次加载（可能是别的账号）留下的值
         try {
-            if (StringUtil.isEmpty(userId)) {
+            Model.resetAllFieldValues();
+        } catch (Throwable e) {
+            Log.printStackTrace(e);
+        }
+        // 全局配置页以「默认」为底再叠全局覆盖；全局模式账号以本账号配置为底再叠全局覆盖
+        boolean globalOverlay = isGlobalPage(userId)
+                || (!StringUtil.isEmpty(userId) && AppConfig.isGlobalConfigMode(userId));
+        try {
+            if (isGlobalPage(userId)) {
+                configV2File = FileUtil.getDefaultConfigV2File();
+                userName = "全局配置";
+            } else if (StringUtil.isEmpty(userId)) {
                 configV2File = FileUtil.getDefaultConfigV2File();
                 userName = "默认";
             } else {
@@ -295,16 +400,31 @@ public class ConfigV2 {
                 String json = FileUtil.readFromFile(configV2File);
                 JsonUtil.copyMapper().readerForUpdating(INSTANCE).readValue(migrateModelConfigJson(json));
                 String formatted = INSTANCE.toSaveStr();
-                if (formatted != null && !formatted.equals(json)) {
-                    // 回写允许改格式、也允许清掉代码里已删除的废弃键；其余数据差异一律保留磁盘原文
-                    Set<String> knownPaths = INSTANCE.collectKnownFieldPaths();
-                    if (!JsonUtil.isRewriteLossless(json, formatted, knownPaths)) {
+                // 全局页/全局模式账号：内存里是叠加了覆盖层的结果，不能回写进底层文件（会把覆盖项固化）
+                // 仅缩进/键顺序不同时不回写、不备份：界面与宿主序列化格式不同，
+                // 否则每次加载都会反复打印“格式化配置”，但用户数据其实完全没有变化。
+                if (!globalOverlay && formatted != null && !formatted.equals(json)
+                        && !JsonUtil.isSameData(json, formatted)) {
+                    // 只允许改格式，不允许任何键消失：
+                    // 旧逻辑把「当前进程不认识的键」当成废弃键清掉再回写磁盘，
+                    // 结果是把新版才有的开关（如助农刮刮卡、游戏中心兑换10元、读书听书）
+                    // 直接从配置里删除，用户开过一段时间后又被复位成关闭。
+                    // 字段上下限等元数据由代码决定，恢复别版本配置后天然不同，不能据此永久拒绝回写
+                    Set<String> knownPaths = null;
+                    Set<String> codeOwnedPaths = collectCodeOwnedDiffPaths(json);
+                    if (!JsonUtil.isRewriteLossless(json, formatted, knownPaths, codeOwnedPaths)) {
                         Log.record("配置加载结果与磁盘数据不一致，已跳过格式化回写以免覆盖丢失: " + userName
-                                + "（" + JsonUtil.describeRewriteDiff(json, formatted, knownPaths) + "）");
+                                + "（" + JsonUtil.describeRewriteDiff(json, formatted, knownPaths, codeOwnedPaths) + "）");
+                        List<String> keptKeys = JsonUtil.removedKeys(json, formatted);
+                        if (!keptKeys.isEmpty()) {
+                            Log.record("以下键当前代码未识别，已原样保留不清理: " + userName + " " + keptKeys);
+                        }
                     } else {
                         Log.i(TAG, "格式化配置: " + userName);
                         FileUtil.backupConfigV2WithRolling(userId);
-                        FileUtil.write2File(formatted, configV2File);
+                        if (!WriteResultPolicy.isSaved(FileUtil.write2File(formatted, configV2File))) {
+                            Log.err(TAG, WriteResultPolicy.failedText("格式化配置"));
+                        }
                         List<String> removedKeys = JsonUtil.removedKeys(json, formatted);
                         if (!removedKeys.isEmpty()) {
                             Log.record("清理配置里的废弃键: " + userName + " " + removedKeys);
@@ -318,16 +438,26 @@ public class ConfigV2 {
                     String migratedJson = migrateModelConfigJson(json);
                     JsonUtil.copyMapper().readerForUpdating(INSTANCE).readValue(migratedJson);
                     Log.i(TAG, "复制新配置: " + userName);
-                    FileUtil.write2File(migratedJson, configV2File);
+                    if (!WriteResultPolicy.isSaved(FileUtil.write2File(migratedJson, configV2File))) {
+                        Log.err(TAG, WriteResultPolicy.failedText("复制新配置"));
+                    }
                 } else {
                     INSTANCE.setModelFieldsMap(null);
                     unload();
                     Log.i(TAG, "初始新配置: " + userName);
-                    FileUtil.write2File(INSTANCE.toSaveStr(), configV2File);
+                    if (!WriteResultPolicy.isSaved(FileUtil.write2File(INSTANCE.toSaveStr(), configV2File))) {
+                        Log.err(TAG, WriteResultPolicy.failedText("初始新配置"));
+                    }
                 }
             }
         } catch (Throwable t) {
             Log.printStackTrace(TAG, t);
+            if (isGlobalPage(userId)) {
+                // 全局页解析失败只影响覆盖层：绝不能回写「默认」文件，否则会清掉默认配置
+                Log.record("全局配置解析失败，本次不应用覆盖层");
+                INSTANCE.setModelFieldsMap(null);
+                unload();
+            } else {
             // 覆盖写盘前留一份原文件，避免解析失败后用户配置彻底找不回
             preserveBrokenConfig(configV2File);
             // 解析失败先用滚动备份兜底恢复，恢复不了才重置为默认（原来直接重置，整份配置就没了）
@@ -341,22 +471,30 @@ public class ConfigV2 {
                 INSTANCE.setModelFieldsMap(null);
                 unload();
                 if (configV2File != null) {
-                    FileUtil.write2File(INSTANCE.toSaveStr(), configV2File);
+                    if (!WriteResultPolicy.isSaved(FileUtil.write2File(INSTANCE.toSaveStr(), configV2File))) {
+                        Log.err(TAG, WriteResultPolicy.failedText("重置配置"));
+                    }
                 }
             } else {
                 // 备份已恢复出用户配置，总开关以备份为准，不要用其它账号的意图覆盖它
                 inheritModuleEnabled = null;
             }
+            }
+        }
+        if (globalOverlay) {
+            applyGlobalOverlay();
         }
         clampAllFields();
         INSTANCE.setInit(true);
         captureBaseline();
-        if (Boolean.TRUE.equals(inheritModuleEnabled) && configV2File != null) {
+        if (Boolean.TRUE.equals(inheritModuleEnabled) && configV2File != null && !isGlobalPage(userId)) {
             BaseModel baseModel = Model.getModel(BaseModel.class);
             if (baseModel != null && !Boolean.TRUE.equals(baseModel.getEnableField().getValue())) {
                 baseModel.getEnableField().setValue(true);
                 String json = INSTANCE.toSaveStr();
-                FileUtil.write2File(json, configV2File);
+                if (!WriteResultPolicy.isSaved(FileUtil.write2File(json, configV2File))) {
+                    Log.err(TAG, WriteResultPolicy.failedText("沿用模块总开关"));
+                }
                 captureBaseline();
                 Log.record("新配置沿用模块总开关: 已启用 " + userName);
             }
@@ -366,9 +504,213 @@ public class ConfigV2 {
         return INSTANCE;
     }
 
+    /**
+     * 导出前去掉「任务黑名单」字段。
+     * <p>黑名单记的是「哪些任务不做」，跨账号使用时通常不该跟着走：新账号会沿用旧账号的
+     * 跳过名单，把任务静默滤掉，表现就像「导入后什么都不做」。开关与参数仍然照常导出。
+     */
+    public static String withoutTaskBlackList(String json) {
+        try {
+            JsonNode root = JsonUtil.copyMapper().readTree(json);
+            if (!(root instanceof ObjectNode)) {
+                return json;
+            }
+            JsonNode map = root.get("modelFieldsMap");
+            if (!(map instanceof ObjectNode)) {
+                return json;
+            }
+            Set<String> codes = taskBlackListFieldCodes();
+            if (codes.isEmpty()) {
+                return json;
+            }
+            java.util.Iterator<java.util.Map.Entry<String, JsonNode>> models = map.fields();
+            while (models.hasNext()) {
+                JsonNode modelFields = models.next().getValue();
+                if (modelFields instanceof ObjectNode) {
+                    ((ObjectNode) modelFields).remove(codes);
+                }
+            }
+            return root.toString();
+        } catch (Throwable t) {
+            // 过滤失败时宁可整份导出，也不要让用户拿到半份配置
+            Log.printStackTrace(TAG + " withoutTaskBlackList", t);
+            return json;
+        }
+    }
+
+    /** 任务黑名单字段：名称里带「黑名单」的选项字段（如「会员任务 | 黑名单列表」） */
+    private static Set<String> taskBlackListFieldCodes() {
+        Set<String> codes = new java.util.HashSet<>();
+        try {
+            for (Model model : Model.getModelList()) {
+                if (model == null) {
+                    continue;
+                }
+                for (ModelField<?> field : model.getFields().values()) {
+                    String name = field == null ? null : field.getName();
+                    if (name != null && name.contains("黑名单")) {
+                        codes.add(field.getCode());
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            Log.printStackTrace(TAG + " taskBlackListFieldCodes", t);
+        }
+        return codes;
+    }
+
+    /**
+     * 只把本进程改过的字段合并进目标文件（账号增量或全局覆盖层）。
+     * <p>目标文件里已有的其它字段保持不变，不会把整份合并后的快照写进去。
+     */
+    private static boolean savePartial(File target, String userId) {
+        try {
+            Map<String, Object> changed = collectChangedFields();
+            if (changed.isEmpty()) {
+                return true;
+            }
+            ObjectNode root;
+            String old = target != null && target.exists() ? FileUtil.readFromFile(target) : null;
+            if (StringUtil.isEmpty(old)) {
+                root = JsonUtil.copyMapper().createObjectNode();
+            } else {
+                JsonNode parsed = JsonUtil.copyMapper().readTree(old);
+                root = parsed instanceof ObjectNode ? (ObjectNode) parsed
+                        : JsonUtil.copyMapper().createObjectNode();
+            }
+            ObjectNode map = root.get("modelFieldsMap") instanceof ObjectNode
+                    ? (ObjectNode) root.get("modelFieldsMap") : root.putObject("modelFieldsMap");
+            for (Map.Entry<String, Object> entry : changed.entrySet()) {
+                int separator = entry.getKey().indexOf('|');
+                if (separator <= 0) {
+                    continue;
+                }
+                String modelCode = entry.getKey().substring(0, separator);
+                String fieldCode = entry.getKey().substring(separator + 1);
+                ObjectNode model = map.get(modelCode) instanceof ObjectNode
+                        ? (ObjectNode) map.get(modelCode) : map.putObject(modelCode);
+                ObjectNode field = model.putObject(fieldCode);
+                field.set("value", JsonUtil.copyMapper().valueToTree(entry.getValue()));
+            }
+            if (!FileUtil.write2File(root.toString(), target)) {
+                return false;
+            }
+            lastSyncedText = target.exists() ? FileUtil.readFromFile(target) : null;
+            captureBaseline();
+            Log.record("保存配置增量: " + (isGlobalPage(userId) ? "全局配置" : userId)
+                    + "（" + changed.size() + " 项）");
+            return true;
+        } catch (Throwable t) {
+            Log.printStackTrace(TAG, t);
+            return false;
+        }
+    }
+
+    static String migrateAiProtocol(String json) {
+        if (json == null || !json.contains("customAIUrl") || !json.contains("/responses")) return json;
+        try {
+            JsonNode root = JsonUtil.readTree(json);
+            JsonNode ai = root.path("modelFieldsMap").path("AnswerAI");
+            if (ai instanceof ObjectNode && !ai.has("customAIProtocol")) {
+                String url = ai.path("customAIUrl").path("value").asText("").trim().split("[?#]", 2)[0];
+                if (url.replaceFirst("/+$", "").endsWith("/responses")) {
+                    ((ObjectNode) ai).putObject("customAIProtocol").put("value", 1);
+                    return root.toString();
+                }
+            }
+        } catch (RuntimeException ignored) {
+            // 保留原文，由常规加载流程处理损坏的配置。
+        }
+        return json;
+    }
+
+    /** 把全局覆盖层应用到当前内存配置：只覆盖文件里出现的字段，其余保留账号自己的值。 */
+    private static void applyGlobalOverlay() {
+        try {
+            File file = FileUtil.getGlobalConfigV2File();
+            if (file == null || !file.exists()) {
+                return;
+            }
+            String text = migrateAiProtocol(FileUtil.readFromFile(file));
+            if (StringUtil.isEmpty(text)) {
+                return;
+            }
+            int applied = INSTANCE.applyOverlayValues(text);
+            Log.record("已应用全局配置覆盖层（" + applied + " 项）");
+        } catch (Throwable t) {
+            Log.printStackTrace(TAG, t);
+        }
+    }
+
+    // 不能将增量文件反序列化为 ConfigV2。其 setter 会复用注册表中的字段，
+    // 并把增量中缺失的分组和字段全部重置，覆盖刚加载的账号配置。
+    int applyOverlayValues(String text) {
+        JsonNode groups = JsonUtil.readTree(text).path("modelFieldsMap");
+        if (!groups.isObject()) return 0;
+        int applied = 0;
+        for (java.util.Iterator<Map.Entry<String, JsonNode>> models = groups.fields(); models.hasNext();) {
+            Map.Entry<String, JsonNode> model = models.next();
+            ModelFields targets = modelFieldsMap.get(model.getKey());
+            if (targets == null || !model.getValue().isObject()) continue;
+            java.util.Iterator<Map.Entry<String, JsonNode>> fields = model.getValue().fields();
+            while (fields.hasNext()) {
+                Map.Entry<String, JsonNode> entry = fields.next();
+                ModelField<?> target = targets.get(entry.getKey());
+                JsonNode value = entry.getValue().get("value");
+                if (target == null || value == null || value.isNull()) continue;
+                target.setObjectValue(JsonUtil.parseObject(value, Object.class));
+                applied++;
+            }
+        }
+        return applied;
+    }
+
     static String migrateModelConfigJson(String json) {
-        return migrateYouthPrivilegeDedupJson(
-                migrateGoldenBeansMergeJson(migrateYouthPrivilegeSplitJson(migrateParcelJourneyJson(json))));
+        json = migrateAiProtocol(json);
+        return migrateBookReadMergeJson(migrateYouthPrivilegeDedupJson(
+                migrateGoldenBeansMergeJson(migrateYouthPrivilegeSplitJson(migrateParcelJourneyJson(json)))));
+    }
+
+    /**
+     * 无纸阅读从森林大组并入「读书听书」小节：搬走原 readForest 值；
+     * 原功能已开启时同时打开新小节总开关，避免升级后静默停用。
+     */
+    private static String migrateBookReadMergeJson(String json) {
+        try {
+            com.fasterxml.jackson.databind.ObjectMapper mapper = JsonUtil.copyMapper();
+            JsonNode parsed = mapper.readTree(json);
+            if (!(parsed instanceof ObjectNode)) {
+                return json;
+            }
+            JsonNode groupsNode = parsed.get("modelFieldsMap");
+            if (!(groupsNode instanceof ObjectNode)) {
+                return json;
+            }
+            ObjectNode groups = (ObjectNode) groupsNode;
+            JsonNode forestNode = groups.get("AntForestV2");
+            if (!(forestNode instanceof ObjectNode)) {
+                return json;
+            }
+            ObjectNode forest = (ObjectNode) forestNode;
+            JsonNode legacyRead = forest.remove("readForest");
+            if (legacyRead == null) {
+                return json;
+            }
+            ObjectNode bookRead = groups.get("AntBookRead") instanceof ObjectNode
+                    ? (ObjectNode) groups.get("AntBookRead") : groups.putObject("AntBookRead");
+            // 已有新字段说明迁移过或用户后来手动调整过，新配置优先，旧键只清理
+            if (!bookRead.has("readForest")) {
+                bookRead.set("readForest", legacyRead);
+                if (legacyRead.path("value").asBoolean(false)) {
+                    ObjectNode enable = bookRead.get("enable") instanceof ObjectNode
+                            ? (ObjectNode) bookRead.get("enable") : bookRead.putObject("enable");
+                    enable.put("value", true);
+                }
+            }
+            return mapper.writeValueAsString(parsed);
+        } catch (Exception ignored) {
+            return json;
+        }
     }
 
     /**
@@ -752,6 +1094,11 @@ public class ConfigV2 {
         }
     }
 
+    /** 用最近一份滚动备份覆盖指定账号（空串为「默认」）的配置，供界面上的恢复入口使用 */
+    public static synchronized boolean restoreLatestBackup(String userId) {
+        return restoreFromBackup(ConfigPreload.getConfigFile(userId), userId);
+    }
+
     /**
      * 主配置文件解析失败时用最近一份滚动备份恢复；恢复失败返回 false，由调用方重置为默认。
      * 备份里存的就是完整的 config_v2 内容，所以恢复后可以直接写回主配置文件。
@@ -772,7 +1119,9 @@ public class ConfigV2 {
             unload();
             JsonUtil.copyMapper().readerForUpdating(INSTANCE).readValue(migrateModelConfigJson(json));
             if (configV2File != null) {
-                FileUtil.write2File(INSTANCE.toSaveStr(), configV2File);
+                if (!WriteResultPolicy.isSaved(FileUtil.write2File(INSTANCE.toSaveStr(), configV2File))) {
+                    Log.err(TAG, WriteResultPolicy.failedText("备份恢复配置"));
+                }
             }
             Log.record("配置解析失败，已从备份恢复: " + backupFile.getName());
             return true;

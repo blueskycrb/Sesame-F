@@ -26,10 +26,11 @@ import io.github.daqinshihuang.sesame.util.compat.XC_MethodHook;
 import io.github.daqinshihuang.sesame.util.compat.XposedBridge;
 
 import io.github.daqinshihuang.sesame.util.XHelpers;
-import io.github.daqinshihuang.sesame.dingtalk.DdHostEntry;
 import io.github.daqinshihuang.sesame.util.compat.XC_LoadPackage;
 
 import java.lang.ref.WeakReference;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.Objects;
 
 import java.text.SimpleDateFormat;
@@ -48,8 +49,15 @@ import java.util.concurrent.atomic.AtomicInteger;
 import io.github.daqinshihuang.sesame.util.compat.XC_MethodReplacement;
 import io.github.daqinshihuang.sesame.BuildConfig;
 import io.github.daqinshihuang.sesame.data.AccountSwitchConfig;
+import io.github.daqinshihuang.sesame.ui.settings.BlacklistResetPolicy;
+import io.github.daqinshihuang.sesame.ui.settings.WriteResultPolicy;
+import io.github.daqinshihuang.sesame.ui.settings.ConfigSaveResultPolicy;
+import io.github.daqinshihuang.sesame.ui.settings.CapturePolicy;
 import io.github.daqinshihuang.sesame.data.ConfigV2;
 import io.github.daqinshihuang.sesame.data.Model;
+import io.github.daqinshihuang.sesame.model.task.antMember.AntMember;
+import io.github.daqinshihuang.sesame.model.task.antMember.GameCenter;
+import io.github.daqinshihuang.sesame.model.task.antMember.MidnightWindow;
 import io.github.daqinshihuang.sesame.data.ModelGroup;
 import io.github.daqinshihuang.sesame.data.RunType;
 import io.github.daqinshihuang.sesame.data.TokenConfig;
@@ -74,13 +82,16 @@ import io.github.daqinshihuang.sesame.rpc.bridge.RpcBridge;
 import io.github.daqinshihuang.sesame.rpc.bridge.RpcVersion;
 import io.github.daqinshihuang.sesame.rpc.intervallimit.RpcIntervalLimit;
 import io.github.daqinshihuang.sesame.util.ClassUtil;
+import io.github.daqinshihuang.sesame.util.CredentialCapture;
+import io.github.daqinshihuang.sesame.util.DevicePerf;
 import io.github.daqinshihuang.sesame.util.FileUtil;
 import io.github.daqinshihuang.sesame.util.FeatureFlagStore;
-import io.github.daqinshihuang.sesame.util.KeepAliveHelper;
+import io.github.daqinshihuang.sesame.util.HostCrashReporter;
 import io.github.daqinshihuang.sesame.util.Log;
 import io.github.daqinshihuang.sesame.util.NetworkUtil;
 import io.github.daqinshihuang.sesame.util.NotificationUtil;
 import io.github.daqinshihuang.sesame.util.PermissionUtil;
+import io.github.daqinshihuang.sesame.util.RunGeneration;
 import io.github.daqinshihuang.sesame.util.Statistics;
 import io.github.daqinshihuang.sesame.util.Status;
 import io.github.daqinshihuang.sesame.util.StringUtil;
@@ -127,8 +138,8 @@ public class ApplicationHook {
     private static volatile boolean runtimeFrameworkRoot;
     private static volatile String runtimeModuleApkPath;
 
-    private static final Map<Object, Object[]> rpcHookMap = new ConcurrentHashMap<>();
-
+    // 回调对象可能是 JDK Proxy，用 IdentityHashMap 避免 put/get 触发其 hashCode()
+    private static final Map<Object, Object[]> rpcHookMap = Collections.synchronizedMap(new IdentityHashMap<>());
     private static final Map<String, PendingIntent> wakenAtTimeAlarmMap = new ConcurrentHashMap<>();
 
     @Getter
@@ -142,9 +153,10 @@ public class ApplicationHook {
 
     // 新增：全局静态变量，存储当前进程名
     public static volatile String processName; // 供其他方法（如 startIfNeeded）调用
-
+    /** 本地 HTTP 实际监听端口（0=未启动）：8080 被占用时会换备用端口，配对回包要把它带给模块 App */
+    public static volatile int httpPort;
     /** 模块 App 自己的包名：须与 app/build.gradle 的 applicationId 一致，用于校验广播发送方 */
-    private static final String MODULE_PACKAGE_NAME = "io.github.daqinshihuang.sesame";
+    private static final String MODULE_PACKAGE_NAME = BuildConfig.APPLICATION_ID;
     /** 宿主包名：配对回包与状态回包必须定向到它，否则第三方也能收到 */
     private static final String HOST_PACKAGE_NAME = "com.eg.android.AlipayGphone";
     /** adb shell 的 uid：`adb shell am broadcast` 以它发送，放行以便命令行调试 */
@@ -170,7 +182,8 @@ public class ApplicationHook {
      */
     private static final java.util.Set<String> CONTROL_OPS = new java.util.HashSet<>(java.util.Arrays.asList(
             "restart", "reloadConfig", "execute", "manualTask", "status", "openProfile", "forestQuery", "walkPath",
-            "syncAccounts", "refreshNotice", "switchExecute", "refreshCooperateList", "deleteFriend"));
+            "syncAccounts", "refreshNotice", "switchExecute", "refreshCooperateList", "deleteFriend", "pushConfig",
+            "forestThrottle", "memberExchange"));
     /** 森林查询允许的 method，与扩展页按钮一一对应 */
     private static final java.util.Set<String> FOREST_QUERY_METHODS = new java.util.HashSet<>(java.util.Arrays.asList(
             "getWateredItems", "getWateringItems", "getTreeItems", "getNewTreeItems",
@@ -184,6 +197,8 @@ public class ApplicationHook {
      */
     private static final long CONTROL_MIN_INTERVAL_STATUS = 2_000L;
     private static final long CONTROL_MIN_INTERVAL_RESTART = 10_000L;
+    /** 自动推送与手动导入可能相邻，配置包不能使用普通 restart 的 10 秒窗口 */
+    private static final long CONTROL_MIN_INTERVAL_PUSH_CONFIG = 1_000L;
     private static final long CONTROL_MIN_INTERVAL_EXECUTE = 60_000L;
     /** 跳转兜底是 App 侧 1.5s 后补发，窗口必须比它短，否则连点不同好友时兜底会被吞掉 */
     private static final long CONTROL_MIN_INTERVAL_OPEN_PROFILE = 1_000L;
@@ -200,8 +215,14 @@ public class ApplicationHook {
      * 落在 restart 的 10 秒窗口里就会被吞掉。
      */
     private static final long CONTROL_MIN_INTERVAL_REFRESH_NOTICE = 1_000L;
+    /** 结束风控：连续调档位是正常操作，沿用短窗口，避免第二次调整被默认 10 秒窗口吞掉 */
+    private static final long CONTROL_MIN_INTERVAL_FOREST_THROTTLE = 1_000L;
     private static final java.util.Map<String, java.util.concurrent.atomic.AtomicLong> lastControlAt =
             new java.util.concurrent.ConcurrentHashMap<>();
+    /** 令牌未恢复前，探活可能持续失败；总记录每分钟只留一条，详细排障仍看抓包日志。 */
+    private static final long CONTROL_TOKEN_FAILURE_LOG_INTERVAL = 60_000L;
+    private static final java.util.concurrent.atomic.AtomicLong lastControlTokenFailureLogAt =
+            new java.util.concurrent.atomic.AtomicLong(0);
     /** 配对请求的频控：第三方刷这条 action 只会让我们多发定向广播 */
     private static final long PAIR_MIN_INTERVAL = 60_000L;
     private static final java.util.concurrent.atomic.AtomicLong lastPairAt =
@@ -218,6 +239,12 @@ public class ApplicationHook {
 
     @Getter
     private static volatile AlipayVersion alipayVersion = new AlipayVersion("");
+
+    /** 当前宿主版本号字符串；未注入时返回空串（厂商上报拼 User-Agent 用） */
+    public static String getAlipayVersionString() {
+        AlipayVersion ver = alipayVersion;
+        return ver == null ? "" : ver.getVersionString();
+    }
 
     @Getter
     private static volatile boolean hooked = false;
@@ -253,7 +280,7 @@ public class ApplicationHook {
 
                 @Override
                 public boolean isReadyForSwitch() {
-                    return init && !offline && service != null && resolveLoggedUid() != null;
+                    return init && !offline && service != null && rpcBridge != null && resolveLoggedUid() != null;
                 }
 
                 @Override
@@ -284,7 +311,9 @@ public class ApplicationHook {
                     ModelTask.stopAllTask();
                     // 任务停止后把当前账号的内存配置落盘，保证切完号后 UI 从磁盘读到的是最新配置
                     try {
-                        ConfigV2.save(UserIdMap.getCurrentUid(), false);
+                        if (!ConfigSaveResultPolicy.isSaved(ConfigV2.save(UserIdMap.getCurrentUid(), false))) {
+                            Log.record(ConfigSaveResultPolicy.switchSaveFailedText());
+                        }
                     } catch (Throwable t) {
                         Log.printStackTrace(TAG + "#切号前保存配置失败", t);
                     }
@@ -320,7 +349,7 @@ public class ApplicationHook {
         return StringUtil.isEmpty(uid) ? getUserId() : uid;
     }
 
-    private static RpcBridge rpcBridge;
+    private static volatile RpcBridge rpcBridge;
 
     @Getter
     private static RpcVersion rpcVersion;
@@ -453,22 +482,67 @@ public class ApplicationHook {
         return fallback;
     }
 
+    /** 宿主进程未捕获异常记录器是否已安装（每个进程各装一次） */
+    private static volatile boolean hostCrashRecorderInstalled;
+
+    /**
+     * 诊断用：把支付宝进程里未捕获的异常写进模块错误日志。
+     * <p>模块自己的 UncaughtExceptionHandler 只装在模块进程，宿主闪退时拿不到任何堆栈；
+     * 这里接管后先落盘再交还原处理器，保持宿主原本的退出行为不变。
+     */
+    private static void installHostCrashRecorder() {
+        if (hostCrashRecorderInstalled) {
+            return;
+        }
+        hostCrashRecorderInstalled = true;
+        // 统一收敛：崩溃留证（带环境指纹）+ 主线程阻塞/低内存探针 + 启动计数，
+        // 各子项互不影响，安装失败也不会阻断宿主启动
+        try {
+            StartupSafety.install(null);
+        } catch (Throwable t) {
+            Log.err(TAG, "安装宿主崩溃记录器失败:", t);
+        }
+    }
+
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
         // 先提取进程名并赋值给全局变量
         processName = lpparam.processName; // 新增：将 Xposed 提供的进程名赋值给全局变量
-        // 钉钉：仅主进程部署「贴贴浇水」，任何失败都不影响支付宝侧
-        if (DdHostEntry.PACKAGE_NAME.equals(lpparam.packageName)
-                && DdHostEntry.PACKAGE_NAME.equals(lpparam.processName)) {
-            try {
-                DdHostEntry.install(lpparam);
-            } catch (Throwable t) {
-                Log.printStackTrace(TAG, t);
-            }
-            return;
-        }
+        // 诊断：支付宝进程崩溃时模块自身捕获不到堆栈，这里接管未捕获异常写进错误日志
+        installHostCrashRecorder();
         if (ClassUtil.PACKAGE_NAME.equals(lpparam.packageName)
                 && !ClassUtil.PACKAGE_NAME.equals(lpparam.processName)) {
+            // 必须在任何 WebView 类初始化之前隔离目录；否则子进程持有默认目录锁后，
+            // 主进程首次使用 WebView 就会抛出 RuntimeException 并被系统反复拉起
+            isolateSubProcessWebViewData(lpparam.packageName, lpparam.processName);
             installSubProcessCapture(lpparam);
+            // 授权码跨进程代取：只有 :lite* 是 ariver 游戏容器，才有 Oauth2AuthCodeServiceImpl 的服务环境；
+            // 其他子进程（:push/:tools/:gpu_process 等）调用会直接 NPE，不要起 worker
+            if (lpparam.processName != null && lpparam.processName.contains(":lite")) {
+                try {
+                    classLoader = lpparam.classLoader;
+                    AuthCodeHelper.init(lpparam.classLoader);
+                    new Thread(() -> {
+                        while (!Thread.currentThread().isInterrupted()) {
+                            try {
+                                Thread.sleep(1_500);
+                                for (String appId : AuthCodeBridge.pending()) {
+                                    String code = AuthCodeHelper.fetchDirect(appId);
+                                    if (code != null) {
+                                        AuthCodeBridge.put(appId, code);
+                                        Log.record("授权码桥✅[" + lpparam.processName + "][" + appId + "]");
+                                    }
+                                }
+                            } catch (InterruptedException e) {
+                                return;
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    }, "authcode-worker").start();
+                    Log.record("授权码桥🧩容器进程[" + lpparam.processName + "]已就绪");
+                } catch (Throwable t) {
+                    Log.record("授权码桥⚠️容器进程挂载失败[" + lpparam.processName + "]:" + t);
+                }
+            }
             return;
         }
         if (ClassUtil.PACKAGE_NAME.equals(lpparam.packageName) && ClassUtil.PACKAGE_NAME.equals(lpparam.processName)) {
@@ -482,9 +556,18 @@ public class ApplicationHook {
                 hooked = true;
             }
             classLoader = lpparam.classLoader;
+            // 主进程同样隔离 WebView 数据目录：支付宝 :push 等未注入的进程会占用默认目录，
+            // 主进程一旦初始化 WebView 就会被系统判为多进程共用而杀掉（表现为点开就退、连点几次才进）。
+            // 必须在任何 WebView 类初始化之前调用，且只允许调用一次。
+            isolateMainProcessWebViewData();
             // 持锁标记「宿主主进程在运行」：模块 App 删账号前靠它判断，
             // 宿主活着的时候不能删（注入进程会把账号目录立刻写回来）
-            FileUtil.acquireHostLock();
+            if (!FileUtil.acquireHostLock()) {
+                // 端口仍被旧实例占用、同一进程再次出现完整初始化，说明模块被重复注入。
+                //  hooked 只按当前类加载器去重，进程级文件锁才能拦住另一份类加载器。
+                Log.i(TAG, "重复注入已跳过#进程内已有完整实例");
+                return;
+            }
             // 兜底：若 onModuleLoaded 未先行打印（理论上不会），这里补上加载起点标记，
             // 保证每个主进程加载周期有且仅有一条"模块初始化开始"
             if (!initStartLogged) {
@@ -694,6 +777,8 @@ public class ApplicationHook {
 
                         context = appService.getApplicationContext();
                         service = appService;
+                        // 载入游戏协议映射（模块自带 games.json）；失败只影响扩展游戏，内置条目不受影响
+                        io.github.daqinshihuang.sesame.model.task.antGame.GameTask.load();
                         mainHandler = new Handler(Looper.getMainLooper());
                         mainTask = BaseTask.newInstance("MAIN_TASK", new Runnable() {
 
@@ -752,15 +837,39 @@ public class ApplicationHook {
                                     Log.record("应用版本：" + alipayVersion.getVersionString());
                                     Log.record("模块版本：" + modelVersion);
                                     Log.record("开始执行");
+                                    /*
+                                     * 跨天重置放在所有「跳过本轮」分支之前：
+                                     * 启动风暴保护或执行间隔过短都会直接 return，若把 updateDay() 留在后面，
+                                     * 跨天后的第一轮恰好被跳过时，当天的每日标记/计数就不会重置，
+                                     * 任务会继续按「今日已达上限」跳过，看起来像功能失效。
+                                     */
+                                    updateDay();
                                     if (lastExecTime + 2000 > System.currentTimeMillis()) {
                                         Log.record("执行间隔较短，跳过执行");
-                                        execDelayedHandler(checkInterval);
-                                        // 同上：跳过的一轮没有任何任务起跑，通知会卡在「启动中」
-                                        NotificationUtil.updateIdleText(System.currentTimeMillis()
+                                        // 重复入口不能推迟已有的快速重试/定时排期；没有排期时才补一条常规下一跳
+                                        if (!tickScheduled) {
+                                            execDelayedHandler(checkInterval);
+                                        }
+                                        NotificationUtil.updateIdleText(tickScheduled && scheduledExecAt > 0
+                                                ? scheduledExecAt : System.currentTimeMillis()
                                                 + Math.max(checkInterval, FALLBACK_INTERVAL));
                                         return;
                                     }
-                                    updateDay();
+                                    /*
+                                     * 启动风暴保护：恢复别的版本配置后，宿主可能被反复拉起（几秒一次）。
+                                     * 这时再叠加自动执行/保活唤醒只会让重启更快，先跳过一轮再恢复正常。
+                                     */
+                                    if (bootStormDetected) {
+                                        Log.record("启动保护：宿主 " + (BOOT_STORM_WINDOW_MS / 60_000)
+                                                + " 分钟内已启动 " + bootStormCount + " 次，本轮跳过自动执行（下一轮自动恢复）");
+                                        bootStormDetected = false;
+                                        // 只跳过任务，不冻结切号：否则驻留再久也等不到切号判定
+                                        AccountSwitchController.onRoundSkippedByBootStorm();
+                                        execDelayedHandler(checkInterval > 0 ? checkInterval : FALLBACK_INTERVAL);
+                                        NotificationUtil.updateIdleText(System.currentTimeMillis()
+                                                + (checkInterval > 0 ? checkInterval : FALLBACK_INTERVAL));
+                                        return;
+                                    }
                                     /*
                                      * 用支付宝账号服务判定登录账号，不用社交服务的 getUserId()：
                                      * 切号刚生效时社交服务还没刷新，两者会短暂不一致，
@@ -813,18 +922,22 @@ public class ApplicationHook {
                                         // 网络恢复过来了：网络类重试计数清零，下次再断网从头计
                                         networkUnavailableRetryCount = 0;
                                         networkReadyRetryCount = 0;
-                                        // 探活重试时可能申请过 WiFi 锁：任务起跑后延时释放，覆盖整轮执行窗口
+                                        // 普通轮次也要持有 WiFi 锁；仍有模块运行时释放任务会自动续期
+                                        acquireWifiLock();
                                         releaseWifiLockLater(WAKEUP_WIFI_LOCK_HOLD_MS);
-                                    } catch (InterruptedException | ExecutionException e) {
-                                        // 切号/重载会中断本线程（stopTask 里 old.interrupt()），
-                                        // 这属于正常收尾，不能当成"检查失败"去拉起登录页：
-                                        // 登录页会打断切号流程，表现为切号频繁失败。
-                                        if (AccountSwitchController.isPaused()) {
-                                            Log.record("自动切号中，结束本轮检查");
+                                    } catch (InterruptedException e) {
+                                        // stopTask/重载会主动中断旧代；中断不是登录态证据，不能拉起登录页制造第二条执行链
+                                        Thread.currentThread().interrupt();
+                                        Log.record("执行已中断：结束本轮检查，不触发重登");
+                                        return;
+                                    } catch (ExecutionException e) {
+                                        if (AccountSwitchController.isPaused() || RunGeneration.isStale()) {
+                                            Log.record("执行已中断：结束本轮检查，不触发重登");
                                             return;
                                         }
-                                        Log.record("执行失败：检查中断");
+                                        Log.record("执行失败：检查异常");
                                         reLogin();
+                                        Log.printStackTrace(TAG, e);
                                         return;
                                     } catch (Exception e) {
                                         Log.record("执行失败：检查异常");
@@ -874,7 +987,10 @@ public class ApplicationHook {
                         dayCalendar = Calendar.getInstance();
                         Statistics.load();
                         FriendWatch.load();
-                        if (initHandler(true)) {
+                        // 主线程调用时 initHandler 会把重载丢到后台线程并返回 null，
+                        // 直接拆箱会抛 NullPointerException（日志里 Service.onCreate#after 的 NPE 即此），
+                        // 这里按「已提交」处理：真正的 init 由后台 runInit 自己置位
+                        if (Boolean.TRUE.equals(initHandler(true))) {
                             init = true;
                         }
                     }
@@ -959,6 +1075,20 @@ public class ApplicationHook {
             return;
         }
         context = baseContext;
+        // 尽早探测共享存储：Android 17 上宿主可能整体读写不了
+        // Android/media/<宿主>/sesame-F，探测失败要在任何日志/配置读写之前切到私有目录
+        try {
+            FileUtil.initSharedStorage(context);
+        } catch (Throwable t) {
+            Log.err(TAG, "initSharedStorage err:", t);
+        }
+        // 宿主崩溃证据捕获：只多写一份 crash 日志，原崩溃处理链保持不变
+        try {
+            // 此时存储目录已就绪，补装带上下文的探针（ANR 阻塞 / 低内存）
+            StartupSafety.install(context.getApplicationContext());
+        } catch (Throwable t) {
+            Log.err(TAG, "StartupSafety install err:", t);
+        }
         try {
             alipayVersion = new AlipayVersion(context.getPackageManager()
                     .getPackageInfo(context.getPackageName(), 0).versionName);
@@ -969,11 +1099,10 @@ public class ApplicationHook {
         try {
             AlipayMiniMarkHelper.init(classLoader);
             AuthCodeHelper.init(classLoader);
-            // 抓包 Hook 常装且只读，记录由调试开关或手动会话实时控制。
-            MiniProgramCaptureHook.install(classLoader, processName, ApplicationHook::miniDebugEnabled);
-            // 类加载是高频路径：启动 10 秒后再检查，只有抓包真正开启才挂监听。
-            new Handler(Looper.getMainLooper()).postDelayed(
-                    ApplicationHook::ensureDeferredNetworkHook, 10_000L);
+            // 抓包 Hook 要遍历并 hook 30 多个宿主网络类，是冷启动同步路径上最重的一段；
+            // 它只服务调试，默认关闭，因此推迟到启动完成之后，且关闭时连装都不装。
+            // 验证码 Hook 只有几个框架类方法，安装开销很小，保持同步以保证首屏弹窗就能处理。
+            scheduleDeferredCaptureHook();
             // 启动时不再调 getAuthCode：返回值被丢弃，且在当前版本必然失败（facade 为 null）
             installFeatureHooks();
             // 精简版触发：注册「应用回到前台」监听，用打开支付宝替代原来的定时周期执行
@@ -982,6 +1111,30 @@ public class ApplicationHook {
         } catch (Throwable t) {
             Log.printStackTrace(TAG + "#initializeHostContext", t);
         }
+    }
+
+    /**
+     * 延迟安装抓包 Hook：开关打开时模块 App 的 reloadConfig 会立即补装，不必重启支付宝；
+     * 这里只负责「重启时开关本来就没关」的场景，并把安装挪出冷启动路径。
+     * <p>凭证自动更新是独立的轻量通道，与调试开关无关，必须始终安装，
+     * 否则调试关闭时（默认）凭证功能形同虚设。
+     */
+    private void scheduleDeferredCaptureHook() {
+        long delay = DevicePerf.deferredHookDelayMs(context);
+        new Handler(Looper.getMainLooper()).postDelayed(() -> {
+            try {
+                if (CredentialCapture.isEnabled()) {
+                    CredentialCapture.install(classLoader);
+                }
+                if (!miniDebugEnabled()) {
+                    return;
+                }
+                MiniProgramCaptureHook.install(classLoader, processName, ApplicationHook::miniDebugEnabled);
+                ensureDeferredNetworkHook();
+            } catch (Throwable t) {
+                Log.printStackTrace(TAG + "#延迟安装抓包 Hook", t);
+            }
+        }, delay);
     }
 
     private static void setWakenAtTimeAlarm() {
@@ -1217,6 +1370,7 @@ public class ApplicationHook {
      * <p>synchronized 防止切号与首启 / 广播重启并发触发重复初始化。
      */
     private synchronized Boolean runInit(Boolean force, boolean exec) {
+        checkBootStormOnce();
         destroyHandler(force);
         // destroyHandler 只是通知旧模型线程作废，它们要到下一个检查点才真正退出。
         // 这里等它们退完再建新模型，否则新旧两代任务会同时跑 ——
@@ -1236,7 +1390,8 @@ public class ApplicationHook {
                 }
 
                 //调用 startIfNeeded 方法，参数与 Kotlin 保持一致
-                ModuleHttpServerManager.getInstance().startIfNeeded(8080, resolveHttpToken(), processName, "com.eg.android.AlipayGphone");
+                // 首选 8080，被占用时内部自动改用 18081/18082，并把实际端口记下来给模块 App
+                httpPort = ModuleHttpServerManager.getInstance().startIfNeeded(8080, resolveHttpToken(), processName, "com.eg.android.AlipayGphone");
 
                 UserIdMap.initUser(userId);
                 Model.initAllModel();
@@ -1248,9 +1403,7 @@ public class ApplicationHook {
                 // （反射调用支付宝服务不能在主线程做，否则会卡住宿主）
                 AccountSwitchController.configure(accountSwitchHost);
                 AccountSwitchController.requestAccountSync();
-                // 双向守护：支付宝进程按公共配置定时拉起钉钉（钉钉侧由 DdHostEntry 保活支付宝）
-                startKeepAliveRimet();
-
+                io.github.daqinshihuang.sesame.util.MessageUtil.releaseMisBlacklistedTasksOnce();
                 boolean enableModule = Model.getModel(BaseModel.class).getEnableField().getValue();
                 if (!enableModule) {
                     Log.record("芝麻粒-F已关闭（配置-基础-模块开关）");
@@ -1294,14 +1447,19 @@ public class ApplicationHook {
                 updateDay();
                 BaseModel.initData();
                 BaseModel.initRpcRequest();
-                Log.record("自动切换登录账号：" + (AccountSwitchConfig.isAccountSwitchEnabled() ? "已开启" : "已关闭")
+                Log.record("自动切号登录：" + (AccountSwitchConfig.isAccountSwitchEnabled() ? "已开启" : "已关闭")
                         + "，切号间隔：" + AccountSwitchConfig.getAccountSwitchIntervalMinutes() + " 分钟"
                         + "，轮次间隔：" + AccountSwitchConfig.getAccountSwitchRoundIntervalMinutes() + " 分钟"
                         + "，账号数：" + AccountSwitchConfig.getAccountSwitchAccounts().size());
                 Toast.show("芝麻粒-F已启用");
                 init = true;
+                // 自动切号时首页可能仍在前台，主动刷新登录账号。
+                sendStatusBroadcast(service);
             }
             offline = false;
+            scheduleMidnightCash();
+            // 切号/重载会清空所有子任务，整点秒杀必须在这里补排，否则到点没有任何执行
+            io.github.daqinshihuang.sesame.model.task.antMember.AntMemberExchange.rearmSecKill();
             if (exec) {
                 AccountSwitchController.onRunResumed(resolveLoggedUid());
                 execHandler();
@@ -1909,9 +2067,66 @@ public class ApplicationHook {
         }
     }
 
+    private static volatile Runnable cashTimer;
+
+    private static void cancelMidnightCash() {
+        Runnable timer = cashTimer;
+        cashTimer = null;
+        if (timer != null && mainHandler != null) mainHandler.removeCallbacks(timer);
+    }
+
+    private static void scheduleMidnightCash() {
+        cancelMidnightCash();
+        AntMember member = Model.getModel(AntMember.class);
+        String uid = UserIdMap.getCurrentUid();
+        Handler handler = mainHandler;
+        if (handler == null || StringUtil.isEmpty(uid) || member == null || !member.midnightCashEnabled()) return;
+        long midnight = MidnightWindow.next(System.currentTimeMillis());
+        Runnable timer = new Runnable() {
+            @Override public void run() {
+                if (cashTimer != this || !init) return;
+                long now = System.currentTimeMillis();
+                if (now < midnight) {
+                    handler.postDelayed(this, Math.min(midnight - now, 60_000L));
+                    return;
+                }
+                startMemberThread("MidnightCash", () -> {
+                    try {
+                        java.util.function.BooleanSupplier ready = () -> cashTimer == this && init && !offline
+                                && MidnightWindow.open(System.currentTimeMillis(), midnight)
+                                && !AccountSwitchController.isSwitching() && !AccountSwitchController.isCrossAccountBusy()
+                                && member.midnightCashEnabled() && uid.equals(UserIdMap.getCurrentUid())
+                                && uid.equals(resolveLoggedUid());
+                        if (!ready.getAsBoolean()) return;
+                        android.content.SharedPreferences prefs = context.getSharedPreferences("sesame_cash_days", Context.MODE_PRIVATE);
+                        if (prefs.getLong(uid, 0L) >= midnight) return;
+                        GameCenter.runMidnightCash(() -> ready.getAsBoolean()
+                                && prefs.edit().putLong(uid, midnight).commit() && ready.getAsBoolean());
+                    } finally {
+                        handler.post(() -> {
+                            if (cashTimer == this && init) scheduleMidnightCash();
+                        });
+                    }
+                });
+            }
+        };
+        cashTimer = timer;
+        handler.postDelayed(timer, Math.max(0L, Math.min(midnight - System.currentTimeMillis(), 60_000L)));
+    }
+
+    /** 兑换结果不明确时也不重发。 */
+    public static String requestCashExchangeOnce(String data) {
+        RpcBridge bridge = rpcBridge;
+        return bridge == null ? null : bridge.requestString(
+                "com.alipay.gamecenteruprod.biz.rpc.p2e.doGoldExchangePrize", data, null, 1, -1);
+    }
+
     private synchronized static void destroyHandler(Boolean force) {
         try {
             if (force) {
+                // 旧环境开始销毁后就不能再放行新任务；模块关闭或初始化失败时此状态保持 false。
+                init = false;
+                cancelMidnightCash();
                 if (service != null) {
                     stopHandler();
                     BaseModel.destroyData();
@@ -1984,8 +2199,12 @@ public class ApplicationHook {
         }
     }
 
-    /** 释放 WiFi 锁（重载时调用，避免旧锁泄漏） */
+    /** 释放 WiFi 锁（重载时调用，避免旧锁泄漏），同时撤销旧的延时释放任务。 */
     private static synchronized void releaseWifiLock() {
+        Handler handler = mainHandler;
+        if (handler != null) {
+            handler.removeCallbacks(WIFI_LOCK_RELEASE);
+        }
         try {
             if (wifiLock != null) {
                 if (wifiLock.isHeld()) {
@@ -1998,10 +2217,20 @@ public class ApplicationHook {
         }
     }
 
+    private static final Runnable WIFI_LOCK_RELEASE = ApplicationHook::releaseWifiLockIfIdle;
+
+    /** 到点时仍有模块运行就续期；只在任务结束后的空闲窗口真正释放。 */
+    private static synchronized void releaseWifiLockIfIdle() {
+        if (ModelTask.isAnyTaskRunning()) {
+            releaseWifiLockLater(WAKEUP_WIFI_LOCK_HOLD_MS);
+            return;
+        }
+        releaseWifiLock();
+    }
+
     /**
-     * 延时释放 WiFi 锁：覆盖整轮任务执行窗口后再放。
-     * <p>任务线程是异步起的，执行组的耗时不可预知，故用固定时长兜底；
-     * 期间若发生重载，{@link #destroyHandler} 会先释放一次，这里再放一次是幂等的。
+     * 延时释放 WiFi 锁：到点仍有任务则续期，全部结束后才释放。
+     * <p>所有调用共用一个 Runnable，重新排期会撤销旧释放任务，避免旧定时器误放新申请的锁。
      */
     private static void releaseWifiLockLater(long holdMillis) {
         try {
@@ -2010,7 +2239,8 @@ public class ApplicationHook {
                 releaseWifiLock();
                 return;
             }
-            handler.postDelayed(ApplicationHook::releaseWifiLock, holdMillis);
+            handler.removeCallbacks(WIFI_LOCK_RELEASE);
+            handler.postDelayed(WIFI_LOCK_RELEASE, holdMillis);
         } catch (Throwable t) {
             Log.printStackTrace(TAG, t);
             releaseWifiLock();
@@ -2292,10 +2522,7 @@ public class ApplicationHook {
      */
     private static final long WAKEUP_NETWORK_WAIT_MS = 30_000L;
 
-    /**
-     * 唤醒后 WiFi 锁的持有时长（毫秒）。
-     * <p>覆盖「等网络 + 跑一轮任务」的执行窗口，跑完自动释放，避免 WiFi 长期进不了省电模式。
-     */
+    /** WiFi 锁的空闲释放延迟；到点仍有模块运行会自动续期，不再把长轮次截断在 10 分钟。 */
     private static final long WAKEUP_WIFI_LOCK_HOLD_MS = 10 * 60_000L;
 
     /**
@@ -2444,6 +2671,7 @@ public class ApplicationHook {
         // 一并清掉待发 tick：否则重载后新周期第一轮会误判「已排期」而跳过续排，下一跳由上一周期的时刻决定
         mainHandler.removeCallbacks(MAIN_TICK);
         mainHandler.removeCallbacks(MAIN_RETRY);
+        mainHandler.removeCallbacks(WIFI_LOCK_RELEASE);
         tickScheduled = false;
         scheduledExecAt = 0;
     }
@@ -2458,7 +2686,9 @@ public class ApplicationHook {
             if (nextAt == null || nextAt <= 0) {
                 // 旧配置或手工编辑导致排期缺失时只补排期，不在任意时刻突然清空。
                 AppConfig.INSTANCE.scheduleBlacklistResetFromNow();
-                AppConfig.save();
+                if (!AppConfig.save()) {
+                    Log.record(BlacklistResetPolicy.saveFailedText());
+                }
                 return;
             }
             if (System.currentTimeMillis() < nextAt) {
@@ -2466,8 +2696,12 @@ public class ApplicationHook {
             }
             if (ConfigV2.resetAllBlacklists()) {
                 AppConfig.INSTANCE.scheduleBlacklistResetFromNow();
-                AppConfig.save();
-                Log.record("下次黑名单重置时间：" + TimeUtil.getTimeStr(AppConfig.INSTANCE.getBlacklistResetNextAt()));
+                if (AppConfig.save()) {
+                    Log.record(BlacklistResetPolicy.recordSuccessText(
+                            TimeUtil.getTimeStr(AppConfig.INSTANCE.getBlacklistResetNextAt())));
+                } else {
+                    Log.record(BlacklistResetPolicy.saveFailedText());
+                }
             }
         } catch (Throwable t) {
             Log.printStackTrace("黑名单重置执行失败", t);
@@ -2554,43 +2788,92 @@ public class ApplicationHook {
         rpcBridge = bridge;
     }
 
-    /** 运行中途网络恢复互斥：一次断网只亮屏恢复一次 */
+    /** 运行中途网络恢复互斥：同一断网窗口只恢复一次，冷却回放不会触发连续亮屏。 */
     private static final Object NETWORK_RECOVERY_LOCK = new Object();
+    private static final long NETWORK_RECOVERY_MIN_INTERVAL_MS = 60_000L;
     private static boolean networkRecoveryInProgress = false;
+    private static long lastNetworkRecoveryAt = 0L;
 
-    /**
-     * 运行中途网络恢复：断网被探测到时亮屏一次 + 等网络就绪，就绪后重试本次请求。
-     * <p>夜间长轮次里链路被深度休眠掐断时，原本只能整轮失败；现在把网络拉回来接着跑。
-     * 一次断网只恢复一次（{@link #networkRecoveryInProgress} 互斥），避免每个失败请求都亮屏。
-     */
-    private static String requestStringWithRecovery(String method, String data, String relation,
-                                                    int tryCount, int retryInterval,
-                                                    boolean allowRecovery) {
-        String response = rpcBridge.requestString(method, data, relation, tryCount, retryInterval);
-        if (allowRecovery && isNetworkUnavailableResponse(response)) {
-            synchronized (NETWORK_RECOVERY_LOCK) {
-                if (networkRecoveryInProgress) {
-                    return response;
-                }
-                networkRecoveryInProgress = true;
-                try {
-                    Log.record("运行中途网络不可达#亮屏并等待网络就绪");
+    /** @return true=网络已确认就绪，可以解除短冷却又重试一次 */
+    private static boolean recoverNetworkDuringRun(String method) {
+        synchronized (NETWORK_RECOVERY_LOCK) {
+            long now = System.currentTimeMillis();
+            if (networkRecoveryInProgress || now - lastNetworkRecoveryAt < NETWORK_RECOVERY_MIN_INTERVAL_MS) {
+                return false;
+            }
+            networkRecoveryInProgress = true;
+            lastNetworkRecoveryAt = now;
+            try {
+                Log.record("运行中途网络不可达#主动唤醒网络并等待就绪");
+                acquireWifiLock();
+                // 系统状态可能误报已就绪，宿主却已返回 error 48，因此不能只在判未就绪时才唤醒。
+                NetworkUtil.wakeNetwork();
+                if (Boolean.TRUE.equals(AppConfig.INSTANCE.getWakeScreenOnNetworkFail())) {
                     NetworkUtil.wakeScreen(WAKEUP_NETWORK_WAIT_MS);
-                    acquireWifiLock();
-                    boolean ready = awaitNetworkBeforeExec(WAKEUP_NETWORK_WAIT_MS);
-                    if (!ready) {
-                        Log.record("网络仍未就绪，放弃本次重试");
-                        return response;
-                    }
-                    Log.record("网络已恢复，重试请求：" + method);
-                    return rpcBridge.requestString(method, data, relation, tryCount, retryInterval);
-                } finally {
-                    networkRecoveryInProgress = false;
-                    releaseWifiLockLater(WAKEUP_WIFI_LOCK_HOLD_MS);
                 }
+                if (!awaitNetworkBeforeExec(WAKEUP_NETWORK_WAIT_MS)) {
+                    Log.record("网络仍未就绪，放弃本次重试");
+                    return false;
+                }
+                io.github.daqinshihuang.sesame.util.ServerGuard.clearNetworkCooldown(method);
+                Log.record("网络已恢复，重试请求：" + method);
+                return true;
+            } finally {
+                networkRecoveryInProgress = false;
+                releaseWifiLockLater(WAKEUP_WIFI_LOCK_HOLD_MS);
             }
         }
+    }
+
+    private static final String RPC_NOT_READY_RESPONSE = "{\"success\":false,\"code\":\"RPC_NOT_READY\","
+            + "\"resultCode\":\"RPC_NOT_READY\",\"resultDesc\":\"RPC尚未就绪，已跳过本次请求\","
+            + "\"errorMessage\":\"RPC尚未就绪，已跳过本次请求\",\"retryable\":true}";
+
+    private static String requestStringWithRecovery(String method, String data, String relation,
+                                                    int tryCount, int retryInterval) {
+        RpcBridge bridge = rpcBridge;
+        if (bridge == null) {
+            return RPC_NOT_READY_RESPONSE;
+        }
+        String response = bridge.requestString(method, data, relation, tryCount, retryInterval);
+        if (isNetworkUnavailableResponse(response) && recoverNetworkDuringRun(method)) {
+            bridge = rpcBridge;
+            if (bridge == null) {
+                return RPC_NOT_READY_RESPONSE;
+            }
+            response = bridge.requestString(method, data, relation, tryCount, retryInterval);
+        }
+        if (response == null || response.trim().isEmpty()) {
+            return "{\"success\":false,\"code\":\"RPC_EMPTY_RESPONSE\",\"errorMessage\":\"RPC未返回数据\",\"retryable\":true}";
+        }
         return response;
+    }
+
+    private static RpcEntity requestObjectWithRecovery(RpcEntity request, int tryCount, int retryInterval) {
+        RpcBridge bridge = rpcBridge;
+        if (bridge == null) {
+            return notReadyEntity(request);
+        }
+        RpcEntity entity = bridge.requestObject(request, tryCount, retryInterval);
+        if (entity != null && isNetworkUnavailableResponse(entity.getResponseString())
+                && recoverNetworkDuringRun(request.getRequestMethod())) {
+            // 使用新实体重试，避免首次失败的 hasError/response 残留污染成功结果。
+            bridge = rpcBridge;
+            if (bridge == null) {
+                return notReadyEntity(request);
+            }
+            return bridge.requestObject(request.getRequestMethod(), request.getRequestData(),
+                    request.getRequestRelation(), tryCount, retryInterval);
+        }
+        return entity;
+    }
+
+    /** 模块关闭或重载窗口没有 RPC 桥时，返回正常业务失败实体，不再向任务线程抛空指针。 */
+    private static RpcEntity notReadyEntity(RpcEntity request) {
+        request.setResponseObject(io.github.daqinshihuang.sesame.util.ServerGuard.parseBody(RPC_NOT_READY_RESPONSE),
+                RPC_NOT_READY_RESPONSE);
+        request.setError();
+        return request;
     }
 
     /** 响应里是否带「网络不可用」信号（与探活同一套判据） */
@@ -2607,75 +2890,52 @@ public class ApplicationHook {
     }
 
     public static String requestString(RpcEntity rpcEntity) {
-        return rpcBridge.requestString(rpcEntity, 3, -1);
+        return requestString(rpcEntity, 3, -1);
     }
 
     public static String requestString(RpcEntity rpcEntity, int tryCount, int retryInterval) {
-        return rpcBridge.requestString(rpcEntity, tryCount, retryInterval);
+        return requestStringWithRecovery(rpcEntity.getRequestMethod(), rpcEntity.getRequestData(),
+                rpcEntity.getRequestRelation(), tryCount, retryInterval);
     }
 
     public static String requestString(String method, String data) {
-        return rpcBridge.requestString(method, data);
+        return requestString(method, data, null, 3, -1);
     }
 
     public static String requestString(String method, String data, String relation) {
-        return rpcBridge.requestString(method, data, relation);
+        return requestString(method, data, relation, 3, -1);
     }
 
     public static String requestString(String method, String data, int tryCount, int retryInterval) {
-        return rpcBridge.requestString(method, data, tryCount, retryInterval);
+        return requestString(method, data, null, tryCount, retryInterval);
     }
 
     public static String requestString(String method, String data, String relation, int tryCount, int retryInterval) {
-        return requestStringWithRecovery(method, data, relation, tryCount, retryInterval, true);
+        return requestStringWithRecovery(method, data, relation, tryCount, retryInterval);
     }
 
     public static RpcEntity requestObject(RpcEntity rpcEntity) {
-        return rpcBridge.requestObject(rpcEntity, 3, -1);
+        return requestObject(rpcEntity, 3, -1);
     }
 
     public static RpcEntity requestObject(RpcEntity rpcEntity, int tryCount, int retryInterval) {
-        return rpcBridge.requestObject(rpcEntity, tryCount, retryInterval);
+        return requestObjectWithRecovery(rpcEntity, tryCount, retryInterval);
     }
 
     public static RpcEntity requestObject(String method, String data) {
-        return rpcBridge.requestObject(method, data);
+        return requestObject(new RpcEntity(method, data), 3, -1);
     }
 
     public static RpcEntity requestObject(String method, String data, String relation) {
-        return rpcBridge.requestObject(method, data, relation);
+        return requestObject(new RpcEntity(method, data, relation), 3, -1);
     }
 
     public static RpcEntity requestObject(String method, String data, int tryCount, int retryInterval) {
-        return rpcBridge.requestObject(method, data, tryCount, retryInterval);
+        return requestObject(new RpcEntity(method, data), tryCount, retryInterval);
     }
 
     public static RpcEntity requestObject(String method, String data, String relation, int tryCount, int retryInterval) {
-        RpcEntity entity = rpcBridge.requestObject(method, data, relation, tryCount, retryInterval);
-        if (entity != null && isNetworkUnavailableResponse(entity.getResponseString())) {
-            synchronized (NETWORK_RECOVERY_LOCK) {
-                if (networkRecoveryInProgress) {
-                    return entity;
-                }
-                networkRecoveryInProgress = true;
-                try {
-                    Log.record("运行中途网络不可达#亮屏并等待网络就绪");
-                    NetworkUtil.wakeScreen(WAKEUP_NETWORK_WAIT_MS);
-                    acquireWifiLock();
-                    boolean ready = awaitNetworkBeforeExec(WAKEUP_NETWORK_WAIT_MS);
-                    if (!ready) {
-                        Log.record("网络仍未就绪，放弃本次重试");
-                        return entity;
-                    }
-                    Log.record("网络已恢复，重试请求：" + method);
-                    return rpcBridge.requestObject(method, data, relation, tryCount, retryInterval);
-                } finally {
-                    networkRecoveryInProgress = false;
-                    releaseWifiLockLater(WAKEUP_WIFI_LOCK_HOLD_MS);
-                }
-            }
-        }
-        return entity;
+        return requestObject(new RpcEntity(method, data, relation), tryCount, retryInterval);
     }
 
     /**
@@ -2683,7 +2943,16 @@ public class ApplicationHook {
      * <p>当前桥接实现不支持时返回 null，调用方自行回落完整信封。
      */
     public static String requestRawEnvelope(String method, String envelopeJson) {
-        return rpcBridge.requestRawEnvelope(method, envelopeJson);
+        RpcBridge bridge = rpcBridge;
+        if (bridge == null) {
+            return RPC_NOT_READY_RESPONSE;
+        }
+        String response = bridge.requestRawEnvelope(method, envelopeJson);
+        if (isNetworkUnavailableResponse(response) && recoverNetworkDuringRun(method)) {
+            bridge = rpcBridge;
+            return bridge == null ? RPC_NOT_READY_RESPONSE : bridge.requestRawEnvelope(method, envelopeJson);
+        }
+        return response;
     }
 
     /**
@@ -2691,6 +2960,32 @@ public class ApplicationHook {
      * 而服务刚被销毁时那恰恰是最不可靠的一环。
      */
     private void restartSelf(boolean exec) {
+        long now = System.currentTimeMillis();
+        long last = lastRestartAt.get();
+        if (last != 0 && now - last < RESTART_MIN_INTERVAL_MS) {
+            /*
+             * 重启风暴闸门：界面自动保存、配置推送、探活补发都可能在几秒内连发 restart，
+             * 每次都会重跑 initHandler（日志里就是「模块初始化开始」+「宿主 3 分钟内已启动 N 次」）。
+             * 这里把窗口内的重复请求合并成一次延迟重启：既不丢改动，也不会把宿主刷成风暴。
+             */
+            if (restartPending.compareAndSet(false, true)) {
+                Thread delayed = new Thread(() -> {
+                    try {
+                        Thread.sleep(RESTART_MIN_INTERVAL_MS);
+                        restartPending.set(false);
+                        lastRestartAt.set(System.currentTimeMillis());
+                        initHandler(true, exec);
+                    } catch (Throwable th) {
+                        Log.printStackTrace(TAG, th);
+                    }
+                }, "Sesame-Restart-Merged");
+                delayed.setDaemon(true);
+                delayed.start();
+                Log.record("重启请求过于频繁，已合并为一次（" + (RESTART_MIN_INTERVAL_MS / 1000) + " 秒后执行）");
+            }
+            return;
+        }
+        lastRestartAt.set(now);
         new Thread(() -> {
             try {
                 initHandler(true, exec);
@@ -2699,6 +2994,13 @@ public class ApplicationHook {
             }
         }, "Sesame-Restart").start();
     }
+
+    /** 重启最小间隔：窗口内的重复 restart 合并为一次 */
+    private static final long RESTART_MIN_INTERVAL_MS = 15_000L;
+    private static final java.util.concurrent.atomic.AtomicLong lastRestartAt =
+            new java.util.concurrent.atomic.AtomicLong(0);
+    private static final java.util.concurrent.atomic.AtomicBoolean restartPending =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
 
     /** 定时唤醒的 Intent：action 独立于业务广播，并带上由令牌派生的 nonce */
     private static Intent alarmIntent() {
@@ -2784,11 +3086,31 @@ public class ApplicationHook {
                 return CONTROL_MIN_INTERVAL_SYNC_ACCOUNTS;
             case "refreshNotice":
                 return CONTROL_MIN_INTERVAL_REFRESH_NOTICE;
+            case "forestThrottle":
+                return CONTROL_MIN_INTERVAL_FOREST_THROTTLE;
+            case "pushConfig":
+                return CONTROL_MIN_INTERVAL_PUSH_CONFIG;
             case "restart":
             case "reloadConfig":
             default:
                 return CONTROL_MIN_INTERVAL_RESTART;
         }
+    }
+
+    /**
+     * 会员兑换的后台任务入口：线程里任何未捕获异常都会让系统直接杀掉宿主进程（表现为支付宝被强制关闭），
+     * 所以这里统一兜住，只写日志不抛出。
+     */
+    private static void startMemberThread(String name, Runnable task) {
+        Thread thread = new Thread(() -> {
+            try {
+                task.run();
+            } catch (Throwable t) {
+                io.github.daqinshihuang.sesame.util.Log.err("MemberExchange", "会员兑换[" + name + "]执行异常", t);
+            }
+        }, "Sesame-Member-" + name);
+        thread.setDaemon(true);
+        thread.start();
     }
 
     /** 频控：同一 op 两次请求至少间隔各自窗口，挡住令牌泄露后的批量刷；计时按 op 独立 */
@@ -2831,6 +3153,31 @@ public class ApplicationHook {
             case "reloadConfig":
                 reloadAppConfig();
                 return null;
+            case "pushConfig":
+                /*
+                 * 模块界面把共享目录里的配置整体推过来：Android 17 上宿主读不到共享目录时，
+                 * 由 App 侧代读、宿主写进自己当前可用的目录（可能是私有目录），任务配置不再丢。
+                 *
+                 * 必须放到后台线程：广播接收器跑在主线程，写几十个 json + 重载配置在
+                 * Android 17 的受限存储上可能耗到广播超时，系统会直接杀掉进程且留不下堆栈
+                 * （现象就是「打开账号配置后支付宝闪退、日志里搜不到」）。
+                 */
+                final String payload = data;
+                final String targetUserId = userId;
+                new Thread(() -> {
+                    String rejected = applyPushedConfig(payload);
+                    if (rejected != null) {
+                        Log.record("受控通道拒绝#pushConfig:" + rejected);
+                        return;
+                    }
+                    // 导入的重载必须排在所有文件落盘之后。由界面紧跟着另发 restart 会抢在写入前
+                    // 重读旧配置；这里完成同一轮“写入 → 重载 → 执行”，导入即可直接生效。
+                    if (exec && (StringUtil.isEmpty(targetUserId)
+                            || Objects.equals(UserIdMap.getCurrentUid(), targetUserId))) {
+                        hook.restartSelf(true);
+                    }
+                }, "Sesame-PushConfig").start();
+                return null;
             case "execute":
                 // 与 restart 同理：带 userId 时只在切到该账号后才跑，避免切号后旧账号的请求跑新账号任务
                 if (StringUtil.isEmpty(userId) || Objects.equals(UserIdMap.getCurrentUid(), userId)) {
@@ -2854,6 +3201,11 @@ public class ApplicationHook {
                 AccountSwitchController.requestCrossAccountExecute(userId, splitGroups(group));
                 return null;
             case "status":
+                // 打开/刷新模块界面时顺带同步当前账号会员积分流水与余额（内部 30 分钟冷却）
+                try {
+                    io.github.daqinshihuang.sesame.model.task.antMember.MemberPointLedger.requestSync(false);
+                } catch (Throwable ignored) {
+                }
                 hook.replyStatus();
                 return null;
             case "syncAccounts":
@@ -2900,7 +3252,7 @@ public class ApplicationHook {
                 TestRpc.start("antForest", group, null);
                 return null;
             case "energyDynamic":
-                // 设置页「同步支付宝数据」：拉取能量到账明细写入 energy 日志，供钉钉侧核贴读取
+                // 设置页「同步支付宝数据」：拉取能量到账明细写入 energy 日志
                 new Thread(() -> {
                     try {
                         int lines = AntForestEnergyLog.sync(UserIdMap.getCurrentUid());
@@ -2911,6 +3263,77 @@ public class ApplicationHook {
                     }
                 }, "Sesame-EnergyDynamic").start();
                 return null;
+            case "forestThrottle": {
+                /*
+                 * 设置页「结束风控」：模块 App 进程只能改共享目录里的降档文件，
+                 * 宿主内存中的档位必须在这里同步降，否则本轮收能量仍按旧档位执行。
+                 * data 承载目标档位（0/1/2），userId 为账号（空表示默认键）。
+                 */
+                final int targetLevel;
+                try {
+                    targetLevel = Integer.parseInt(data == null ? "0" : data.trim());
+                } catch (NumberFormatException e) {
+                    return "bad level";
+                }
+                new Thread(() -> {
+                    int now = io.github.daqinshihuang.sesame.model.task.antForest.ForestCollectThrottle
+                            .setLevel(userId, targetLevel);
+                    Log.record("森林收取🌲结束风控请求已处理#当前档位L" + now);
+                }, "Sesame-ForestThrottle").start();
+                return null;
+            }
+            case "memberExchange":
+                /*
+                 * 扩展功能 →「会员兑换」页：group 承载动作，data 承载参数。
+                 * fetch=全量刷新权益库（App 侧重新渲染 10/20 点商品列表），grab=立即兑换某个 benefitId。
+                 * RPC 只能在宿主进程发，且耗时，必须丢后台线程。
+                 */
+                if ("fetch".equals(group)) {
+                    startMemberThread("refreshGrabList", () -> io.github.daqinshihuang.sesame.model.task.antMember.AntMemberExchange
+                            .refreshGrabList());
+                    return null;
+                }
+                if ("grab".equals(group)) {
+                    if (StringUtil.isEmpty(data)) {
+                        return "missing data";
+                    }
+                    final String benefitId = data.trim();
+                    startMemberThread("grabNow", () -> io.github.daqinshihuang.sesame.model.task.antMember.AntMemberExchange
+                            .grabNow(benefitId));
+                    return null;
+                }
+                if ("search".equals(group)) {
+                    // 手动添加权益时按商品名称代查 benefitId：RPC 只能在宿主进程发
+                    if (StringUtil.isEmpty(data)) {
+                        return "missing data";
+                    }
+                    final String keyword = data.trim();
+                    startMemberThread("searchBenefit", () -> io.github.daqinshihuang.sesame.model.task.antMember.AntMemberExchange
+                            .searchBenefitByName(keyword));
+                    return null;
+                }
+                if ("selftest".equals(group)) {
+                    startMemberThread("selfTest", () -> io.github.daqinshihuang.sesame.model.task.antMember.AntMemberExchange
+                            .selfTest());
+                    return null;
+                }
+                if ("run".equals(group)) {
+                    /*
+                     * 顶栏「立即执行」：刷新商品 + 跑一轮自动会员任务，一个按钮全包。
+                     * 先拉库再跑任务，任务里读到的就是最新权益库；两者都在同一后台线程串行，避免互相抢 RPC。
+                     */
+                    startMemberThread("runAll", () -> {
+                        io.github.daqinshihuang.sesame.model.task.antMember.AntMemberExchange.refreshGrabList();
+                        io.github.daqinshihuang.sesame.data.task.ModelTask model =
+                                io.github.daqinshihuang.sesame.data.Model.getModel(
+                                        io.github.daqinshihuang.sesame.model.task.antMember.AntMember.class);
+                        if (model != null) {
+                            model.startTask(true);
+                        }
+                    });
+                    return null;
+                }
+                return "unknown method";
             case "walkPath":
                 if (group == null || !WALK_PATH_METHODS.contains(group)) {
                     return "unknown method";
@@ -2934,8 +3357,146 @@ public class ApplicationHook {
         }
     }
 
+    /**
+     * 接收模块界面推送的配置：{@code {"files":{"config/config_common.json":"<原文>", ...}}}。
+     * <p>Android 17 上宿主可能完全读写不了共享目录，App 侧（有「所有文件访问」）代读配置后
+     * 走广播推过来，由宿主写进自己当前可用的目录，任务配置不再因为存储受限而丢失。
+     */
+    /** 分片推送的暂存区：收齐所有片再统一落盘，避免半份配置被应用成「掉配置」 */
+    private static final java.util.Map<String, String> pendingPushedFiles =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static String applyPushedConfig(String data) {
+        if (StringUtil.isEmpty(data)) {
+            return "missing data";
+        }
+        try {
+            org.json.JSONObject root = new org.json.JSONObject(data);
+            org.json.JSONObject files = root.optJSONObject("files");
+            if (files == null) {
+                return "missing files";
+            }
+            int part = root.optInt("part", 1);
+            int total = root.optInt("total", 1);
+            if (total > 1) {
+                // 新一轮从 #1 开始：丢掉上一轮没发完的残留分片，
+                // 否则两轮的分片会拼成半新半旧的配置
+                if (part <= 1) {
+                    pendingPushedFiles.clear();
+                }
+                // 分片：前几片只暂存，收齐最后一片再一次性写入
+                java.util.Iterator<String> partKeys = files.keys();
+                while (partKeys.hasNext()) {
+                    String rel = partKeys.next();
+                    pendingPushedFiles.put(rel, files.optString(rel, ""));
+                }
+                if (part < total) {
+                    Log.record("已接收界面推送的配置分片#" + part + "/" + total);
+                    return null;
+                }
+                files = new org.json.JSONObject();
+                for (java.util.Map.Entry<String, String> entry : pendingPushedFiles.entrySet()) {
+                    try {
+                        files.put(entry.getKey(), entry.getValue());
+                    } catch (org.json.JSONException ignored) {
+                        // 键非法直接跳过
+                    }
+                }
+                pendingPushedFiles.clear();
+            }
+            int written = 0;
+            boolean accountConfigChanged = false;
+            java.util.Iterator<String> keys = files.keys();
+            while (keys.hasNext()) {
+                String rel = keys.next();
+                String content = files.optString(rel, "");
+                // 只允许写当前目录下的相对路径，挡住越权与超大载荷
+                if (StringUtil.isEmpty(rel) || rel.startsWith("/") || rel.contains("..")
+                        || content.length() > 256 * 1024) {
+                    continue;
+                }
+                java.io.File target = new java.io.File(FileUtil.MAIN_DIRECTORY_FILE, rel);
+                // 内容一致就不重写：主界面每次 onPause 都会整包推送，重复写盘点会成倍放大 IO
+                String existing = target.isFile() ? FileUtil.readFromFile(target) : null;
+                if (!content.equals(existing)) {
+                    if (!FileUtil.write2File(content, target)) return "write failed";
+                    written++;
+                    if (target.getName().endsWith("config_v2.json")) {
+                        accountConfigChanged = true;
+                    }
+                }
+            }
+            reloadAppConfig();
+            if (accountConfigChanged) {
+                // 配置导入会整份替换账号配置：不改的话宿主内存里还是旧值，
+                // 模块开关仍按「关」执行，用户看到的就是「导入成功但不运行」
+                String uid = UserIdMap.getCurrentUid();
+                if (!StringUtil.isEmpty(uid)) {
+                    ConfigV2.load(uid);
+                    boolean enabled = Boolean.TRUE.equals(
+                            Model.getModel(BaseModel.class).getEnableField().getValue());
+                    Log.record("推送配置已生效#模块开关=" + (enabled ? "已启用" : "已关闭"));
+                }
+            }
+            Log.record("已接收界面推送的配置#" + written + "个文件");
+            return null;
+        } catch (Throwable t) {
+            Log.printStackTrace(TAG + " applyPushedConfig", t);
+            return "bad payload";
+        }
+    }
+
     private static boolean subProcessCaptureInstalled = false;
     private static android.os.FileObserver captureConfigObserver;
+
+    /**
+     * Android 9+ 不允许同一应用的多个进程共用默认 WebView 数据目录。
+     * 主进程继续使用默认目录；每个子进程使用自己的进程名后缀，避免与主进程及其他子进程争锁。
+     */
+    /**
+     * 主进程 WebView 数据目录隔离。
+     * <p>支付宝的 :push 等进程不在模块注入范围内，无法由模块给它加后缀；
+     * 它们一旦占用默认目录，主进程首次初始化 WebView 就会抛
+     * 「Using WebView from more than one process at once」并被系统反复杀掉。
+     * <p>主进程必须在使用 WebView 之前给定自己的后缀；系统只允许调用一次，
+     * 已初始化时调用会抛异常，此时只能留证，不能再改（改了也可能丢登录态）。
+     */
+    private static void isolateMainProcessWebViewData() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+            return;
+        }
+        try {
+            android.webkit.WebView.setDataDirectorySuffix(MAIN_WEBVIEW_SUFFIX);
+            Log.i(TAG, "WebView数据目录已隔离: 主进程，后缀=" + MAIN_WEBVIEW_SUFFIX);
+        } catch (Throwable t) {
+            Log.printStackTrace(TAG + " WebView主进程目录隔离失败", t);
+        }
+    }
+
+    /** 主进程 WebView 目录后缀：与子进程的进程名后缀不会重名 */
+    private static final String MAIN_WEBVIEW_SUFFIX = "sesame_main";
+
+    private static void isolateSubProcessWebViewData(String packageName, String childProcess) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P
+                || packageName == null || childProcess == null || packageName.equals(childProcess)) {
+            return;
+        }
+        try {
+            String prefix = packageName + ":";
+            String suffix = childProcess.startsWith(prefix)
+                    ? childProcess.substring(prefix.length()) : childProcess;
+            // 目录名不能含路径分隔符；支付宝进程名通常只有字母、数字和下划线
+            suffix = suffix.replace(':', '_').replace('/', '_').replace('\\', '_');
+            if (suffix.isEmpty() || ".".equals(suffix) || "..".equals(suffix)) {
+                return;
+            }
+            android.webkit.WebView.setDataDirectorySuffix(suffix);
+            Log.i(TAG, "WebView数据目录已按子进程隔离: " + childProcess + "，后缀=" + suffix);
+        } catch (Throwable t) {
+            // 若宿主或其他模块已提前初始化 WebView，保留明确证据，不能冒充隔离成功
+            Log.printStackTrace(TAG + " WebView子进程目录隔离失败#进程=" + childProcess, t);
+        }
+    }
 
     /** 小程序常运行在独立进程：只装只读抓包能力，不初始化主进程任务与 RPC 调试入口。 */
     private static synchronized void installSubProcessCapture(XC_LoadPackage.LoadPackageParam lpparam) {
@@ -2947,10 +3508,22 @@ public class ApplicationHook {
         String childProcess = lpparam.processName;
         try {
             AppConfig.load();
-            MiniProgramCaptureHook.install(childLoader, childProcess, ApplicationHook::miniDebugEnabled);
+            // 抓包默认关闭。原先每个子进程启动都立即 hook 30 多个宿主网络类，
+            // 支付宝一次冷启动会拉起多个子进程，叠加起来就是明显的启动卡顿；
+            // 现在关闭时只留一个轻量文件监听（用于开关打开后补装），其余什么都不装。
+            installChildCaptureObserver(childLoader, childProcess);
             if (miniDebugEnabled()) {
-                ensureDeferredNetworkHook();
+                scheduleChildCaptureInstall(childLoader, childProcess);
             }
+            Log.i(TAG, "child capture observer installed: " + childProcess);
+        } catch (Throwable t) {
+            Log.printStackTrace(TAG + " child capture", t);
+        }
+    }
+
+    /** 子进程：监听公共配置变化，抓包开关打开后立即补装 Hook，关闭时复位 WebView 调试 */
+    private static void installChildCaptureObserver(final ClassLoader childLoader, final String childProcess) {
+        try {
             // App 的配置保存与这里共享同一文件。inotify 监听比周期轮询更及时，也不会在关闭时空转。
             captureConfigObserver = new android.os.FileObserver(FileUtil.MAIN_DIRECTORY_FILE.getAbsolutePath(),
                     android.os.FileObserver.CLOSE_WRITE | android.os.FileObserver.MOVED_TO
@@ -2963,6 +3536,7 @@ public class ApplicationHook {
                     try {
                         AppConfig.load();
                         if (miniDebugEnabled()) {
+                            MiniProgramCaptureHook.install(childLoader, childProcess, ApplicationHook::miniDebugEnabled);
                             ensureDeferredNetworkHook();
                         } else {
                             MiniProgramCaptureHook.resetWebViewDebugging();
@@ -2973,18 +3547,34 @@ public class ApplicationHook {
                 }
             };
             captureConfigObserver.startWatching();
-            Log.i(TAG, "child capture installed: " + childProcess);
         } catch (Throwable t) {
-            Log.printStackTrace(TAG + " child capture", t);
+            Log.printStackTrace(TAG + " child capture observer", t);
         }
+    }
+
+    /** 子进程里延迟安装抓包 Hook：启动时开关已打开也不要挤在冷启动路径上 */
+    private static void scheduleChildCaptureInstall(final ClassLoader childLoader, final String childProcess) {
+        long delay = DevicePerf.deferredHookDelayMs(context);
+        new Handler(Looper.getMainLooper()).postDelayed(() -> {
+            try {
+                if (!miniDebugEnabled()) {
+                    return;
+                }
+                MiniProgramCaptureHook.install(childLoader, childProcess, ApplicationHook::miniDebugEnabled);
+                ensureDeferredNetworkHook();
+            } catch (Throwable t) {
+                Log.printStackTrace(TAG + "#延迟安装子进程抓包 Hook", t);
+            }
+        }, delay);
     }
 
     /** PC 调试或手动小程序会话任一开启即记录；手动会话不会开放 RPC 调试门禁。 */
     static boolean miniDebugEnabled() {
         try {
-            return Boolean.TRUE.equals(AppConfig.INSTANCE.getEnableDebugLog())
-                    || (Boolean.TRUE.equals(AppConfig.INSTANCE.getGameAutoCapture())
-                    && Boolean.TRUE.equals(AppConfig.INSTANCE.getGameCaptureActive()));
+            return CapturePolicy.enabled(
+                    Boolean.TRUE.equals(AppConfig.INSTANCE.getEnableDebugLog()),
+                    Boolean.TRUE.equals(AppConfig.INSTANCE.getGameAutoCapture()),
+                    Boolean.TRUE.equals(AppConfig.INSTANCE.getGameCaptureActive()));
         } catch (Throwable ignored) {
             return false;
         }
@@ -3033,6 +3623,10 @@ public class ApplicationHook {
     private static void reloadAppConfig() {
         try {
             AppConfig.load();
+            // 启动时若关着自动更新，运行中重新开启也要能补装轻量监听，不必再重启支付宝
+            if (CredentialCapture.isEnabled()) {
+                CredentialCapture.install(classLoader);
+            }
             // PC 调试仍只受原「抓包记录」开关控制；手动抓包不会安装 RPC 执行入口或共享令牌。
             if (Boolean.TRUE.equals(AppConfig.INSTANCE.getEnableDebugLog())) {
                 installRpcRecordHook();
@@ -3111,47 +3705,58 @@ public class ApplicationHook {
         sendStatusBroadcast(context);
     }
 
-    /**
-     * 保活钉钉（com.alibaba.android.rimet）：按公共配置的开关与间隔检查并尝试拉起。
-     * 与钉钉侧 DdHostEntry.startKeepAlive 互为对端，组成双向守护。仅在支付宝主进程生效。
-     */
-    private static void startKeepAliveRimet() {
-        try {
-            if (context == null || processName == null
-                    || !processName.equals(context.getPackageName())) {
-                return;
-            }
-            java.io.File ownHeartbeat =
-                    new java.io.File(FileUtil.MAIN_DIRECTORY_FILE, "keepalive_heartbeat");
-            java.io.File otherHeartbeat = KeepAliveHelper.getDingTalkHeartbeatFile();
-            // 钉钉主进程里稳定存在的导出接收器（7.6.55 / 8.2.0 / 9.0.5 均核对过）
-            java.util.List<KeepAliveHelper.WakeTarget> targets = new java.util.ArrayList<>();
-            targets.add(new KeepAliveHelper.WakeTarget("com.alibaba.android.rimet",
-                    "com.alibaba.android.smallwidgetsdk.checkin.CheckInWidgetProvider",
-                    "dingtalk.appwidget.action.DINGTALK_APPWIDGET_UPDATE"));
-            targets.add(new KeepAliveHelper.WakeTarget("com.alibaba.android.rimet",
-                    "com.alibaba.android.smallwidgetsdk.general.GeneralDynamicWidgetProvider",
-                    "dingtalk.appwidget.action.DINGTALK_APPWIDGET_UPDATE"));
-            targets.add(new KeepAliveHelper.WakeTarget("com.alibaba.android.rimet",
-                    "com.alibaba.android.calendar.appwidget.provider.TodayCalendarWidgetProvider",
-                    "dingtalk.appwidget.action.DINGTALK_APPWIDGET_UPDATE"));
-            KeepAliveHelper.start(context, "com.alibaba.android.rimet",
-                    ownHeartbeat, otherHeartbeat, targets,
-                    new KeepAliveHelper.Source() {
-                        @Override
-                        public boolean enabled() {
-                            return AccountSwitchConfig.isKeepAliveRimetEnabled();
-                        }
+    /** 启动风暴判定窗口：这段时间内多次进程启动视为宿主被反复拉起（常见于恢复别版本配置后） */
+    private static final long BOOT_STORM_WINDOW_MS = 3 * 60_000L;
+    /** 窗口内启动次数达到该值即判定为启动风暴 */
+    private static final int BOOT_STORM_THRESHOLD = 3;
+    private static volatile boolean bootStormChecked;
+    private static volatile boolean bootStormDetected;
+    private static volatile int bootStormCount;
 
-                        @Override
-                        public int intervalMinutes() {
-                            return AccountSwitchConfig.getKeepAliveIntervalMinutes();
+    /**
+     * 每个进程只统计一次：把本次启动时间追加到 {@code boot_starts.txt}，
+     * 并只保留窗口内的记录。判定结果用于跳过一轮自动执行与保活唤醒，打断「越重启越忙」的循环。
+     */
+    private static void checkBootStormOnce() {
+        if (bootStormChecked) {
+            return;
+        }
+        bootStormChecked = true;
+        try {
+            java.io.File file = new java.io.File(FileUtil.MAIN_DIRECTORY_FILE, "boot_starts.txt");
+            long now = System.currentTimeMillis();
+            java.util.List<Long> stamps = new java.util.ArrayList<>();
+            if (file.exists()) {
+                String text = FileUtil.readFromFile(file);
+                if (!StringUtil.isEmpty(text)) {
+                    for (String line : text.split("\n")) {
+                        String trimmed = line.trim();
+                        if (trimmed.isEmpty()) {
+                            continue;
                         }
-                    },
-                    message -> Log.record("KeepAlive Rimet " + message));
+                        try {
+                            long stamp = Long.parseLong(trimmed);
+                            if (now - stamp <= BOOT_STORM_WINDOW_MS) {
+                                stamps.add(stamp);
+                            }
+                        } catch (NumberFormatException ignored) {
+                            // 脏行直接丢弃，不影响判定
+                        }
+                    }
+                }
+            }
+            stamps.add(now);
+            StringBuilder builder = new StringBuilder();
+            for (Long stamp : stamps) {
+                builder.append(stamp).append('\n');
+            }
+            if (!WriteResultPolicy.isSaved(FileUtil.write2File(builder.toString(), file))) {
+                Log.err(TAG, WriteResultPolicy.failedText("启动风暴记录"));
+            }
+            bootStormCount = stamps.size();
+            bootStormDetected = stamps.size() >= BOOT_STORM_THRESHOLD;
         } catch (Throwable t) {
-            Log.record("KeepAlive Rimet 启动失败: " + t);
-            Log.printStackTrace("KeepAlive Rimet#启动失败", t);
+            Log.printStackTrace(TAG + "#启动风暴检测", t);
         }
     }
 
@@ -3162,6 +3767,22 @@ public class ApplicationHook {
      * 不一定等于宿主 base.apk，于是被误判成「本地」。这里改为「宿主 assets 内嵌标记、
      * 框架释放目录（code_cache/mods）、同 APK 路径」三重判定，并打印决策日志便于后续核对。
      */
+    /**
+     * 运行环境只在本次进程内打印一次。
+     *
+     * <p>注入模式判定每次 hook 都会被调用，原先每轮都刷一条「运行环境#注入模式=… module=… host=…」，
+     * 日志里同一行重复十几遍、还带两条绝对路径，既没用又占行。这里压成一次、只留结论。
+     */
+    private static volatile boolean runtimeModeLogged = false;
+
+    private static void logRuntimeModeOnce(String mode) {
+        if (runtimeModeLogged) {
+            return;
+        }
+        runtimeModeLogged = true;
+        Log.i(TAG, "运行环境#" + mode);
+    }
+
     private static String getRuntimeInjectionMode(Context ctx) {
         String modulePath = runtimeModuleApkPath;
         String hostPath = null;
@@ -3173,7 +3794,7 @@ public class ApplicationHook {
         }
         // 1) 宿主 assets 里存在内嵌模块标记 → 内嵌（NPatch 集成/便携内置等）
         if (ctx != null && hasEmbeddedModuleMarker(ctx)) {
-            Log.i(TAG, "运行环境#注入模式=内嵌（宿主assets含内嵌模块标记） module=" + modulePath + " host=" + hostPath);
+            logRuntimeModeOnce("内嵌");
             return "内嵌";
         }
         // 2) NPatch 集成/内嵌模式的运行时特征：框架把内嵌模块释放到宿主
@@ -3183,7 +3804,7 @@ public class ApplicationHook {
         if (modulePath != null && !modulePath.isEmpty()) {
             String p = modulePath.replace('\\', '/');
             if (p.contains("/code_cache/mods/") || p.contains("/mods/" + MODULE_PACKAGE_NAME + "/")) {
-                Log.i(TAG, "运行环境#注入模式=内嵌（框架释放目录） module=" + modulePath + " host=" + hostPath);
+                logRuntimeModeOnce("内嵌");
                 return "内嵌";
             }
         }
@@ -3194,7 +3815,7 @@ public class ApplicationHook {
                 String moduleCanonical = new java.io.File(modulePath).getCanonicalPath();
                 String hostCanonical = new java.io.File(hostPath).getCanonicalPath();
                 if (moduleCanonical.equals(hostCanonical)) {
-                    Log.i(TAG, "运行环境#注入模式=内嵌（同APK） module=" + moduleCanonical + " host=" + hostCanonical);
+                    logRuntimeModeOnce("内嵌");
                     return "内嵌";
                 }
             } catch (Throwable ignored) {
@@ -3202,10 +3823,10 @@ public class ApplicationHook {
         }
         // 框架没上报模块路径时无法可靠判定，让 UI 只显示框架名，不硬写「本地」
         if (modulePath == null || modulePath.isEmpty()) {
-            Log.i(TAG, "运行环境#注入模式=未知（模块路径为空） host=" + hostPath);
+            logRuntimeModeOnce("未知");
             return null;
         }
-        Log.i(TAG, "运行环境#注入模式=本地 module=" + modulePath + " host=" + hostPath);
+        logRuntimeModeOnce("本地");
         return "本地";
     }
 
@@ -3243,6 +3864,13 @@ public class ApplicationHook {
             Intent reply = new Intent(ACTION_STATUS_REPLY);
             reply.setPackage(MODULE_PACKAGE_NAME);
             reply.putExtra("token", token);
+            reply.putExtra("needsConfigPush", !FileUtil.isSharedStorageUsable());
+            // 仅通过定向配对回包传递实际登录账号，读取失败不能影响探活。
+            try {
+                reply.putExtra("statisticsLoginUid", resolveLoggedUid());
+            } catch (Throwable ignored) {
+                // 账号服务可能尚未就绪。
+            }
             reply.putExtra("frameworkInfoKnown", runtimeFrameworkName != null);
             if (runtimeFrameworkName != null) {
                 reply.putExtra("frameworkName", runtimeFrameworkName);
@@ -3262,6 +3890,111 @@ public class ApplicationHook {
             ctx.sendBroadcast(reply);
         } catch (Throwable th) {
             Log.err(TAG, "sesame sendBroadcast status err:", th);
+        }
+    }
+
+    // ===== 云备份：任务执行完成后自动触发 =====
+    /** 「整轮结束检查」是否已排期：模型逐个收尾，只保留一次待办即可 */
+    private static final java.util.concurrent.atomic.AtomicBoolean cloudBackupCheckPending =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    /** 上次通知模块备份的时刻：两轮任务间隔很短时不必反复上传 */
+    private static final java.util.concurrent.atomic.AtomicLong lastCloudBackupRequestAt =
+            new java.util.concurrent.atomic.AtomicLong(0L);
+    /** 收尾后静默观察多久：模块之间本来就有短暂空窗，立即判断会把「中场」当成「整轮结束」 */
+    private static final long CLOUD_BACKUP_AFTER_TASK_DELAY_MS = 90_000L;
+    /** 自动触发的硬性最小间隔，与模块侧 30 分钟的兜底保持一致 */
+    private static final long CLOUD_BACKUP_REQUEST_MIN_INTERVAL_MS = 30 * 60_000L;
+
+    /**
+     * 模型任务收尾时调用：延迟检查整轮是否真的跑完，再通知模块 App 执行云备份。
+     * <p>只发触发广播，上传由模块进程完成 —— 宿主进程不该在跑完任务后再挂着一条大流量请求。
+     */
+    public static void scheduleCloudBackupAfterTasks() {
+        try {
+            AppConfig config = AppConfig.INSTANCE;
+            if (!Boolean.TRUE.equals(config.getCloudBackupEnabled())
+                    || !Boolean.TRUE.equals(config.getCloudBackupAfterTask())
+                    || StringUtil.isEmpty(config.getCloudBackupUrl())) {
+                return;
+            }
+            if (!cloudBackupCheckPending.compareAndSet(false, true)) {
+                return;
+            }
+            Handler handler = mainHandler;
+            if (handler == null) {
+                cloudBackupCheckPending.set(false);
+                return;
+            }
+            handler.postDelayed(() -> {
+                cloudBackupCheckPending.set(false);
+                try {
+                    if (io.github.daqinshihuang.sesame.data.task.ModelTask.isAnyTaskRunning()) {
+                        // 还有模块在跑（例如同步任务刚结束又来一轮），交给最后一次收尾重新排期
+                        return;
+                    }
+                    requestCloudBackup("任务执行完成");
+                } catch (Throwable t) {
+                    Log.printStackTrace(TAG + "#云备份检查", t);
+                }
+            }, CLOUD_BACKUP_AFTER_TASK_DELAY_MS);
+        } catch (Throwable t) {
+            cloudBackupCheckPending.set(false);
+            Log.printStackTrace(TAG + "#云备份排期", t);
+        }
+    }
+
+    /** 定向通知模块 App 执行上传；令牌与 App 侧共享目录里的副本比对通过才会被受理 */
+    private static void requestCloudBackup(String reason) {
+        Context ctx = context;
+        if (ctx == null) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        long last = lastCloudBackupRequestAt.get();
+        if (last > 0 && now - last < CLOUD_BACKUP_REQUEST_MIN_INTERVAL_MS) {
+            return;
+        }
+        // 模块 App 在共享目录里维护的云备份令牌；没有时退回本进程的 HTTP 令牌
+        String token = readCloudBackupToken();
+        if (token == null || token.isEmpty()) {
+            if (httpToken == null) {
+                resolveHttpToken();
+            }
+            token = httpToken;
+        }
+        if (token == null || token.isEmpty()) {
+            Log.record("云备份：令牌不可用，已跳过本次触发");
+            return;
+        }
+        if (!lastCloudBackupRequestAt.compareAndSet(last, now)) {
+            return;
+        }
+        try {
+            Intent intent = new Intent(
+                    io.github.daqinshihuang.sesame.util.CloudBackupManager.ACTION_REQUEST);
+            // 必须定向：令牌不能投给任意注册了同名 action 的应用
+            intent.setPackage(MODULE_PACKAGE_NAME);
+            intent.putExtra(io.github.daqinshihuang.sesame.util.CloudBackupManager.EXTRA_TOKEN, token);
+            intent.putExtra(io.github.daqinshihuang.sesame.util.CloudBackupManager.EXTRA_REASON, reason);
+            ctx.sendBroadcast(intent);
+            Log.record("云备份：已通知模块执行备份（" + reason + "）");
+        } catch (Throwable t) {
+            Log.err(TAG, "云备份触发失败:", t);
+        }
+    }
+
+    /** 读取模块 App 写在共享目录里的云备份触发令牌 */
+    private static String readCloudBackupToken() {
+        try {
+            java.io.File file = new java.io.File(FileUtil.MAIN_DIRECTORY_FILE,
+                    io.github.daqinshihuang.sesame.util.CloudBackupScheduler.SHARED_TOKEN_FILE_NAME);
+            if (!file.exists()) {
+                return null;
+            }
+            String token = FileUtil.readFromFile(file);
+            return token == null ? null : token.trim();
+        } catch (Throwable t) {
+            return null;
         }
     }
 
@@ -3414,7 +4147,19 @@ public class ApplicationHook {
                         return;
                     }
                     if (!verifyControl(intent)) {
-                        Log.record("受控通道令牌校验失败，已忽略");
+                        long now = System.currentTimeMillis();
+                        long last = lastControlTokenFailureLogAt.get();
+                        if ((last == 0 || now - last >= CONTROL_TOKEN_FAILURE_LOG_INTERVAL)
+                                && lastControlTokenFailureLogAt.compareAndSet(last, now)) {
+                            Log.record("受控通道令牌校验失败，已忽略；重复失败将按分钟折叠");
+                        } else {
+                            Log.debug("受控通道令牌校验失败，已忽略（重复记录已折叠）");
+                        }
+                        // 旧令牌查询原本一律静默丢弃，App 收不到状态回包就永远不知道需要重配对。
+                        // 仅 status 回送宿主当前状态，不执行任何受控动作；App 校验不符后会主动补配对。
+                        if ("status".equals(intent.getStringExtra("op"))) {
+                            sendStatusBroadcast(context);
+                        }
                         return;
                     }
                     String op = intent.getStringExtra("op");
@@ -3422,6 +4167,18 @@ public class ApplicationHook {
                     // 探活不会挤掉动作，动作之间也互不影响
                     if (controlRateLimited(op)) {
                         Log.record("受控通道触发过于频繁，已忽略#" + op);
+                        return;
+                    }
+                    if ("pushConfig".equals(op) && isOrderedBroadcast() && !intent.getBooleanExtra("exec", false)) {
+                        String payload = intent.getStringExtra("data");
+                        PendingResult result = goAsync();
+                        new Thread(() -> {
+                            try {
+                                if (applyPushedConfig(payload) == null) result.setResultCode(android.app.Activity.RESULT_OK);
+                            } finally {
+                                result.finish();
+                            }
+                        }, "Sesame-AutoConfig").start();
                         return;
                     }
                     String rejected = dispatchControl(op,
@@ -3468,6 +4225,10 @@ public class ApplicationHook {
             result.setPackage(MODULE_PACKAGE_NAME);
             result.putExtra("token", token);
             result.putExtra("challenge", challenge);
+            // 端口可能不是 8080（被占用时会换备用端口），模块 App 拉日志要用实际值
+            if (httpPort > 0) {
+                result.putExtra("port", httpPort);
+            }
             ctx.sendBroadcast(result);
             Log.record("已响应对口请求");
         } catch (Throwable th) {
@@ -3769,9 +4530,12 @@ public class ApplicationHook {
      * <p>标记只消费一次，超过 {@link #PENDING_PROFILE_TTL} 视为过期。
      */
     private static void checkPendingProfile(Context context) {
-        // 节流：onResume 与 onWindowFocusChanged 频繁触发，500ms 内只做一次磁盘检查；标记 TTL 20s，此延迟不影响消费
+        // 节流：onResume 与 onWindowFocusChanged 频繁触发，只按间隔做一次磁盘检查；标记 TTL 20s。
+        // 低端机的 Android/media stat 更慢，间隔再放宽一点，最多让跳转晚 1.5 秒。
         long now = System.currentTimeMillis();
-        if (now - pendingProfileLastCheckAt < PENDING_PROFILE_CHECK_INTERVAL_MS) {
+        long interval = DevicePerf.isLowEnd(context)
+                ? PENDING_PROFILE_CHECK_INTERVAL_MS * 3 : PENDING_PROFILE_CHECK_INTERVAL_MS;
+        if (now - pendingProfileLastCheckAt < interval) {
             return;
         }
         pendingProfileLastCheckAt = now;
@@ -3872,26 +4636,39 @@ public class ApplicationHook {
         } catch (Throwable t) {
             Log.printStackTrace(TAG + "#安装账号限制 Hook", t);
         }
+        try {
+            // 合种组队的跨设备好友消息通道（默认轻量；调试开关打开时额外探测宿主聊天类名）
+            io.github.daqinshihuang.sesame.model.task.antOrchard.OrchardTeamChat.install(classLoader);
+        } catch (Throwable t) {
+            Log.printStackTrace(TAG + "#安装合种聊天 Hook", t);
+        }
     }
 
     /**
-     * 注册 XRiver 页面的验证码处理器：高版本先用拼图方案（截图+缺口识别+拖动）自动过验证，
-     * 处理期间先让路，避免“滑动到底”把拼图拖坏；拼图失败后自动回调本地滑动逻辑。
+     * 注册 XRiver 页面的明确滑块文案处理器；已有拼图任务期间先让路，避免手势互相干扰。
+     * 普通 H5 页面没有验证特征时不进入处理链，也不再按页面类型做被动图像扫描。
      */
     private void registerPageCaptchaHandler() {
         try {
             enableWindowMonitoring(classLoader);
             final Captcha1Handler legacy = new Captcha1Handler();
             addHandler("com.alipay.mobile.nebulax.xriver.activity.XRiverActivity",
-                    (activity, root) -> {
-                        if (!FeatureFlagStore.isSlideCaptchaEnabled()) {
-                            return false;
+                    new SimplePageManager.ActivityFocusHandler() {
+                        @Override
+                        public boolean isApplicable(android.app.Activity activity, SimpleViewImage root) {
+                            // 普通 H5 也使用 XRiverActivity，不能仅凭页面类型就扫描或提示验证。
+                            // 拼图只由明确的验证 URL/弹窗启动；这里仅处理已有拼图任务或明确滑块文案。
+                            return FeatureFlagStore.isSlideCaptchaEnabled()
+                                    && (PuzzleCaptchaSolver.isHandling() || legacy.isApplicable(activity, root));
                         }
-                        if (PuzzleCaptchaSolver.isHandling()) {
-                            Log.i(TAG, "XRiver 拼图自动验证进行中，暂缓本地滑动");
-                            return true;
+
+                        @Override
+                        public boolean handleActivity(android.app.Activity activity, SimpleViewImage root) {
+                            if (PuzzleCaptchaSolver.isHandling()) {
+                                return true;
+                            }
+                            return legacy.handleActivity(activity, root);
                         }
-                        return legacy.handleActivity(activity, root);
                     });
         } catch (Throwable t) {
             Log.printStackTrace(TAG + "#注册页面验证处理器失败", t);

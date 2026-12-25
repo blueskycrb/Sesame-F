@@ -64,10 +64,10 @@ public class AccountSwitchListModelField extends ModelField<List<String>> implem
     }
 
     @Override
-    public void applyGlobalValue(Object value) {
+    public boolean applyGlobalValue(Object value) {
         if (value == null) {
             super.setObjectValue(getValue());
-            return;
+            return true;
         }
         try {
             List<AccountSwitchConfig.Account> current =
@@ -93,10 +93,14 @@ public class AccountSwitchListModelField extends ModelField<List<String>> implem
                     ordered.add(account);
                 }
             }
-            AccountSwitchConfig.setAccountSwitchAccounts(ordered);
-            super.setObjectValue(getValue());
+            boolean saved = AccountSwitchConfig.setAccountSwitchAccounts(ordered);
+            if (saved) {
+                super.setObjectValue(getValue());
+            }
+            return saved;
         } catch (Throwable t) {
             Log.printStackTrace("AccountSwitchListModelField#保存账号列表失败", t);
+            return false;
         }
     }
 

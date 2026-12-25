@@ -12,6 +12,7 @@ import io.github.daqinshihuang.sesame.util.FileUtil;
 import io.github.daqinshihuang.sesame.util.JsonUtil;
 import io.github.daqinshihuang.sesame.entity.FriendWatch;
 import io.github.daqinshihuang.sesame.util.Log;
+import io.github.daqinshihuang.sesame.ui.settings.WriteResultPolicy;
 
 import java.lang.reflect.Field;
 import java.util.*;
@@ -90,7 +91,9 @@ public class UserIdMap {
         }
         accountIndexMap.put(userId, next);
         try {
-            FileUtil.write2File(JsonUtil.toJsonString(accountIndexMap), FileUtil.getAccountIndexFile());
+            if (!WriteResultPolicy.isSaved(FileUtil.write2File(JsonUtil.toJsonString(accountIndexMap), FileUtil.getAccountIndexFile()))) {
+                Log.err("UserIdMap", WriteResultPolicy.failedText("账号序号索引"));
+            }
         } catch (Exception e) {
             Log.printStackTrace(e);
         }
@@ -114,7 +117,9 @@ public class UserIdMap {
         }
         if (changed) {
             try {
-                FileUtil.write2File(JsonUtil.toJsonString(accountIndexMap), FileUtil.getAccountIndexFile());
+                if (!WriteResultPolicy.isSaved(FileUtil.write2File(JsonUtil.toJsonString(accountIndexMap), FileUtil.getAccountIndexFile()))) {
+                    Log.err("UserIdMap", WriteResultPolicy.failedText("账号序号索引"));
+                }
             } catch (Exception e) {
                 Log.printStackTrace(e);
             }
@@ -213,14 +218,34 @@ public class UserIdMap {
 
                 if (selfEntity != null) {
                     UserIdMap.add(selfEntity);
-                    UserIdMap.saveSelf(selfEntity);
                 } else {
                     Log.record("未能获取自身账号信息，配置页副标题将回退为用户ID");
                 }
-                UserIdMap.save(selfId);
+                // 把好友表 / 自身信息的序列化+写盘移出主线程：好友多时这是重活
+                // （整表 JSON 序列化 + 文件写），在主线程跑会掉帧。先拍快照再后台写，
+                // 避免与并发 add 竞态；内存表已就绪，friendListLoaded 立即置 true。
+                final Map<String, UserEntity> snapshot = new HashMap<>(userMap);
+                final UserEntity selfSnapshot = selfEntity;
+                final String selfUid = selfId;
+                new Thread(() -> {
+                    try {
+                        if (selfSnapshot != null) {
+                            saveSelf(selfSnapshot);
+                        }
+                        if (!WriteResultPolicy.isSaved(FileUtil.write2File(JsonUtil.toJsonString(snapshot),
+                                FileUtil.getFriendIdMapFile(selfUid)))) {
+                            Log.err("UserIdMap", WriteResultPolicy.failedText("好友ID索引快照"));
+                        }
+                    } catch (Throwable t) {
+                        Log.printStackTrace(t);
+                    }
+                }, "Sesame-SaveFriends").start();
                 friendListLoaded = true;
-                // 好友表刚刷新完，把统计文件里「只有 ID 没有昵称」的条目补上名字
-                FriendWatch.backfillNames(selfId);
+                // 好友表刚刷新完，把统计文件里「只有 ID 没有昵称」的条目补上名字。
+                // 必须放子线程：backfillNames 是 synchronized，且要整份读写 friendWatch.json；
+                // 在主线程跑会与后台收能量的 updateEnergySummation 抢 FriendWatch 类锁，
+                // 支付宝主线程被锁住时打开森林等 H5 页面会明显卡顿。
+                new Thread(() -> FriendWatch.backfillNames(selfId), "Sesame-BackfillNames").start();
             } catch (Throwable t) {
                 Log.i("checkUnknownId.run err:");
                 Log.printStackTrace(t);
@@ -318,6 +343,11 @@ public class UserIdMap {
         Log.setAccountLabel(getAccountLabel(userId));
     }
     
+    /** 当前登录用户 uid，尚未读取到时为 null */
+    public static String getCurrentUserId() {
+        return currentUid;
+    }
+
     public static String getCurrentMaskName() {
         return getMaskName(currentUid);
     }
@@ -350,6 +380,24 @@ public class UserIdMap {
     public static UserEntity get(String userId) {
         return userMap.get(userId);
     }
+
+    /**
+     * 只读读取该账号已落盘的 self.json，不触碰全局 userMap。
+     * <p>供账号列表这类「只想看昵称」的场景使用：{@link #loadSelf(String)} 会清空全局 userMap，
+     * 在遍历账号的循环里调用会让全局表最后只剩一个账号的数据。
+     */
+    public static UserEntity peekSelf(String userId) {
+        try {
+            String body = FileUtil.readFromFile(FileUtil.getSelfIdFile(userId));
+            if (body.isEmpty()) return null;
+            UserEntity.UserDto dto = JsonUtil.parseObject(body, new TypeReference<UserEntity.UserDto>() {
+            });
+            return dto == null ? null : dto.toEntity();
+        } catch (Exception e) {
+            Log.printStackTrace(e);
+            return null;
+        }
+    }
     
     public synchronized static void add(UserEntity userEntity) {
         String userId = userEntity.getUserId();
@@ -378,6 +426,33 @@ public class UserIdMap {
             Log.printStackTrace(e);
         }
         friendListLoaded = true;
+    }
+
+    /**
+     * 只读读取已落盘的好友表，不触碰内存缓存。
+     * <p>内存表正被 {@link #initUser(String)} 异步重建（已 unload、尚未载入完）时，
+     * 直接 {@link #load(String)} 会与重建线程互相清表，读一份快照更安全。
+     */
+    public static List<UserEntity> peekSavedFriends(String userId) {
+        List<UserEntity> friends = new ArrayList<>();
+        try {
+            String body = FileUtil.readFromFile(FileUtil.getFriendIdMapFile(userId));
+            if (!body.isEmpty()) {
+                Map<String, UserEntity.UserDto> dtoMap = JsonUtil.parseObject(body, new TypeReference<Map<String, UserEntity.UserDto>>() {
+                });
+                if (dtoMap != null) {
+                    for (UserEntity.UserDto dto : dtoMap.values()) {
+                        UserEntity entity = dto == null ? null : dto.toEntity();
+                        if (entity != null && entity.getUserId() != null && !entity.getUserId().isEmpty()) {
+                            friends.add(entity);
+                        }
+                    }
+                }
+            }
+        } catch (Exception e) {
+            Log.printStackTrace(e);
+        }
+        return friends;
     }
     
     public synchronized static void unload() {

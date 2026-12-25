@@ -7,8 +7,10 @@
  */
 package io.github.daqinshihuang.sesame.model.task.sesameSports;
 
+import io.github.daqinshihuang.sesame.hook.ApplicationHook;
 import io.github.daqinshihuang.sesame.hook.MtopSender;
 import io.github.daqinshihuang.sesame.hook.SesameDogAuth;
+import io.github.daqinshihuang.sesame.model.task.antMember.MemberActionBudget;
 import io.github.daqinshihuang.sesame.util.Log;
 import io.github.daqinshihuang.sesame.util.StringUtil;
 
@@ -140,7 +142,7 @@ public class SesameSportsRpcCall {
                 try {
                     JSONObject data = new JSONObject();
                     data.put("chn", CHN);
-                    return MtopSender.send(api, VERSION, data.toString(), false, authHeaders(token));
+                    return call(api, VERSION, data.toString(), false, authHeaders(token), "");
                 } catch (Throwable t) {
                     Log.err(TAG, "clam call err:" + api, t);
                     return null;
@@ -155,7 +157,7 @@ public class SesameSportsRpcCall {
             @Override
             public MtopSender.Result run(String token) {
                 try {
-                    return MtopSender.send(api, VERSION, "{}", false, authHeaders(token));
+                    return call(api, VERSION, "{}", false, authHeaders(token), "");
                 } catch (Throwable t) {
                     Log.err(TAG, "mining call err:" + api, t);
                     return null;
@@ -214,8 +216,8 @@ public class SesameSportsRpcCall {
             data.put("extraData", extra.toString());
             // 抓包里 pageroute 也带 alty_ext/alty_sso_token; 拿不到 token 也不阻断(该接口本身不校验)
             String token = SesameDogAuth.peekToken();
-            return MtopSender.send(API_PAGEROUTE, VERSION, data.toString(), false,
-                    StringUtil.isEmpty(token) ? null : authHeaders(token));
+            return call(API_PAGEROUTE, VERSION, data.toString(), false,
+                    StringUtil.isEmpty(token) ? null : authHeaders(token), "");
         } catch (Throwable t) {
             Log.err(TAG, "pageroute err:", t);
             return null;
@@ -230,8 +232,8 @@ public class SesameSportsRpcCall {
         try {
             JSONObject data = new JSONObject();
             String token = SesameDogAuth.peekToken();
-            return MtopSender.send(API_PLAY_STATE, VERSION, data.toString(), false,
-                    StringUtil.isEmpty(token) ? null : authHeaders(token));
+            return call(API_PLAY_STATE, VERSION, data.toString(), false,
+                    StringUtil.isEmpty(token) ? null : authHeaders(token), "");
         } catch (Throwable t) {
             Log.err(TAG, "playState err:", t);
             return null;
@@ -250,7 +252,7 @@ public class SesameSportsRpcCall {
                     extend.put("dogVersion", "3.0");
                     JSONObject data = new JSONObject();
                     data.put("extendData", extend.toString());
-                    return MtopSender.send(API_INDEX, VERSION, data.toString(), false, authHeaders(token));
+                    return call(API_INDEX, VERSION, data.toString(), false, authHeaders(token), "");
                 } catch (Throwable t) {
                     Log.err(TAG, "index err:", t);
                     return null;
@@ -268,7 +270,7 @@ public class SesameSportsRpcCall {
             @Override
             public MtopSender.Result run(String token) {
                 try {
-                    return MtopSender.send(API_REFRESH_POINTS, VERSION, "{}", true, authHeaders(token));
+                    return call(API_REFRESH_POINTS, VERSION, "{}", true, authHeaders(token), "");
                 } catch (Throwable t) {
                     Log.err(TAG, "refreshPoints err:", t);
                     return null;
@@ -288,8 +290,8 @@ public class SesameSportsRpcCall {
             @Override
             public MtopSender.Result run(String token) {
                 try {
-                    return MtopSender.send(API_SIGN, VERSION, "{\"extendData\":\"{\\\"chn\\\":\\\"\\\"}\"}",
-                            false, authHeaders(token));
+                    return call(API_SIGN, VERSION, "{\"extendData\":\"{\\\"chn\\\":\\\"\\\"}\"}",
+                            false, authHeaders(token), "");
                 } catch (Throwable t) {
                     Log.err(TAG, "sign err:", t);
                     return null;
@@ -306,7 +308,8 @@ public class SesameSportsRpcCall {
                 try {
                     JSONObject data = new JSONObject();
                     data.put("activityId", activityId);
-                    return MtopSender.send(API_SIGN_PITS, VERSION, data.toString(), false, authHeaders(token));
+                    return call(API_SIGN_PITS, VERSION, data.toString(), false, authHeaders(token),
+                            "activityId=" + activityId);
                 } catch (Throwable t) {
                     Log.err(TAG, "signPits err:", t);
                     return null;
@@ -330,7 +333,8 @@ public class SesameSportsRpcCall {
                     JSONObject data = new JSONObject();
                     data.put("activityId", activityId);
                     data.put("periodId", periodId);
-                    return MtopSender.send(API_SIGN_DO, VERSION, data.toString(), false, authHeaders(token));
+                    return call(API_SIGN_DO, VERSION, data.toString(), false, authHeaders(token),
+                            "activityId=" + activityId + "|periodId=" + periodId);
                 } catch (Throwable t) {
                     Log.err(TAG, "doSign err:", t);
                     return null;
@@ -352,7 +356,8 @@ public class SesameSportsRpcCall {
                     JSONObject data = new JSONObject();
                     data.put("extendData", extend.toString());
                     data.put("playingKey", playingKey == null ? "" : playingKey);
-                    return MtopSender.send(API_FORWARD, VERSION, data.toString(), true, authHeaders(token));
+                    return call(API_FORWARD, VERSION, data.toString(), true, authHeaders(token),
+                            "playingKey=" + playingKey);
                 } catch (Throwable t) {
                     Log.err(TAG, "forward err:", t);
                     return null;
@@ -367,7 +372,7 @@ public class SesameSportsRpcCall {
             @Override
             public MtopSender.Result run(String token) {
                 try {
-                    return MtopSender.send(API_LIST_RECORD, VERSION, "{}", false, authHeaders(token));
+                    return call(API_LIST_RECORD, VERSION, "{}", false, authHeaders(token), "");
                 } catch (Throwable t) {
                     Log.err(TAG, "listRecords err:", t);
                     return null;
@@ -384,7 +389,8 @@ public class SesameSportsRpcCall {
                 try {
                     JSONObject data = new JSONObject();
                     data.put("playingRecordId", recordIdValue(playingRecordId));
-                    return MtopSender.send(API_CHANGE_RECORD, VERSION, data.toString(), false, authHeaders(token));
+                    return call(API_CHANGE_RECORD, VERSION, data.toString(), false, authHeaders(token),
+                            "playingRecordId=" + playingRecordId);
                 } catch (Throwable t) {
                     Log.err(TAG, "changeRecord err:", t);
                     return null;
@@ -404,7 +410,7 @@ public class SesameSportsRpcCall {
                     JSONObject data = new JSONObject();
                     data.put("extendData", extend.toString());
                     data.put("pageSize", 20);
-                    return MtopSender.send(API_QUERY_AWARD, VERSION, data.toString(), false, authHeaders(token));
+                    return call(API_QUERY_AWARD, VERSION, data.toString(), false, authHeaders(token), "");
                 } catch (Throwable t) {
                     Log.err(TAG, "queryAward err:", t);
                     return null;
@@ -424,7 +430,8 @@ public class SesameSportsRpcCall {
                     JSONObject data = new JSONObject();
                     data.put("awardKey", awardKey == null ? "" : awardKey);
                     data.put("extendData", extend.toString());
-                    return MtopSender.send(API_CHOOSE_AWARD, VERSION, data.toString(), false, authHeaders(token));
+                    return call(API_CHOOSE_AWARD, VERSION, data.toString(), false, authHeaders(token),
+                            "awardKey=" + awardKey);
                 } catch (Throwable t) {
                     Log.err(TAG, "chooseAwardPlay err:", t);
                     return null;
@@ -445,7 +452,8 @@ public class SesameSportsRpcCall {
                 try {
                     JSONObject data = new JSONObject();
                     data.put("taskActivityId", activityId == null ? "" : activityId);
-                    return MtopSender.send(API_TASK_MODULE, VERSION, data.toString(), false, authHeaders(token));
+                    return call(API_TASK_MODULE, VERSION, data.toString(), false, authHeaders(token),
+                            "activityId=" + activityId);
                 } catch (Throwable t) {
                     Log.err(TAG, "taskModuleInfo err:", t);
                     return null;
@@ -472,7 +480,8 @@ public class SesameSportsRpcCall {
                     JSONObject data = new JSONObject();
                     data.put("extendParams", ep.toString());
                     data.put("taskActivityId", TASK_ACTIVITY_ID);
-                    return MtopSender.send(API_TASK_MODULE, VERSION, data.toString(), true, authHeaders(token));
+                    return call(API_TASK_MODULE, VERSION, data.toString(), true, authHeaders(token),
+                            "backwardTaskId=" + taskId);
                 } catch (Throwable t) {
                     Log.err(TAG, "taskModuleInfoBackward err:", t);
                     return null;
@@ -543,7 +552,8 @@ public class SesameSportsRpcCall {
                     if (!StringUtil.isEmpty(extendParams)) {
                         data.put("extendParams", extendParams);
                     }
-                    return MtopSender.send(api, VERSION, data.toString(), true, authHeaders(token));
+                    return call(api, VERSION, data.toString(), true, authHeaders(token),
+                            "taskId=" + taskId);
                 } catch (Throwable t) {
                     Log.err(TAG, "taskStateCall err: " + api, t);
                     return null;
@@ -572,7 +582,8 @@ public class SesameSportsRpcCall {
                     JSONObject data = new JSONObject();
                     data.put("extendParams", ep.toString());
                     data.put("taskId", Long.parseLong(taskId.trim()));
-                    return MtopSender.send(API_TASK_DONE, VERSION, data.toString(), true, authHeaders(token));
+                    return call(API_TASK_DONE, VERSION, data.toString(), true, authHeaders(token),
+                            "taskId=" + taskId);
                 } catch (Throwable t) {
                     Log.err(TAG, "doneTaskWithSpm err:", t);
                     return null;
@@ -598,7 +609,8 @@ public class SesameSportsRpcCall {
                     JSONObject data = new JSONObject();
                     data.put("extendParams", ep.toString());
                     data.put("taskId", taskId == null ? "" : taskId);
-                    return MtopSender.send(API_TASK_DETAIL, VERSION, data.toString(), true, authHeaders(token));
+                    return call(API_TASK_DETAIL, VERSION, data.toString(), true, authHeaders(token),
+                            "taskId=" + taskId);
                 } catch (Throwable t) {
                     Log.err(TAG, "queryUserTaskDetail err:", t);
                     return null;
@@ -622,7 +634,7 @@ public class SesameSportsRpcCall {
                     ep.put("fromChannel", CHN);
                     JSONObject data = new JSONObject();
                     data.put("extendParams", ep.toString());
-                    return MtopSender.send(API_MINI_APP_INDEX_VISIT, VERSION, data.toString(), true, authHeaders(token));
+                    return call(API_MINI_APP_INDEX_VISIT, VERSION, data.toString(), true, authHeaders(token), "");
                 } catch (Throwable t) {
                     Log.err(TAG, "miniAppIndexVisit err:", t);
                     return null;
@@ -778,7 +790,8 @@ public class SesameSportsRpcCall {
                     data.put("itemId", itemId == null ? "" : itemId);
                     data.put("itemType", StringUtil.isEmpty(itemType) ? "CPS" : itemType);
                     data.put("taskId", Long.parseLong(taskId.trim()));
-                    return MtopSender.send(API_ITEM_CLICK, VERSION, data.toString(), true, authHeaders(token));
+                    return call(API_ITEM_CLICK, VERSION, data.toString(), true, authHeaders(token),
+                            "taskId=" + taskId + "|itemId=" + itemId);
                 } catch (Throwable t) {
                     Log.err(TAG, "itemClickTask err:", t);
                     return null;
@@ -808,7 +821,7 @@ public class SesameSportsRpcCall {
                     data.put("pageSize", 10);
                     data.put("spm", "a21i0.47045326");
                     data.put("tabId", "");
-                    return MtopSender.send(API_GOODS_AD, VERSION, data.toString(), false, authHeaders(token));
+                    return call(API_GOODS_AD, VERSION, data.toString(), false, authHeaders(token), "moduleId=505");
                 } catch (Throwable t) {
                     Log.err(TAG, "goodsAdBody err:", t);
                     return null;
@@ -872,7 +885,9 @@ public class SesameSportsRpcCall {
                     data.put("spmId", spm + ".goods-fall." + goodsFallIdx);
                     data.put("strItemId", item == null ? "" : item.optString("strItemId", ""));
                     data.put("tabId", tabId);
-                    return MtopSender.send(API_GOODS_AD_CLICK, VERSION, data.toString(), true, authHeaders(token));
+                    return call(API_GOODS_AD_CLICK, VERSION, data.toString(), true, authHeaders(token),
+                            "taskId=" + taskId + "|itemId="
+                                    + (item == null ? "" : item.optString("strItemId", "")));
                 } catch (Throwable t) {
                     Log.err(TAG, "goodsAdReportClick err:", t);
                     return null;
@@ -909,7 +924,8 @@ public class SesameSportsRpcCall {
                 try {
                     JSONObject data = new JSONObject();
                     data.put("taskId", taskId == null ? "" : taskId);
-                    return MtopSender.send(API_CLAIM_TASK, VERSION, data.toString(), true, authHeaders(token));
+                    return call(API_CLAIM_TASK, VERSION, data.toString(), true, authHeaders(token),
+                            "taskId=" + taskId);
                 } catch (Throwable t) {
                     Log.err(TAG, "claimTaskReward err:", t);
                     return null;
@@ -921,13 +937,13 @@ public class SesameSportsRpcCall {
     /** 领奖返回里实际到手的体力(grantResult.pointNum), 解析不到返回 -1。 */
     public static int claimedPoints(MtopSender.Result result) {
         JSONObject grant = grantResultOf(result);
-        return grant == null ? -1 : toInt(grant.optString("pointNum"), -1);
+        return grant == null ? -1 : StringUtil.parseIntOrDefault(grant.optString("pointNum"), -1);
     }
 
     /** 领奖返回里实际到手的卡币(grantResult.kabiNum, 部分任务没有), 解析不到返回 -1。 */
     public static int claimedKabi(MtopSender.Result result) {
         JSONObject grant = grantResultOf(result);
-        return grant == null ? -1 : toInt(grant.optString("kabiNum"), -1);
+        return grant == null ? -1 : StringUtil.parseIntOrDefault(grant.optString("kabiNum"), -1);
     }
 
     private static JSONObject grantResultOf(MtopSender.Result result) {
@@ -1072,13 +1088,13 @@ public class SesameSportsRpcCall {
                 }
                 String sub = task.optString("subAddInfo");
                 JSONObject taskData = task.optJSONObject("taskData");
-                int browseTime = taskData == null ? 0 : toInt(taskData.optString("browseTime"), 0);
+                int browseTime = taskData == null ? 0 : StringUtil.parseIntOrDefault(taskData.optString("browseTime"), 0);
                 String notFinishLink = task.optString("notFinishLink");
                 String finishLink = task.optString("finishLink");
                 list.add(new TaskItem(id, task.optString("pitId"), task.optString("taskType"),
                         task.optString("taskMainHead"), task.optString("taskSubHead"), task.optString("status"),
-                        rewardOf(sub), toInt(task.optString("finishCount"), 0),
-                        toInt(task.optString("goalFinishCount"), 0), browseTime,
+                        rewardOf(sub), StringUtil.parseIntOrDefault(task.optString("finishCount"), 0),
+                        StringUtil.parseIntOrDefault(task.optString("goalFinishCount"), 0), browseTime,
                         "1".equals(task.optString("taskOnlineStatus")),
                         taskData == null ? "" : taskData.toString(), task.toString(),
                         StringUtil.isEmpty(notFinishLink) ? finishLink : notFinishLink));
@@ -1127,7 +1143,7 @@ public class SesameSportsRpcCall {
             return -1;
         }
         JSONObject body = result.body();
-        return body == null ? -1 : toInt(body.optString("taskFinishedCountToday"), -1);
+        return body == null ? -1 : StringUtil.parseIntOrDefault(body.optString("taskFinishedCountToday"), -1);
     }
 
     /** 从 "3000体力" 这类文案里抠出体力数。 */
@@ -1144,19 +1160,9 @@ public class SesameSportsRpcCall {
                 break;
             }
         }
-        return toInt(sb.toString(), 0);
+        return StringUtil.parseIntOrDefault(sb.toString(), 0);
     }
 
-    private static int toInt(String text, int def) {
-        if (StringUtil.isEmpty(text)) {
-            return def;
-        }
-        try {
-            return Integer.parseInt(text.trim());
-        } catch (Throwable ignore) {
-            return def;
-        }
-    }
 
     // ═══════════════════════════ 公共 ═══════════════════════════
 
@@ -1181,6 +1187,116 @@ public class SesameSportsRpcCall {
      * 取 token 调接口; 若是 token 失效类失败, 作废缓存后强刷一次再试。
      * 返回 null 表示无法执行(没有任何可用 token)。
      */
+    /**
+     * 统一请求入口：先过闸门（熔断 / 同 key 尝试上限 / 分类每日预算），再发 MTOP 请求，
+     * 响应按 {@link SesameSportsRequestGate#classify} 分级登记并节拍等待；闸门拒绝或异常返回 null。
+     */
+    private static MtopSender.Result call(String api, String version, String dataText, boolean needWua,
+                                          java.util.Map<String, String> headers, String detail) {
+        String category = categoryOf(api);
+        if (!SesameSportsRequestGate.allow(requestKey(api, detail), category)) {
+            return null;
+        }
+        MtopSender.Result r;
+        try {
+            r = MtopSender.send(api, version, dataText, needWua, headers);
+        } catch (Throwable t) {
+            SesameSportsRequestGate.recordFailure();
+            Log.record("体育乐游记 RPC异常：" + api + "[" + t.getClass().getSimpleName() + "]");
+            SesameSportsRequestGate.sleep();
+            return null;
+        }
+        SesameSportsRequestGate.record(r);
+        SesameSportsRequestGate.sleep();
+        return r;
+    }
+
+    /**
+     * WebView native 桥接用：保留原始 JSON 文本，仍走统一闸门（预算/节拍/熔断/结果分级）。
+     *
+     * <p>SesameSportsNative 的 JS 页面需要解析 MTOP 原始 {@code ret/data} 结构，
+     * 不能改走 MtopSender.Result 的重组结构；这里仍把直连收口在统一入口内，
+     * 并按 {@link SesameSportsRequestGate#classify(String, String, String, String)} 分级登记。
+     */
+    public static String rawJsonCall(String api, String dataText) {
+        String name = api == null ? "" : api.trim();
+        if (name.isEmpty()) {
+            return null;
+        }
+        String category = categoryOf(name);
+        if (!SesameSportsRequestGate.allow(requestKey(name, ""), category)) {
+            return null;
+        }
+        String raw;
+        try {
+            raw = ApplicationHook.requestString(name, dataText == null ? "{}" : dataText);
+        } catch (Throwable t) {
+            SesameSportsRequestGate.recordFailure();
+            Log.record("体育乐游记 native RPC异常：" + name + "[" + t.getClass().getSimpleName() + "]");
+            SesameSportsRequestGate.sleep();
+            return null;
+        }
+        if (raw == null) {
+            SesameSportsRequestGate.recordFailure();
+            SesameSportsRequestGate.sleep();
+            return null;
+        }
+        String retCode = "";
+        String retMsg = "";
+        try {
+            JSONObject jo = new JSONObject(raw);
+            JSONArray ret = jo.optJSONArray("ret");
+            retCode = ret != null && ret.length() > 0
+                    ? ret.optString(0, "") : jo.optString("resultCode", "");
+            retMsg = jo.optString("message", jo.optString("resultDesc", ""));
+        } catch (Throwable ignore) {
+        }
+        SesameSportsRequestGate.record(SesameSportsRequestGate.classify(retCode, retMsg, raw, ""));
+        SesameSportsRequestGate.sleep();
+        return raw;
+    }
+
+    /** 按接口族归类到 {@code MemberActionBudget.CAT_DOGSPORT_*}。 */
+    static String categoryOf(String api) {
+        String name = api == null ? "" : api;
+        if (name.contains(".play.clam.")) {
+            return MemberActionBudget.CAT_DOGSPORT_CLAM;
+        }
+        if (name.contains(".play.mining.")) {
+            return MemberActionBudget.CAT_DOGSPORT_MINING;
+        }
+        if (name.contains(".play.scratch.")) {
+            return MemberActionBudget.CAT_DOGSPORT_SCRATCH;
+        }
+        if (name.contains(".dog.common.sign") || name.contains(".messi.sign.")) {
+            return MemberActionBudget.CAT_DOGSPORT_SIGN;
+        }
+        if (name.endsWith(".dog.common.forward")) {
+            return MemberActionBudget.CAT_DOGSPORT_FORWARD;
+        }
+        if (name.contains("playingrecord") || name.endsWith(".queryAward")
+                || name.endsWith(".chooseAwardPlay")) {
+            return MemberActionBudget.CAT_DOGSPORT_RECORD;
+        }
+        if (name.contains("taskcenter") || name.endsWith(".task.done")
+                || name.endsWith(".quest.miniAppIndexVisit") || name.endsWith(".goodsad.getAds")
+                || name.endsWith(".goodsad.report.click")) {
+            return MemberActionBudget.CAT_DOGSPORT_TASK;
+        }
+        if (name.endsWith(".common.pageroute") || name.endsWith(".obtainPlayState")
+                || name.endsWith(".dog.common.index") || name.endsWith(".dog.common.refreshPoints")) {
+            return MemberActionBudget.CAT_DOGSPORT_HOME;
+        }
+        return MemberActionBudget.CAT_DOGSPORT_OTHER;
+    }
+
+    /** requestKey = 接口名 + 关键参数，用于同 key 单轮尝试上限。 */
+    static String requestKey(String api, String detail) {
+        String name = api == null ? "" : api;
+        String d = detail == null ? "" : detail.trim();
+        return d.isEmpty() ? name : name + "|" + d;
+    }
+
     private static MtopSender.Result withToken(TokenCall call) {
         MtopSender.Result last = null;
         for (int attempt = 0; attempt < 2; attempt++) {
