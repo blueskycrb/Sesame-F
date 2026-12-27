@@ -122,7 +122,7 @@ fun ThemeScreen(activity: MiuixThemeActivity) {
 
     val activeId = ThemePrefs.themeId
     val installedThemes = ThemePrefs.installedThemes
-    val dark = LocalHostThemeStyle.current?.dark ?: (MiuixTheme.colorScheme.surface.luminance() < 0.35f)
+    val dark = LocalHostThemeStyle.current?.dark ?: glassContentDark(MiuixTheme.colorScheme.surface.luminance() < 0.35f)
 
     var settingsThemeId by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
@@ -271,7 +271,7 @@ fun ThemeScreen(activity: MiuixThemeActivity) {
 
     Scaffold(
         topBar = { LogTopBar(title = "主题", onBack = { activity.finish() }) },
-        containerColor = if (LocalHostThemeStyle.current != null) Color.Transparent else MiuixTheme.colorScheme.surface
+        containerColor = glassPageContainerColor()
     ) { padding ->
         Column(
             Modifier
@@ -477,14 +477,63 @@ private fun ThemePreviewDialog(theme: ThemePackage, dark: Boolean, onDismiss: ()
     }
 }
 
-/** 某个主题自己的设置页：字体大小 + 该主题声明的设置项（按主题独立保存） */
+/** 主题设置里的开关项：一行一个，改动即时落盘 */
+@Composable
+private fun ThemeBooleanSettingRow(theme: ThemePackage, def: ThemeSettingDefinition) {
+    val context = LocalContext.current
+    val checked = ThemePrefs.settingValueFor(theme, def.key) == "true"
+    val summary = if (def.binding == BINDING_MONET && !LiquidGlass.monetSupported) {
+        "当前系统低于 Android 12，不支持动态取色"
+    } else {
+        def.summary
+    }
+    BooleanSwitch(
+        title = def.title,
+        checked = checked,
+        summary = summary.ifBlank { null }
+    ) { checkedValue ->
+        ThemePrefs.setSettingFor(context, theme, def.key, checkedValue.toString())
+    }
+}
+
+/** 主题设置里的选择项：摘要带当前选项与降级提示 */
+@Composable
+private fun ThemeChoiceSettingRow(
+    theme: ThemePackage,
+    def: ThemeSettingDefinition,
+    isActive: Boolean,
+    onClick: () -> Unit
+) {
+    val current = ThemePrefs.settingValueFor(theme, def.key)
+    val option = def.options.firstOrNull { it.value == current } ?: def.options.firstOrNull()
+    val baseSummary = if (option != null) {
+        listOf(option.label, option.summary).filter { it.isNotBlank() }.joinToString("：")
+    } else {
+        def.summary
+    }
+    val summary = when {
+        def.binding == BINDING_GLASS_LEVEL && isActive &&
+            LiquidGlass.level == GlassLevel.ENHANCED && LiquidGlass.effectiveLevel != LiquidGlass.level ->
+            LiquidGlassPolicy.fallbackHint(LiquidGlass.supported, LiquidGlass.backdropSampling)
+        def.binding == BINDING_GLASS_REFRACTION && isActive && !LiquidGlass.supported ->
+            "当前设备不支持背景模糊，玻璃强度已降级不生效"
+        else -> baseSummary
+    }
+    ArrowPreference(
+        title = def.title,
+        summary = summary.ifBlank { def.summary },
+        onClick = onClick
+    )
+}
+
+/** 某个主题自己的设置页：字体大小 + 该主题声明的设置项（按主题独立保存），按组拆成多张小卡 */
 @Composable
 private fun ThemeSettingsScreen(
     theme: ThemePackage,
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
-    val dark = LocalHostThemeStyle.current?.dark ?: (MiuixTheme.colorScheme.surface.luminance() < 0.35f)
+    val dark = LocalHostThemeStyle.current?.dark ?: glassContentDark(MiuixTheme.colorScheme.surface.luminance() < 0.35f)
     val isActive = ThemePrefs.activeTheme.prefId == theme.prefId
     val currentFontPercent = ThemePrefs.fontPercentFor(theme)
     val currentUiPercent = ThemePrefs.uiPercentFor(theme)
@@ -511,7 +560,7 @@ private fun ThemeSettingsScreen(
 
     Scaffold(
         topBar = { LogTopBar(title = "${theme.name} · 设置", onBack = onBack) },
-        containerColor = if (LocalHostThemeStyle.current != null) Color.Transparent else MiuixTheme.colorScheme.surface
+        containerColor = glassPageContainerColor()
     ) { padding ->
         Column(
             Modifier
@@ -565,7 +614,7 @@ private fun ThemeSettingsScreen(
             }
 
             Spacer(Modifier.height(12.dp))
-            SmallTitle(text = "主题设置")
+            SmallTitle(text = "字体与缩放")
             CardColumn {
                 if (theme.fontSettingsStyle == FONT_SETTINGS_STYLE_COMBINED) {
                     ArrowPreference(
@@ -598,49 +647,33 @@ private fun ThemeSettingsScreen(
                         showUiDialog = true
                     }
                 )
-                definitions.forEach { def ->
-                    when (def.type) {
-                        ThemeSettingType.BOOLEAN -> {
-                            val checked = ThemePrefs.settingValueFor(theme, def.key) == "true"
-                            val summary = if (def.binding == BINDING_MONET && !LiquidGlass.monetSupported) {
-                                "当前系统低于 Android 12，不支持动态取色"
-                            } else {
-                                def.summary
-                            }
-                            BooleanSwitch(
-                                title = def.title,
-                                checked = checked,
-                                summary = summary.ifBlank { null }
-                            ) { checkedValue ->
-                                ThemePrefs.setSettingFor(context, theme, def.key, checkedValue.toString())
-                            }
-                        }
-                        ThemeSettingType.CHOICE -> {
-                            val current = ThemePrefs.settingValueFor(theme, def.key)
-                            val option = def.options.firstOrNull { it.value == current } ?: def.options.firstOrNull()
-                            val baseSummary = if (option != null) {
-                                listOf(option.label, option.summary).filter { it.isNotBlank() }.joinToString("：")
-                            } else {
-                                def.summary
-                            }
-                            val summary = when {
-                                def.binding == BINDING_GLASS_LEVEL && isActive &&
-                                    LiquidGlass.level == GlassLevel.ENHANCED && LiquidGlass.effectiveLevel != LiquidGlass.level ->
-                                    LiquidGlassPolicy.fallbackHint(LiquidGlass.supported, LiquidGlass.backdropSampling)
-                                def.binding == BINDING_GLASS_REFRACTION && isActive && !LiquidGlass.supported ->
-                                    "当前设备不支持背景模糊，玻璃强度已降级不生效"
-                                else -> baseSummary
-                            }
-                            ArrowPreference(
-                                title = def.title,
-                                summary = summary.ifBlank { def.summary },
+            }
+
+            // 悬浮底栏、动态取色、背景色与玻璃强度同属外观，按主题声明顺序放在一张卡。
+            val appearanceSettings = definitions.filter {
+                it.type == ThemeSettingType.BOOLEAN || it.type == ThemeSettingType.CHOICE
+            }
+            if (appearanceSettings.isNotEmpty()) {
+                Spacer(Modifier.height(12.dp))
+                SmallTitle(text = "外观与玻璃")
+                CardColumn {
+                    appearanceSettings.forEach { def ->
+                        when (def.type) {
+                            ThemeSettingType.BOOLEAN -> ThemeBooleanSettingRow(theme = theme, def = def)
+                            ThemeSettingType.CHOICE -> ThemeChoiceSettingRow(
+                                theme = theme,
+                                def = def,
+                                isActive = isActive,
                                 onClick = { choiceDialog = def }
                             )
+                            else -> Unit
                         }
                     }
                 }
             }
-            Spacer(Modifier.height(10.dp))
+
+            Spacer(Modifier.height(14.dp))
+            SmallTitle(text = "重置")
             CardColumn {
                 ArrowPreference(
                     title = "恢复默认设置",

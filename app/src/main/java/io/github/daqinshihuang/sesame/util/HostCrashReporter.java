@@ -82,6 +82,15 @@ public final class HostCrashReporter {
             pw.print(CrashFingerprint.capture());
         } catch (Throwable ignored) {
         }
+        // 崩溃时把执行强度与并发线程一并留档：非默认口径还要写明可能是自己开太猛
+        try {
+            pw.println("设置：" + io.github.daqinshihuang.sesame.data.StressHint.current());
+            String hint = io.github.daqinshihuang.sesame.data.StressHint.blameHint();
+            if (!hint.isEmpty()) {
+                pw.println(hint);
+            }
+        } catch (Throwable ignored) {
+        }
         if (throwable != null) {
             throwable.printStackTrace(pw);
         }

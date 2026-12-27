@@ -168,8 +168,14 @@ public class AntOrchardAutoHarvest {
                 }
                 return true;
             } else {
-                Log.farm(LOG_TAG + "失败[" + seedName + "]["
-                        + jo.optString("resultDesc", "未知错误") + "]");
+                String desc = jo.optString("resultDesc", "未知错误");
+                if (desc.contains("已经领养了一个种子")) {
+                    // 已经有在种的果树：不是失败，当天不再反复选种（日志里曾一天刷 55 次）
+                    Status.flagToday(FLAG_PLANT_TOAST);
+                    Log.farm(LOG_TAG + "已有在种种子[" + seedName + "]，今日不再重复种植");
+                    return true;
+                }
+                Log.farm(LOG_TAG + "失败[" + seedName + "][" + desc + "]");
                 return false;
             }
         } catch (Throwable t) {

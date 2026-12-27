@@ -300,6 +300,52 @@ private data class FieldSection(
     val fields: MutableList<GroupFieldsRow.Field>
 )
 
+/** 按字段编码规则拆卡，再统一过滤可见性、搜索命中和总开关折叠状态。 */
+private fun partitionFieldSection(
+    title: String?,
+    modelCode: String,
+    sourceRows: List<GroupFieldsRow.Field>,
+    query: String,
+    enableSnapshot: Map<String, Boolean>,
+    group: ModelGroup
+): List<FieldSection> {
+    val rowsByCode = sourceRows.associateBy { it.field.code }
+    val modelConfig = Model.getModelConfigMap()[modelCode]
+    return layoutModelFields(
+        modelCode = modelCode,
+        modelName = title.orEmpty(),
+        sourceFields = sourceRows.map { it.field },
+        showModelTitle = title != null,
+        keepAllModelTitles = group == ModelGroup.OTHER
+    ).mapNotNull { layout ->
+        val visibleRows = layout.fields.mapNotNull { rowsByCode[it.code] }.filter { row ->
+            // 个别字段判定抛异常时按「可见」处理——宁可多显示一行，也不能整页空白。
+            val visible = runCatching { row.field.isVisible(modelConfig) }.getOrDefault(true)
+            when {
+                !visible -> false
+                query.isNotBlank() -> fieldMatchesSearch(query, row.field)
+                else -> (enableSnapshot[row.modelCode] ?: true) || row.field.code == "enable"
+            }
+        }
+        if (visibleRows.isEmpty()) null
+        else FieldSection(layout.title, modelCode, visibleRows.toMutableList())
+    }
+}
+
+/** 分组内的小节标题比页面级 SmallTitle 更紧凑，避免标题把两张卡撑得很开。 */
+@Composable
+private fun CompactSectionTitle(text: String) {
+    Text(
+        text = text,
+        fontSize = 13.sp,
+        fontWeight = FontWeight.Medium,
+        // 标题直接压在壁纸上：用与页面级 SmallTitle 同源的 onBackgroundVariant，
+        // 深色壁纸下自动变浅、浅色壁纸下自动变深，不再跟着「摘要色」一起发灰。
+        color = MiuixTheme.colorScheme.onBackgroundVariant,
+        modifier = Modifier.fillMaxWidth().padding(start = 28.dp, end = 28.dp, bottom = 4.dp)
+    )
+}
+
 @Composable
 fun GroupFieldsContent(activity: MiuixGroupFieldsActivity, userId: String?, groupCode: String, group: ModelGroup,
                        initialQuery: String? = null, focusField: String? = null) {
@@ -347,19 +393,16 @@ fun GroupFieldsContent(activity: MiuixGroupFieldsActivity, userId: String?, grou
                     )
                 )
             }
-            // 过滤：依赖父字段但父未激活的子字段。isVisible 由各字段自己实现，
-            // 个别字段判定抛异常时按「可见」处理——宁可多显示一行，也不能整页空白。
-            val visibleFields = fields.filter { f ->
-                runCatching { f.isVisible(mc) }.getOrDefault(true)
-            }
-            visibleFields.forEachIndexed { index, field ->
+            // 这里保留完整字段：卡片边界需要连被依赖关系隐藏的首尾字段一起定位，
+            // 可见性、搜索与总开关折叠统一在生成卡片时过滤。
+            fields.forEachIndexed { index, field ->
                 list.add(
                     GroupFieldsRow.Field(
                         key = "field:${mc.getCode()}:${field.code}",
                         modelCode = mc.getCode(),
                         field = field,
                         first = index == 0,
-                        last = index == visibleFields.lastIndex
+                        last = index == fields.lastIndex
                     )
                 )
             }
@@ -454,46 +497,44 @@ fun GroupFieldsContent(activity: MiuixGroupFieldsActivity, userId: String?, grou
                 )
             }
         },
-        containerColor = MiuixTheme.colorScheme.surface
+        containerColor = glassPageContainerColor()
     ) { padding ->
         // 按分区（Header）归组：一个分组 = 一张 CardColumn（四角 16dp 圆角、行无缝），
         // 与一级页「一张卡里排多行」完全一致；行作为 Card 的子项，背景/裁剪/按压观感都由它负责。
         // 注意：必须在这里算（@Composable 上下文），不能放进 LazyColumn 的 content lambda
         // 实时开关快照：作为 remember 的键，开关一拨就重建分区，设置项立刻展开或收起
         val enableSnapshot = enableStates.toMap()
-        val sections = remember(rows, searchQuery, enableSnapshot) {
+        val sections = remember(rows, searchQuery, enableSnapshot, depVersion) {
                 val query = searchQuery.trim()
                 val list = ArrayList<FieldSection>()
                 var title: String? = null
                 var sectionModel: String? = null
                 var fields = ArrayList<GroupFieldsRow.Field>()
+
+                fun flushSection() {
+                    if (fields.isEmpty()) return
+                    // 单模型分组没有 Header 行，模型编码从首条字段取，不能因此丢掉整页。
+                    val modelCode = sectionModel ?: fields.first().modelCode
+                    list.addAll(partitionFieldSection(title, modelCode, fields, query, enableSnapshot, group))
+                }
+
                 rows.forEach { row ->
                     when (row) {
                         is GroupFieldsRow.Header -> {
-                            if (fields.isNotEmpty()) list.add(FieldSection(title, sectionModel, fields))
+                            flushSection()
                             title = row.title
                             sectionModel = row.modelCode
                             fields = ArrayList()
                         }
-                        is GroupFieldsRow.Field -> {
-                            val enabled = enableSnapshot[row.modelCode] ?: true
-                            if (query.isNotBlank()) {
-                                // 搜索：不折叠，直接展示全部命中项
-                                if (fieldMatchesSearch(query, row.field)) fields.add(row)
-                            } else if (enabled || row.field.code == "enable") {
-                                // 总开关关闭时只留开关本身，其余设置项收起；打开后立刻全部显示
-                                fields.add(row)
-                            }
-                        }
+                        is GroupFieldsRow.Field -> fields.add(row)
                     }
                 }
-                if (fields.isNotEmpty()) list.add(FieldSection(title, sectionModel, fields))
-                // 森林有数十个字段，全部放进同一个 LazyColumn item 会形成超高卡片，
-                // 在部分设备上超过可渲染尺寸后整页只剩背景。分块后让每个 item 保持有界高度，
-                // 同时保留同一张卡片内字段连续排列的样式。标题与折叠按钮只跟第一块。
+                flushSection()
+                // 极端长的模型仍按 16 行兜底分块，避免单个 LazyColumn item 超过可渲染尺寸。
+                // 用户指定的卡片范围均小于这个上限，不会被二次拆散。
                 val chunked = ArrayList<FieldSection>()
                 list.forEach { section ->
-                    section.fields.chunked(12).forEachIndexed { index, fieldsChunk ->
+                    section.fields.chunked(16).forEachIndexed { index, fieldsChunk ->
                         chunked.add(
                             FieldSection(
                                 title = if (index == 0) section.title else null,
@@ -523,6 +564,7 @@ fun GroupFieldsContent(activity: MiuixGroupFieldsActivity, userId: String?, grou
                     .fillMaxSize()
                     .padding(horizontal = 16.dp, vertical = 8.dp),
                 state = listState,
+                verticalArrangement = Arrangement.spacedBy(12.dp),
                 contentPadding = PaddingValues(vertical = 8.dp)
             ) {
                 if (rows.isEmpty()) {
@@ -540,18 +582,21 @@ fun GroupFieldsContent(activity: MiuixGroupFieldsActivity, userId: String?, grou
                 items(sections.size) { index ->
                     val section = sections[index]
                     section.title?.let { title ->
-                        val pageUrl = section.modelCode?.let { alipayPageForModel(it) }
+                        val pageUrl = alipayPageForSection(
+                            section.modelCode,
+                            section.fields.firstOrNull()?.field?.code
+                        )
                         if (pageUrl == null) {
-                            SmallTitle(text = title)
+                            CompactSectionTitle(text = title)
                         } else {
                             Box(Modifier.fillMaxWidth()) {
-                                SmallTitle(text = title)
+                                CompactSectionTitle(text = title)
                                 Box(
                                     modifier = Modifier
                                         .align(Alignment.CenterEnd)
-                                        // SmallTitle 默认左右内边距 28dp，入口右缘与标题内容对齐
+                                        // 与紧凑标题的右缘对齐
                                         .padding(end = 28.dp)
-                                        .size(30.dp)
+                                        .size(26.dp)
                                         .clip(RoundedCornerShape(8.dp))
                                         .clickable { openAlipayPage(activity, pageUrl) },
                                     contentAlignment = Alignment.Center
@@ -560,7 +605,7 @@ fun GroupFieldsContent(activity: MiuixGroupFieldsActivity, userId: String?, grou
                                         imageVector = OpenInAppIcon,
                                         contentDescription = "打开支付宝$title",
                                         tint = MiuixTheme.colorScheme.primary,
-                                        modifier = Modifier.size(18.dp)
+                                        modifier = Modifier.size(16.dp)
                                     )
                                 }
                             }
@@ -629,6 +674,10 @@ private fun GroupFieldRow(
         modifier = Modifier.fillMaxWidth()
     ) {
         val field = row.field
+        if (row.modelCode == "AntOrchard" && field.code == "orchardAgriSupport") {
+            AgriSupportSwitch(field = field, onFieldChanged = onDependencyChanged)
+            return@Column
+        }
         when (field.type) {
             "ACCOUNT_LIST" -> {
                 // 账号顺序有专门的编辑页（上下移动 + 保存），不在通用字段渲染里处理
@@ -673,4 +722,26 @@ private fun GroupFieldRow(
     }
 }
 
+/** 助农三个历史开关在界面合并为一个；任一旧键曾开启时，合并开关也显示开启。 */
+@Composable
+private fun AgriSupportSwitch(field: ModelField<*>, onFieldChanged: (() -> Unit)?) {
+    val linkedFields = remember(field) {
+        val config = Model.getModelConfigMap()["AntOrchard"]
+        listOf("orchardAgriSupport", "supportAgriDraw", "supportAgriScratch")
+            .mapNotNull { config?.getModelField(it) }
+    }
+    var checked by remember(field) {
+        mutableStateOf(linkedFields.any { it.value as? Boolean == true })
+    }
+    SwitchPreference(
+        title = field.name ?: "助农行动(助农刮刮乐)",
+        summary = field.description,
+        checked = checked,
+        onCheckedChange = { value ->
+            checked = value
+            linkedFields.forEach { it.setObjectValue(value) }
+            onFieldChanged?.invoke()
+        }
+    )
+}
 

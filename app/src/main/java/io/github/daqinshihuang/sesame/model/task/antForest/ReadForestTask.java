@@ -174,8 +174,14 @@ public final class ReadForestTask {
                 } else {
                     Boolean bookResult = autoReadBook(bookId, bookName, token, context, finishedBooks, roundStart);
                     if (Boolean.TRUE.equals(bookResult)) {
-                        Status.flagToday(DONE_FLAG, UserIdMap.getCurrentUid());
-                        Log.forest(TAG + "今日能量已满，本次共获得能量" + totalEnergy + "g");
+                        if (totalEnergy > 0) {
+                            Status.flagToday(DONE_FLAG, UserIdMap.getCurrentUid());
+                            Log.forest(TAG + "今日能量已满，本次共获得能量" + totalEnergy + "g");
+                        } else {
+                            // 一次都没读到能量就判满额，多半是进度接口与书城状态不同步（换号/刚满额/风控降级）。
+                            // 不能写当日完成标记，否则这一天都不会再进阅读，表现为「无纸阅读不产能量」。
+                            Log.forest(TAG + "进度显示今日已满额但本次未获得能量，不锁当日完成，下轮再试");
+                        }
                         return;
                     } else if (Boolean.FALSE.equals(bookResult)) {
                         logSummary("检测到当前无法获得阅读能量，终止任务流程");

@@ -61,6 +61,7 @@ public class ConsumeGold extends ModelTask {
     public void run() {
         riskBlocked = false;
         riskLogged = false;
+        boolean finished = false;
         try {
             // 本轮闸门：每日预算 + 单轮请求预算 + 同 key 尝试上限 + 连续失败熔断
             ConsumeGoldRequestGate.beginRound();
@@ -89,11 +90,13 @@ public class ConsumeGold extends ModelTask {
                 return;
             }
             consumeGoldIndex();
+            finished = true;
         } catch (Throwable t) {
             Log.err(TAG, "start.run err:", t);
         } finally {
-            // 被风控拦下时缩短到下次 1 小时重试；正常轮次按 6 小时节流
-            long delay = riskBlocked ? RISK_RETRY_DELAY_MS : RUN_INTERVAL_MS;
+            // 只有整条链路跑完才按 6 小时节流；风控与熔断/异常都缩短到 1 小时重试，
+            // 否则一次失败就要空等 6 小时，表现为「一整天都不干活」
+            long delay = (riskBlocked || !finished) ? RISK_RETRY_DELAY_MS : RUN_INTERVAL_MS;
             RuntimeInfo.getInstance().put("consumeGold", System.currentTimeMillis() + delay - RUN_INTERVAL_MS);
         }
     }

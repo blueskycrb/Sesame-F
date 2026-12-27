@@ -76,7 +76,6 @@ public final class VideoRewards extends ModelTask {
             }
             String currentUid = UserIdMap.getCurrentUid();
             RuntimeInfo runtimeInfo = RuntimeInfo.getInstance();
-            runtimeInfo.put(NEXT_QUERY, Long.valueOf(System.currentTimeMillis() + (((long) this.intervalHours.getValue().intValue()) * 3600000)));
             if (!currentUid.equals(UserIdMap.getCurrentUid()) || Thread.currentThread().isInterrupted()) {
                 return;
             }
@@ -86,6 +85,9 @@ public final class VideoRewards extends ModelTask {
                     if (strQueryWallet != null && !strQueryWallet.isEmpty()) {
                         JSONObject jSONObject = new JSONObject(strQueryWallet);
                         if (jSONObject.optInt("error", 0) == 0 && jSONObject.optBoolean("success", false)) {
+                            // 只有真正拿到钱包数据才记节流间隔：原先查询之前就写入，
+                            // 一次失败或无响应也要空等整个间隔，表现为该模块长期不执行
+                            runtimeInfo.put(NEXT_QUERY, Long.valueOf(System.currentTimeMillis() + (((long) this.intervalHours.getValue().intValue()) * 3600000)));
                             JSONArray jSONArrayOptJSONArray = jSONObject.optJSONArray("envelopeDetailList");
                             if (jSONArrayOptJSONArray == null) {
                                 Log.record("视频红包钱包查询：响应缺少红包列表，停止解析");

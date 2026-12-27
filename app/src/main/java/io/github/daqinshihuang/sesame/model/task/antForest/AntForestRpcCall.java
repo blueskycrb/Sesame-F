@@ -88,6 +88,15 @@ public class AntForestRpcCall {
         return resp;
     }
 
+    /**
+     * 秒杀枪专用零等待发送：常规 {@link #call(String, String)} 的 350ms 节拍与结果熔断都在
+     * 整点抢购时拖慢首枪；本方法只发请求，门控 / 预算 / 结果登记由调用方
+     * {@link ForestVitalitySecKill} 自己的零等待闸门完成，禁止其它调用方绕过 call 直接使用。
+     */
+    static String callUngated(String api, String data) {
+        return ApplicationHook.requestString(api, data, null, 1, -1);
+    }
+
     /** 同 key 口径：接口路径 + 关键参数（从请求体提取 userId / taskId / propId 等）。 */
     static String requestKey(String api, String data) {
         String name = api == null ? "" : api.trim();
@@ -100,9 +109,16 @@ public class AntForestRpcCall {
         if (data == null || data.isEmpty()) {
             return "";
         }
+        // fillUserRobFlag 每批好友都只有 userIdList：若退回成纯接口名，几十个批次会共用
+        // 同一个 key，达到主页类 40 次上限后把整轮森林误判为 KEY_ATTEMPTS 熔断。
+        // 该请求体只有这批用户列表，直接对整体取稳定哈希即可区分批次，相同批次重试仍共用 key。
+        if (data.contains("\"userIdList\"")) {
+            return "userIdList=" + Integer.toHexString(data.hashCode());
+        }
         String[] keys = {"userId", "targetUserId", "targetUser", "taskId", "propId", "propGroup",
                 "bizType", "gameId", "activityId", "shopId", "spuId", "teamId", "treeId",
-                "seedId", "friendId", "bubbleId", "moleId", "sceneCode", "labelType"};
+                "seedId", "friendId", "bubbleId", "moleId", "sceneCode", "labelType",
+                "pageNo", "pageNum", "startIndex", "offset", "cursor"};
         for (String k : keys) {
             String v = extractValue(data, k);
             if (!v.isEmpty()) {
@@ -240,6 +256,11 @@ public class AntForestRpcCall {
     
     public static String queryHomePage() {
         return call("alipay.antforest.forest.h5.queryHomePage", "[{\"configVersionMap" + "\":{\"wateringBubbleConfig\":\"10\"},\"skipWhackMole\":true," + "\"source" + "\":\"chInfo_ch_appcenter__chsub_9patch\",\"version\":\"" + VERSION + "\"}]", 3, 1000);
+    }
+
+    /** 秒杀前校时专用：主页响应带服务端 now，经零等待通道避免校时把整点节拍拖慢。 */
+    static String queryHomePageUngated() {
+        return callUngated("alipay.antforest.forest.h5.queryHomePage", "[{\"configVersionMap" + "\":{\"wateringBubbleConfig\":\"10\"},\"skipWhackMole\":true," + "\"source" + "\":\"chInfo_ch_appcenter__chsub_9patch\",\"version\":\"" + VERSION + "\"}]");
     }
     
     public static String queryDynamicsIndex() {
@@ -577,6 +598,11 @@ public class AntForestRpcCall {
     public static String itemList(String labelType, int startIndex) {
         return call("com.alipay.antiep.itemList", "[{\"extendInfo\":\"{}\",\"fromSpuId\":\"\",\"labelType\":\"" + labelType + "\",\"pageSize\":" + VITALITY_ITEM_PAGE_SIZE + ",\"requestType\":\"rpc\"," + "\"sceneCode\":\"ANTFOREST_VITALITY\",\"source\":\"afEntry\",\"startIndex\":" + startIndex + "}]");
     }
+
+    /** 活力值商店清单（秒杀预热专用，零等待通道；门控由 ForestVitalitySecKill 前置完成）。 */
+    static String itemListUngated(String labelType, int startIndex) {
+        return callUngated("com.alipay.antiep.itemList", "[{\"extendInfo\":\"{}\",\"fromSpuId\":\"\",\"labelType\":\"" + labelType + "\",\"pageSize\":" + VITALITY_ITEM_PAGE_SIZE + ",\"requestType\":\"rpc\"," + "\"sceneCode\":\"ANTFOREST_VITALITY\",\"source\":\"afEntry\",\"startIndex\":" + startIndex + "}]");
+    }
     
     public static String itemDetail(String spuId) {
         return call("com.alipay.antiep.itemDetail", "[{\"requestType\":\"rpc\"," + "\"sceneCode\":\"ANTFOREST_VITALITY\",\"source\":\"afEntry\",\"spuId\":\"" + spuId + "\"}]");
@@ -585,9 +611,18 @@ public class AntForestRpcCall {
     public static String queryVitalityStoreIndex() {
         return call("alipay.antforest.forest.h5.queryVitalityStoreIndex", "[{\"source" + "\":\"afEntry\"}]");
     }
+
+    static String queryVitalityStoreIndexUngated() {
+        return callUngated("alipay.antforest.forest.h5.queryVitalityStoreIndex", "[{\"source" + "\":\"afEntry\"}]");
+    }
     
     public static String exchangeBenefit(String spuId, String skuId) {
         return call("com.alipay.antcommonweal.exchange.h5.exchangeBenefit", "[{\"sceneCode" + "\":\"ANTFOREST_VITALITY\",\"requestId\":\"" + System.currentTimeMillis() + "_" + RandomUtil.getRandom(17) + "\",\"spuId\":\"" + spuId + "\",\"skuId\":\"" + skuId + "\",\"source" + "\":\"GOOD_DETAIL\"}]");
+    }
+
+    /** 活力值商品兑换（12 点秒杀枪专用，零等待通道；门控由 ForestVitalitySecKill 前置完成）。 */
+    static String exchangeBenefitUngated(String spuId, String skuId) {
+        return callUngated("com.alipay.antcommonweal.exchange.h5.exchangeBenefit", "[{\"sceneCode" + "\":\"ANTFOREST_VITALITY\",\"requestId\":\"" + System.currentTimeMillis() + "_" + RandomUtil.getRandom(17) + "\",\"spuId\":\"" + spuId + "\",\"skuId\":\"" + skuId + "\",\"source" + "\":\"GOOD_DETAIL\"}]");
     }
     
     public static String testH5Rpc(String operationTpye, String requestDate) {

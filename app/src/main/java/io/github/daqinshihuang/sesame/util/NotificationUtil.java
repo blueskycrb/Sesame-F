@@ -10,12 +10,14 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
+import java.lang.reflect.Method;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import lombok.Getter;
 import io.github.daqinshihuang.sesame.data.RuntimeInfo;
+import io.github.daqinshihuang.sesame.util.compat.XC_MethodHook;
 
 public class NotificationUtil {
     private static Context context;
@@ -47,6 +49,16 @@ public class NotificationUtil {
     private static final AtomicInteger runningCount = new AtomicInteger(0);
     /** 正在执行中的模块任务名（如「森林」「庄园」），用于状态栏展示当前在跑什么 */
     private static final Set<String> runningTasks = ConcurrentHashMap.newKeySet();
+    /** 宿主服务的 onStartCommand / onTaskRemoved 保活 Hook 是否已安装（全局只装一次） */
+    private static volatile boolean serviceKeepAliveHooked = false;
+    /**
+     * stop() 到真正摘掉通知之间的缓冲时间。
+     * <p>重载/切号走的是 stop() → start()，老实现立即 stopForeground(REMOVE)，
+     * 常驻通知会闪断一次；后台再重新 startForeground 还可能被系统拒绝，
+     * 通知就再也回不来（3.9.1 反馈「通知栏挂不住」）。这里延迟移除，
+     * 期间只要 start() 再来一次（重载/切号必然会来）就把移除取消。
+     */
+    private static final long STOP_DEFER_MS = 15_000L;
 
     /**
      * 新一轮开始：清零本轮收取能量。由 {@code ApplicationHook.startMainTask} 在起跳成功时调用。
@@ -100,7 +112,10 @@ public class NotificationUtil {
     public static void start(Context context) {
         try {
             NotificationUtil.context = context;
-            NotificationUtil.stop();
+            // 不再先 stop()：stop() 会 stopForeground(REMOVE) 把常驻通知摘掉，
+            // 而重载/切号/恢复都会立刻再进 start()，通知会闪断一次，后台还可能回不来。
+            // 同一个 (tag, id) 直接覆盖即可，只需要取消上一次 stop() 排下的延迟移除。
+            cancelDeferredStop();
             titleText = "芝麻粒-F";
             contentText = "启动中";
             mNotifyManager = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
@@ -136,8 +151,16 @@ public class NotificationUtil {
                     // 独立分组 + 非摘要：避免被 ROM 与其它同源模块的通知自动折叠成一条堆叠卡片
                     .setGroup(NOTIFICATION_GROUP)
                     .setGroupSummary(false);
-            if (io.github.daqinshihuang.sesame.data.AppConfig.INSTANCE.getEnableOnGoing()) {
-                builder.setOngoing(true);
+            /*
+             * 常驻通知一律不可清除：3.8.2 时代前台服务通知天然不显示清除按钮，
+             * 3.9.x 为了修「后台被杀」把 startForeground 改成可降级，一旦降级成普通通知，
+             * realme / ColorOS 的「全部清除」就会连它一起清掉（用户反馈「一 X 就掉」）。
+             * 这里不再依赖「开启状态栏禁删」开关，只要这条通知存在就强制 ongoing。
+             */
+            builder.setOngoing(true);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                // 前台服务通知立即展示，避免系统把首帧延后导致通知栏短暂空白
+                builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);
             }
             // 先把标题/正文/展开区填上：否则重载后不跑任务时，状态栏只剩一个没有文字的空通知
             // （正常路径随后会被 setRunning/updateLastExecText 覆盖，这里只是保证不会空）
@@ -148,18 +171,32 @@ public class NotificationUtil {
                 return;
             }
             if (context instanceof Service) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    foregroundMode = false;
-                    manager.notify(NOTIFICATION_TAG, NOTIFICATION_ID, mNotification);
-                } else {
-                    foregroundMode = true;
+                /*
+                 * 只要宿主服务在跑就尽量让它保持前台：Android 14+ 原先直接跳过 startForeground，
+                 * 进程退回普通后台进程，系统随时可以回收（3.9.1 反馈「后台会被杀」）。
+                 * 本模块没有自己的 Service（前台服务是支付宝的），前台服务类型由支付宝清单声明：
+                 * 未声明类型、或后台起前台被系统拒绝时会抛异常，此时退回普通通知，至少保住通知不掉。
+                 */
+                try {
                     ((Service) context).startForeground(NOTIFICATION_ID, mNotification);
+                    foregroundMode = true;
+                    // 上一次若退回普通通知，留下的是 (tag, id) 槽位；进前台后清掉，避免出现两条
+                    manager.cancel(NOTIFICATION_TAG, NOTIFICATION_ID);
+                } catch (Throwable t) {
+                    foregroundMode = false;
+                    Log.i("NotificationUtil", "startForeground 被系统拒绝，退回普通通知：" + t);
+                    // 同理清掉上一次留在前台槽位 (null, id) 的那条，只留一条
+                    manager.cancel(NOTIFICATION_ID);
+                    manager.notify(NOTIFICATION_TAG, NOTIFICATION_ID, mNotification);
                 }
+                // 宿主服务保活：被杀后按 START_STICKY 重新拉起，滑掉任务列表时不自杀
+                installServiceKeepAlive((Service) context);
             } else {
                 foregroundMode = false;
                 manager.notify(NOTIFICATION_TAG, NOTIFICATION_ID, mNotification);
             }
             scheduleStartupWatchdog();
+            scheduleSelfHealWatchdog();
         } catch (Exception e) {
             Log.printStackTrace(e);
         }
@@ -195,6 +232,108 @@ public class NotificationUtil {
         }
     }
 
+    /** 常驻通知自愈巡检间隔：国产 ROM 的「一键清理」会连前台服务通知一起清掉。 */
+    private static final long SELF_HEAL_INTERVAL_MS = 20_000L;
+
+    /**
+     * 通知被清掉后自动补发。
+     * <p>realme / ColorOS / MIUI 的「全部清除」按钮并不遵守 ongoing 标记，会把前台服务通知一起摘掉，
+     * 表现就是「下拉通知栏挂不住，一点 X 就没了」。系统没有「通知被删除」的可靠回调
+     * （NotificationListenerService 需要额外授权），这里改成每 20 秒查一次本应用活跃通知，
+     * 发现常驻通知不在了就按当前标题正文重新发布，通知栏会在一个巡检周期内自动恢复。
+     */
+    private static final Runnable selfHealWatchdog = () -> {
+        boolean keepWatching = true;
+        try {
+            if (!wantsPersistentNotification()) {
+                // 用户已关闭「状态栏禁删」且没走前台服务：不再补发，也不再排下一次巡检
+                keepWatching = false;
+            } else if (!foregroundMode || !isNotificationAlive()) {
+                // 两种情况都要重新确立：通知被「一键清理」摘掉了；或上一次 startForeground 失败
+                // 退回成了普通通知（realme / ColorOS 会把这种普通通知一起清掉）。
+                Log.i("NotificationUtil", "常驻通知缺失或已降级，重新发布");
+                republish();
+            }
+        } catch (Throwable t) {
+            Log.err("NotificationUtil", "selfHealWatchdog err:", t);
+        }
+        if (keepWatching) {
+            scheduleSelfHealWatchdog();
+        }
+    };
+
+    private static void scheduleSelfHealWatchdog() {
+        try {
+            watchdogHandler.removeCallbacks(selfHealWatchdog);
+            watchdogHandler.postDelayed(selfHealWatchdog, SELF_HEAL_INTERVAL_MS);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void cancelSelfHealWatchdog() {
+        try {
+            watchdogHandler.removeCallbacks(selfHealWatchdog);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 只有「前台服务通知」或用户主动开启「状态栏禁删」时才需要常驻并自愈。 */
+    private static boolean wantsPersistentNotification() {
+        if (context == null) {
+            return false;
+        }
+        return (context instanceof Service) || foregroundMode
+                || io.github.daqinshihuang.sesame.data.AppConfig.INSTANCE.getEnableOnGoing();
+    }
+
+    /** 查询本应用当前是否还有这条常驻通知；查询失败时按「仍在」处理，避免反复重发。 */
+    private static boolean isNotificationAlive() {
+        NotificationManager manager = mNotifyManager;
+        if (manager == null) {
+            return false;
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+            return true;
+        }
+        try {
+            android.service.notification.StatusBarNotification[] active = manager.getActiveNotifications();
+            if (active == null) {
+                return true;
+            }
+            for (android.service.notification.StatusBarNotification sbn : active) {
+                if (sbn != null && sbn.getId() == NOTIFICATION_ID) {
+                    return true;
+                }
+            }
+            return false;
+        } catch (Throwable t) {
+            return true;
+        }
+    }
+
+    /** 按当前标题正文重新发布常驻通知（不重置进度文案，区别于 start()）。 */
+    private static void republish() {
+        Context ctx = context;
+        NotificationManager manager = mNotifyManager;
+        if (ctx == null || manager == null || builder == null) {
+            return;
+        }
+        applyText();
+        Notification n = builder.build();
+        if (ctx instanceof Service) {
+            try {
+                ((Service) ctx).startForeground(NOTIFICATION_ID, n);
+                foregroundMode = true;
+                manager.cancel(NOTIFICATION_TAG, NOTIFICATION_ID);
+                return;
+            } catch (Throwable t) {
+                foregroundMode = false;
+                manager.cancel(NOTIFICATION_ID);
+            }
+        }
+        manager.notify(NOTIFICATION_TAG, NOTIFICATION_ID, n);
+    }
+
     private static void cancelStartupWatchdog() {
         try {
             watchdogHandler.removeCallbacks(startupWatchdog);
@@ -221,8 +360,23 @@ public class NotificationUtil {
         manager.createNotificationChannel(channel);
     }
 
+    /**
+     * 摘掉常驻通知（只在模块被关闭 / 宿主服务销毁时调用）。
+     * <p>不要拿它做「重载 / 切号 / 轮次等待」的收尾：卸载通知会被 {@link #start(Context)} 立刻重建，
+     * 中间这段空档里进程不是前台服务，通知也回不来。轮次等待与空闲期只更新正文，见
+     * {@link #updateIdleText(long)} / {@link #updateLastExecText()}。
+     * <p>这里再延迟 {@link #STOP_DEFER_MS} 才真正移除：重载/切号会先 stop() 再 start()，
+     * 立刻移除会让通知闪断，start() 里会取消这次延迟移除。
+     */
     public static void stop() {
         cancelStartupWatchdog();
+        cancelSelfHealWatchdog();
+        cancelDeferredStop();
+        watchdogHandler.postDelayed(deferredStop, STOP_DEFER_MS);
+    }
+
+    /** 延迟执行的真正移除（主线程）：到时仍没有 start() 才认为模块已停用/服务已销毁。 */
+    private static final Runnable deferredStop = () -> {
         try {
             if (context instanceof Service) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -244,8 +398,68 @@ public class NotificationUtil {
                 }
             }
             mNotifyManager = null;
+            foregroundMode = false;
         } catch (Exception e) {
             Log.printStackTrace(e);
+        }
+    };
+
+    /** 取消上一次 stop() 排下的延迟移除（重载/切号重新发布通知时调用）。 */
+    private static void cancelDeferredStop() {
+        try {
+            watchdogHandler.removeCallbacks(deferredStop);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * 宿主服务保活：START_STICKY + 滑掉任务列表不自杀。
+     * <p>本模块自己没有 Service（前台服务是支付宝的），只能在宿主服务类上挂钩。
+     * 缺这两点时，服务一旦被系统回收就再也不会回来，用户看到的就是「后台会被杀」。
+     */
+    private static void installServiceKeepAlive(Service service) {
+        if (serviceKeepAliveHooked) {
+            return;
+        }
+        serviceKeepAliveHooked = true;
+        // 宿主服务多半没有重写这两个方法，挂钩子会落在 android.app.Service 上，
+        // 那样会改到宿主的全部服务；这里按类名过滤，只接管我们注入的那一个。
+        final Class<?> serviceClass = service.getClass();
+        try {
+            Method onStartCommand = XHelpers.findMethodUpwards(serviceClass,
+                    "onStartCommand", Intent.class, int.class, int.class);
+            XHelpers.hookMember(onStartCommand, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    if (param.thisObject == null || param.thisObject.getClass() != serviceClass) {
+                        return;
+                    }
+                    // 宿主服务多半显式返回 START_NOT_STICKY：改成 START_STICKY，
+                    // 让系统在进程被回收后把服务拉回来（拉起即重新注入，任务链随之恢复）。
+                    param.setResult(Service.START_STICKY);
+                }
+            });
+            Log.i("NotificationUtil", "宿主服务 onStartCommand 已改为 START_STICKY: " + serviceClass.getName());
+        } catch (Throwable t) {
+            Log.i("NotificationUtil", "宿主服务 onStartCommand 不可用，跳过保活Hook：" + t);
+        }
+        try {
+            Method onTaskRemoved = XHelpers.findMethodUpwards(serviceClass,
+                    "onTaskRemoved", Intent.class);
+            XHelpers.hookMember(onTaskRemoved, new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    if (param.thisObject == null || param.thisObject.getClass() != serviceClass) {
+                        return;
+                    }
+                    // 从最近任务滑掉支付宝时不执行宿主原实现（里面通常会 stopSelf），
+                    // 让常驻前台服务继续跑，后台任务不至于被一次误滑清掉。
+                    param.setResult(null);
+                }
+            });
+            Log.i("NotificationUtil", "宿主服务 onTaskRemoved 已接管（滑掉任务列表不退出）");
+        } catch (Throwable t) {
+            Log.i("NotificationUtil", "宿主服务 onTaskRemoved 不可用，跳过保活Hook：" + t);
         }
     }
 
@@ -504,6 +718,8 @@ public class NotificationUtil {
                     .setStyle(new Notification.BigTextStyle().bigText(content))
                     .setContentIntent(pi)
                     .setAutoCancel(true)
+                    // 秒杀提醒是瞬时消息：10 分钟后自动消退，不长期占用通知栏位置
+                    .setTimeoutAfter(10 * 60 * 1000L)
                     .setCategory(Notification.CATEGORY_REMINDER)
                     .setWhen(System.currentTimeMillis())
                     .setShowWhen(true)

@@ -91,7 +91,6 @@ public class PlantingFlowers extends ModelTask {
             }
             // 本轮开轮：重置统一节拍与守卫，并校验业务日预算
             PlantingFlowersRequestGate.beginRound();
-            RuntimeInfo.getInstance().put("plantingFlowers", System.currentTimeMillis());
 
             PlantingFlowersRpcCall.LoginSession session = PlantingFlowersRpcCall.login(manualToken.getValue());
             if (session == null) {
@@ -129,6 +128,9 @@ public class PlantingFlowers extends ModelTask {
             doWatering(session);
             if (PlantingFlowersRpcCall.isIllegalStopped() || PlantingFlowersRequestGate.isStopped()) { stoppedByGuard(); return; }
             collectBeans(session);
+            // 整条链路跑完才记节流时间戳：登录失败/熔断/异常都不记，下轮直接重试，
+            // 否则一次失败也要空等 RUN_INTERVAL（4 小时），表现为「一整天都不干活」
+            RuntimeInfo.getInstance().put("plantingFlowers", System.currentTimeMillis());
         } catch (Throwable t) {
             Log.err(TAG, DISPLAY_NAME + " start.run err:", t);
         }

@@ -5,9 +5,11 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
 
+import io.github.daqinshihuang.sesame.data.PerformanceMode;
+
 /**
  * 会员（antMember）单轮循环守卫：轮内请求预算 + 单 key 尝试上限 + 轮内去重 +
- * 无进展熔断 + 连续失败/风控/上限/繁忙/终态熔断。
+ * 无进展熔断 + 连续失败/风控/上限熔断（繁忙计入连续失败，终态/不支持只跳过单项）。
  *
  * <p>现状问题（antMember/ 模块）：
  * <ul>
@@ -23,6 +25,10 @@ import java.util.Set;
  * 拿到结果调 {@link #record(MemberResultPolicy.Outcome)} 驱动熔断；
  * 轮末用 {@link #noteIteration(String)} 传入本轮摘要做「无进展检测」。
  * 纯逻辑类，无 Android / Xposed 依赖，线程安全。
+ *
+ * <p>3.9.1 修订：与 {@link MemberActionPacer} 保持一致——102（SERVER_BUSY）只计入连续失败
+ * 达阈值才熔断，「不支持 rpc」（UNSUPPORTED）与终态（TERMINAL）不熔断整轮也不计失败，
+ * 否则一项接口不支持会把整轮后面的步骤全部停掉。
  */
 public final class MemberLoopGuard {
 
@@ -39,9 +45,9 @@ public final class MemberLoopGuard {
         QUOTA_LIMIT,
         /** 命中风控（1009 等）。 */
         RISK_CONTROL,
-        /** 服务端繁忙（102 等）。 */
+        /** 服务端繁忙（仅供外部 {@code stop(...)} 手动标记，102 回包不再自动触发）。 */
         SERVER_BUSY,
-        /** 终态失败（1004 等）。 */
+        /** 终态失败（仅供外部手动标记，参数非法/不支持等回包不再自动触发）。 */
         TERMINAL,
         /** 连续失败达到阈值。 */
         CONSECUTIVE_FAILURES
@@ -118,11 +124,18 @@ public final class MemberLoopGuard {
 
     /** 是否还能继续发请求：未熔断、未超预算。 */
     public synchronized boolean canRequest() {
-        return stopReason == StopReason.NONE && used < roundBudget;
+        if (PerformanceMode.isUnlimitedBudget()) {
+            return true;
+        }
+        return (PerformanceMode.isCircuitBreakerOff() || stopReason == StopReason.NONE)
+                && used < roundBudget;
     }
 
     /** 占用一次轮内请求预算。 */
     public synchronized boolean tryRequest() {
+        if (PerformanceMode.isUnlimitedBudget()) {
+            return true;
+        }
         if (!canRequest()) {
             if (stopReason == StopReason.NONE) {
                 stopReason = StopReason.BUDGET;
@@ -140,6 +153,10 @@ public final class MemberLoopGuard {
 
     /** 按 key 限制尝试次数，同时计入轮内预算；超限返回 false 并标记 KEY_ATTEMPTS。 */
     public synchronized boolean tryRequest(String scope, String id, int maxAttempts) {
+        // 火力全开同时放开轮内预算与单 key 上限，且不再累积无限增长的尝试表。
+        if (PerformanceMode.isUnlimitedBudget()) {
+            return true;
+        }
         if (!canRequest()) {
             if (stopReason == StopReason.NONE) {
                 stopReason = StopReason.BUDGET;
@@ -170,7 +187,10 @@ public final class MemberLoopGuard {
 
     /** 试图进入下一轮/下一页；超过最大轮次返回 false。 */
     public synchronized boolean tryNextRound() {
-        if (stopReason != StopReason.NONE) {
+        if (PerformanceMode.isUnlimitedBudget()) {
+            return true;
+        }
+        if (stopReason != StopReason.NONE && !PerformanceMode.isCircuitBreakerOff()) {
             return false;
         }
         if (rounds >= maxRounds) {
@@ -187,7 +207,10 @@ public final class MemberLoopGuard {
      */
     public synchronized boolean record(MemberResultPolicy.Outcome outcome) {
         if (stopReason != StopReason.NONE) {
-            return false;
+            if (!PerformanceMode.isCircuitBreakerOff()) {
+                return false;
+            }
+            stopReason = StopReason.NONE;
         }
         if (outcome == null) {
             outcome = MemberResultPolicy.Outcome.UNKNOWN;
@@ -198,17 +221,26 @@ public final class MemberLoopGuard {
                 consecutiveFailures = 0;
                 break;
             case RISK_CONTROL:
-                stopReason = StopReason.RISK_CONTROL;
+                if (!PerformanceMode.isRiskControlOff()) {
+                    stopReason = StopReason.RISK_CONTROL;
+                }
                 break;
             case QUOTA_LIMIT:
-                stopReason = StopReason.QUOTA_LIMIT;
+                if (!PerformanceMode.isUnlimitedBudget()) {
+                    stopReason = StopReason.QUOTA_LIMIT;
+                }
                 break;
             case SERVER_BUSY:
-                stopReason = StopReason.SERVER_BUSY;
+                // 102 只算一次软失败：连续达到阈值才熔断，单项繁忙不应停掉整轮后续步骤
+                consecutiveFailures++;
+                if (consecutiveFailures >= maxConsecutiveFailures) {
+                    stopReason = StopReason.CONSECUTIVE_FAILURES;
+                }
                 break;
             case TERMINAL:
             case UNSUPPORTED:
-                stopReason = StopReason.TERMINAL;
+                // 参数非法/未开通/不支持 rpc 只跳过当前项：不熔断整轮、也不计入连续失败；
+                // 同一 key 的重复由本守卫的每轮尝试上限（KEY_ATTEMPTS）兜住
                 break;
             case RETRYABLE:
             case UNKNOWN:
@@ -228,6 +260,10 @@ public final class MemberLoopGuard {
      * @return false 表示已判定无进展（或已熔断），调用方应停止继续迭代
      */
     public synchronized boolean noteIteration(String signature) {
+        // 无进展检测也是循环熔断；轻装上阵起不再让它拖停整轮。
+        if (PerformanceMode.isCircuitBreakerOff()) {
+            return true;
+        }
         if (stopReason != StopReason.NONE) {
             return false;
         }
@@ -246,7 +282,7 @@ public final class MemberLoopGuard {
     }
 
     public synchronized boolean isStopped() {
-        return stopReason != StopReason.NONE;
+        return !PerformanceMode.isCircuitBreakerOff() && stopReason != StopReason.NONE;
     }
 
     public synchronized StopReason stopReason() {
@@ -275,6 +311,9 @@ public final class MemberLoopGuard {
     }
 
     public synchronized void stop(StopReason reason) {
+        if (PerformanceMode.isCircuitBreakerOff()) {
+            return;
+        }
         if (stopReason == StopReason.NONE) {
             stopReason = reason == null ? StopReason.NONE : reason;
         }

@@ -6,6 +6,8 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
+import io.github.daqinshihuang.sesame.data.PerformanceMode;
+
 /**
  * 会员（antMember）每日请求预算：按「uid + 北京业务日」落盘，限制签到、任务列表、积分凭证、
  * 黄金票、芝麻信用、我的快递、游戏中心宝箱等各类动作的每日请求次数。
@@ -470,8 +472,18 @@ public final class MemberActionBudget {
     public static final String CAT_OTHER_HAOJIA_TASK_QUERY = "other.haojia.task.query";
     /** 其他任务-好家无忧卡任务提交。 */
     public static final String CAT_OTHER_HAOJIA_TASK_APPLY = "other.haojia.task.apply";
+    /** 其他任务-赚工分任务列表查询。 */
+    public static final String CAT_OTHER_JOB_QUERY = "other.job.query";
+    /** 其他任务-赚工分任务领取。 */
+    public static final String CAT_OTHER_JOB_APPLY = "other.job.apply";
+    /** 其他任务-赚工分任务提交。 */
+    public static final String CAT_OTHER_JOB_PROCESS = "other.job.process";
+    /** 其他任务-赚工分签到。 */
+    public static final String CAT_OTHER_JOB_SIGN = "other.job.sign";
     /** 其他任务-未归类。 */
     public static final String CAT_OTHER_OTHER = "other.other";
+    /** 会员积分-积分许愿（batchDecide/consult/wishMake 共用一份日预算）。 */
+    public static final String CAT_MEMBER_WISH = "member.wish";
 
     /** 好友管理-删除单向好友。 */
     public static final String CAT_FM_DELETE = "friendmanage.delete";
@@ -740,7 +752,12 @@ public final class MemberActionBudget {
         m.put(CAT_OTHER_HAOJIA_SIGN, 10);
         m.put(CAT_OTHER_HAOJIA_TASK_QUERY, 30);
         m.put(CAT_OTHER_HAOJIA_TASK_APPLY, 60);
+        m.put(CAT_OTHER_JOB_QUERY, 30);
+        m.put(CAT_OTHER_JOB_APPLY, 60);
+        m.put(CAT_OTHER_JOB_PROCESS, 60);
+        m.put(CAT_OTHER_JOB_SIGN, 10);
         m.put(CAT_OTHER_OTHER, 20);
+        m.put(CAT_MEMBER_WISH, 24);
         m.put(CAT_FM_DELETE, 60);
         m.put(CAT_FM_REMARK, 30);
         m.put(CAT_FM_OTHER, 20);
@@ -1408,8 +1425,23 @@ public final class MemberActionBudget {
         if (CAT_OTHER_HAOJIA_TASK_APPLY.equals(cat)) {
             return "好家无忧卡任务提交";
         }
+        if (CAT_OTHER_JOB_QUERY.equals(cat)) {
+            return "赚工分任务查询";
+        }
+        if (CAT_OTHER_JOB_APPLY.equals(cat)) {
+            return "赚工分任务报名";
+        }
+        if (CAT_OTHER_JOB_PROCESS.equals(cat)) {
+            return "赚工分任务完成";
+        }
+        if (CAT_OTHER_JOB_SIGN.equals(cat)) {
+            return "赚工分签到";
+        }
         if (CAT_OTHER_OTHER.equals(cat)) {
             return "其他任务其它";
+        }
+        if (CAT_MEMBER_WISH.equals(cat)) {
+            return "会员积分许愿";
         }
         if (CAT_FM_DELETE.equals(cat)) {
             return "删除好友";
@@ -1545,6 +1577,9 @@ public final class MemberActionBudget {
 
     /** 今日该分类是否还有额度（未知分类或额度为 0 返回 false）。 */
     public synchronized boolean canConsume(String category, long nowMillis) {
+        if (PerformanceMode.isUnlimitedBudget()) {
+            return true;
+        }
         roll(nowMillis);
         int limit = limitOf(category);
         return limit > 0 && countOf(category) < limit;
@@ -1552,6 +1587,10 @@ public final class MemberActionBudget {
 
     /** 占用一次额度并落盘；超限返回 false 且不计数、不写盘。 */
     public synchronized boolean tryConsume(String category, long nowMillis) {
+        // 直接放行且不写计数，避免放开预算后仍产生无意义的持久化写入。
+        if (PerformanceMode.isUnlimitedBudget()) {
+            return true;
+        }
         roll(nowMillis);
         if (!canConsume(category, nowMillis)) {
             return false;

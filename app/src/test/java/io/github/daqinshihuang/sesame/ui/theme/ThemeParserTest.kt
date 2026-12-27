@@ -373,11 +373,11 @@ class ThemeParserTest {
         assertNull(BuiltInLiquidGlassTheme.fixedBindings[BINDING_GLASS_LEVEL])
 
         assertEquals(
-            listOf("floatingNav", "monet", "backdropStyle"),
+            listOf("floatingNav", "monet", "backdropStyle", "backdropStyleDark"),
             BuiltInClassicTheme.effectiveSettings().map { it.binding }
         )
         assertEquals(
-            listOf("floatingNav", "monet", "backdropStyle", "glassLevel", "glassRefraction"),
+            listOf("floatingNav", "monet", "backdropStyle", "backdropStyleDark", "glassLevel", "glassRefraction"),
             BuiltInLiquidGlassTheme.effectiveSettings().map { it.binding }
         )
         val classicNav = BuiltInClassicTheme.effectiveSettings().first { it.binding == BINDING_FLOATING_NAV }
@@ -388,7 +388,9 @@ class ThemeParserTest {
         // 背景色：经典默认「无」，液态玻璃默认「雾青」，让玻璃有底色可衬托
         val classicBackdrop = BuiltInClassicTheme.effectiveSettings().first { it.binding == BINDING_BACKDROP_STYLE }
         assertEquals(BackdropStyle.NONE.value, classicBackdrop.defaultValue)
-        assertEquals(BackdropStyle.entries.map { it.value }, classicBackdrop.options.map { it.value })
+        assertEquals(BackdropStyle.lightSettingOptions().map { it.value }, classicBackdrop.options.map { it.value })
+        // 「无」只能出现一次，否则壁纸选择器里会有两个「无」
+        assertEquals(classicBackdrop.options.size, classicBackdrop.options.map { it.value }.toSet().size)
         val glassBackdrop = BuiltInLiquidGlassTheme.effectiveSettings().first { it.binding == BINDING_BACKDROP_STYLE }
         assertEquals(BackdropStyle.MIST.value, glassBackdrop.defaultValue)
     }

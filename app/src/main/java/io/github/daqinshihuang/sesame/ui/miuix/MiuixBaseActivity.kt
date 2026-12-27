@@ -37,6 +37,7 @@ import io.github.daqinshihuang.sesame.data.ViewAppInfo
 import io.github.daqinshihuang.sesame.ui.theme.ThemePrefs
 import io.github.daqinshihuang.sesame.ui.settings.UiModePolicy
 import io.github.daqinshihuang.sesame.util.LanguageUtil
+import top.yukonga.miuix.kmp.blur.layerBackdrop
 import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
 import top.yukonga.miuix.kmp.theme.ColorSchemeMode
 import top.yukonga.miuix.kmp.theme.MiuixTheme
@@ -60,6 +61,13 @@ open class MiuixBaseActivity : AppCompatActivity() {
         // 主题设置的合并写盘有 120ms 延迟：页面退到后台时立即落一次，避免改动丢失
         ThemePrefs.flushPending(this)
     }
+
+    /**
+     * 页面是否自己绘制内置背景。
+     * <p>主界面底栏需要采样滚动内容，采样层结构与其它页面不同，
+     * 因此由主界面自行绘制，Base 不再重复铺一层。
+     */
+    protected open val drawsOwnGlassAmbient: Boolean = false
 
     /**
      * 所有 miuix 页面统一用此方法设置内容,保证深色模式跟随 AppConfig。
@@ -89,8 +97,18 @@ open class MiuixBaseActivity : AppCompatActivity() {
                 val darkTheme = isDarkTheme()
             val colors = controller.currentColors()
                 val threeButtonNav = isThreeButtonNavigation()
-                val adaptedColors = if (threeButtonNav) {
-                    // 三键导航：部分 ROM 会为系统导航栏强制加一层不透明底色/遮罩，
+                // 声明式主题若选择「主题风格」，把主题配色、卡片与背景图映射到经典布局页面
+                val hostStyle = if (!classicOnly && classicTextStyle == "theme") ThemePrefs.hostStyle(darkTheme) else null
+                // 内置主题选的背景：浅色模式用「浅色背景」，深色模式自动切到「深色背景」，
+                // 壁纸明暗与界面明暗始终同侧，卡片与文字才互相衬托得住。
+                val activeBackdrop = if (hostStyle == null) {
+                    ThemePrefs.backdropStyleFor(darkTheme)
+                } else {
+                    io.github.daqinshihuang.sesame.ui.theme.BackdropStyle.NONE
+                }
+                val backdropColor = activeBackdrop.color(darkTheme)
+                val adaptedColors = if (threeButtonNav && backdropColor == null) {
+                    // 三键导航且没选背景色：部分 ROM 会为系统导航栏强制加一层不透明底色/遮罩，
                     // 页面与其之间就会出现一条明显的分界线，悬浮感被破坏。
                     // 把页面底色对齐到系统栏的纯黑 / 纯白，导航栏保持透明，
                     // 视觉上就只剩三个按键漂浮在内容之上；卡片与强调色仍保留主题。
@@ -102,7 +120,6 @@ open class MiuixBaseActivity : AppCompatActivity() {
                     colors
                 }
                 // 声明式主题若选择「主题风格」，把主题配色、卡片与背景图映射到经典布局页面
-                val hostStyle = if (!classicOnly && classicTextStyle == "theme") ThemePrefs.hostStyle(darkTheme) else null
                 val finalColors = if (hostStyle != null) {
                     val p = hostStyle.palette
                     val onAccent = if (hostStyle.dark) p.background else ComposeColor.White
@@ -147,30 +164,43 @@ open class MiuixBaseActivity : AppCompatActivity() {
                 }
                 // 内置主题选的背景色：只替换页面底色，卡片仍用 surfaceContainer，
                 // 页面有了带色调的底，液态玻璃的磨砂/折射才有可衬托的背景。
-                // 三键导航下页面底色必须对齐系统栏纯黑/纯白，否则又会出现分界线，故不叠加。
-                val backdropColor = if (threeButtonNav) null else ThemePrefs.backdropStyle.color(darkTheme)
                 val themedColors = if (backdropColor != null && hostStyle == null) {
                     finalColors.copy(background = backdropColor, surface = backdropColor)
                 } else {
                     finalColors
                 }
+                // 壁纸模式下前景反色：深壁纸配浅色文字与深色卡片面，浅壁纸反之。
+                // 这同时把标题用的 primary 推向高对比一侧，暗背景下的小节标题不再发灰。
+                val backdropActive = backdropColor != null && hostStyle == null
+                val contentDark = if (backdropActive) activeBackdrop.darkImage else darkTheme
+                // 与底栏选中色同源：按钮、选中态、小节标题都跟着当前壁纸走
+                val backdropAccent = if (backdropActive) glassAmbientPalette(activeBackdrop, false).main else colors.primary
+                val glassColors = if (backdropActive) {
+                    glassInverseColors(themedColors, contentDark, backdropAccent)
+                } else {
+                    themedColors
+                }
                 // 外层保留 controller 提供的 ColorSchemeMode，避免 Monet 等组件失去主题模式。
-                MiuixTheme(themedColors) {
+                MiuixTheme(glassColors) {
                     val systemBarColor = (hostStyle?.palette?.background ?: MiuixTheme.colorScheme.surface).toArgb()
-                    LaunchedEffect(systemBarColor, darkTheme) {
+                    LaunchedEffect(systemBarColor, contentDark, threeButtonNav, backdropColor) {
                         // 状态栏保持与页面同色；三键导航栏改为透明悬浮，
                         // 让页面底色/内容直接延伸到系统按键下方（按键浮在内容之上）。
                         // 先补一遍 legacy 沉浸标志，避免主题重建后标志被系统还原。
                         applyImmersiveLayoutFlags()
-                        window.statusBarColor = systemBarColor
-                        window.navigationBarColor = Color.TRANSPARENT
+                        window.statusBarColor =
+                            if (backdropColor != null && hostStyle == null) Color.TRANSPARENT else systemBarColor
+                        // 选了三键导航 + 背景色时，导航栏直接用同一色调：
+                        // 继续透明会被系统垫一层白/黑底，按键区就留下一条与页面不同的色带。
+                        window.navigationBarColor =
+                            if (threeButtonNav && backdropColor != null) systemBarColor else Color.TRANSPARENT
                         window.setBackgroundDrawable(ColorDrawable(systemBarColor))
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                             window.navigationBarDividerColor = Color.TRANSPARENT
                         }
                         WindowCompat.getInsetsController(window, window.decorView).apply {
-                            isAppearanceLightStatusBars = !darkTheme
-                            isAppearanceLightNavigationBars = !darkTheme
+                            isAppearanceLightStatusBars = !contentDark
+                            isAppearanceLightNavigationBars = !contentDark
                         }
                     }
                     // 子页面与首页同源：官方 rememberLayerBackdrop 以页面底色为采样层，
@@ -188,7 +218,8 @@ open class MiuixBaseActivity : AppCompatActivity() {
                         LocalDensity provides scaledDensity,
                         LocalLiquidGlassBackdrop provides cardBackdrop,
                         LocalIndication provides NoIndication,
-                        LocalHostThemeStyle provides hostStyle
+                        LocalHostThemeStyle provides hostStyle,
+                        LocalActiveBackdrop provides activeBackdrop
                     ) {
                         Box(Modifier.fillMaxSize()) {
                             if (hostStyle != null) {
@@ -211,6 +242,16 @@ open class MiuixBaseActivity : AppCompatActivity() {
                                             )
                                     )
                                 }
+                            } else if (backdropColor != null && !drawsOwnGlassAmbient) {
+                                // 内置主题选过背景色：所有页面（含子页面）统一铺一层程序化渐变。
+                                // 同一层既是可见背景，也是 GlassCardColumn 的卡片采样源，
+                                // 否则卡片只会折射到一块纯色，看起来永远是白卡。
+                                val ambientAccent = MiuixTheme.colorScheme.primary
+                                GlassAmbientBackground(
+                                    dark = contentDark,
+                                    accent = ambientAccent,
+                                    modifier = Modifier.fillMaxSize().layerBackdrop(cardBackdrop)
+                                )
                             }
                             content()
                         }

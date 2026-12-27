@@ -17,7 +17,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
@@ -26,6 +29,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
@@ -57,6 +61,13 @@ fun UpdateDialogHost(activity: ComponentActivity) {
     if (!visible) return
     val state by AppUpdateManager.state
     var canInstall by remember { mutableStateOf(UpdateInstaller.canInstallPackages(activity)) }
+    // 「自动检查更新」并进检查更新弹窗：关于页不再单列一行，开关状态仍落在原配置项上
+    var autoCheck by remember { mutableStateOf(AppUpdateManager.isAutoCheckEnabled(activity)) }
+    val toggleAutoCheck: (Boolean) -> Unit = { enabled ->
+        autoCheck = enabled
+        AppUpdateManager.setAutoCheckEnabled(activity, enabled)
+        if (!enabled) hasUpdateState.value = false
+    }
     DisposableEffect(activity) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
@@ -79,7 +90,9 @@ fun UpdateDialogHost(activity: ComponentActivity) {
                 when (state.phase) {
                     UpdatePhase.CHECKING, UpdatePhase.IDLE -> {
                         DialogHeader("检查更新", "正在检查 GitHub 最新版本…")
-                        Spacer(Modifier.height(20.dp))
+                        Spacer(Modifier.height(12.dp))
+                        AutoCheckToggle(checked = autoCheck, onCheckedChange = toggleAutoCheck)
+                        Spacer(Modifier.height(16.dp))
                         ActionButton(text = "关闭", modifier = Modifier.fillMaxWidth()) {
                             AppUpdateManager.dismissDialog()
                         }
@@ -87,7 +100,9 @@ fun UpdateDialogHost(activity: ComponentActivity) {
 
                     UpdatePhase.UP_TO_DATE -> {
                         DialogHeader("检查更新", "当前已是最新版本（v${BuildConfig.VERSION_NAME}）。")
-                        Spacer(Modifier.height(20.dp))
+                        Spacer(Modifier.height(12.dp))
+                        AutoCheckToggle(checked = autoCheck, onCheckedChange = toggleAutoCheck)
+                        Spacer(Modifier.height(16.dp))
                         ActionButton(text = "确定", primary = true, modifier = Modifier.fillMaxWidth()) {
                             AppUpdateManager.dismissDialog()
                         }
@@ -326,6 +341,52 @@ private fun ActionButton(
             fontWeight = FontWeight.Medium,
             color = if (primary) Color.White else scheme.onBackground
         )
+    }
+}
+
+/** 检查更新弹窗里的「自动检查更新」开关：整行可点，右侧是自绘胶囊开关 */
+@Composable
+private fun AutoCheckToggle(checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+    val scheme = MiuixTheme.colorScheme
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(scheme.onSurface.copy(alpha = 0.05f))
+            .clickable { onCheckedChange(!checked) }
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                text = "自动检查更新",
+                fontSize = 14.sp,
+                color = scheme.onSurface
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = "启动或回到前台时检查，30 分钟内不重复",
+                fontSize = 11.sp,
+                color = scheme.onSurfaceVariantSummary
+            )
+        }
+        Box(
+            modifier = Modifier
+                .width(40.dp)
+                .height(24.dp)
+                .clip(RoundedCornerShape(50))
+                .background(if (checked) scheme.primary else scheme.onSurface.copy(alpha = 0.2f)),
+            contentAlignment = if (checked) Alignment.CenterEnd else Alignment.CenterStart
+        ) {
+            Box(
+                Modifier
+                    .padding(horizontal = 3.dp)
+                    .size(18.dp)
+                    .clip(CircleShape)
+                    .background(Color.White)
+            )
+        }
     }
 }
 

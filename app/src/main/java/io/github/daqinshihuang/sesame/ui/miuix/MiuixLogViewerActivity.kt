@@ -60,6 +60,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -477,8 +478,10 @@ class MiuixLogViewerActivity : MiuixBaseActivity() {
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun LogScreen(activity: ComponentActivity, initialLogType: LogType, onBack: (() -> Unit)? = null, embedded: Boolean = false, bottomInset: Dp = 0.dp, categoryDropdown: Boolean = false) {
+fun LogScreen(activity: ComponentActivity, initialLogType: LogType, onBack: (() -> Unit)? = null, embedded: Boolean = false, bottomInset: Dp = 0.dp, categoryDropdown: Boolean = false, active: Boolean = true) {
     val context = LocalContext.current
+    // 是否正被显示：日志页在主界面里常驻（保留已读列表），隐藏时停止刷新，避免后台白读盘
+    val screenActive by rememberUpdatedState(active)
     // 页内分类标签：初始选 initialLogType 对应的 tab，若被设置页禁用则取第一个启用的
     val initialTab = remember {
         val target = LogTab.fromLogType(initialLogType)
@@ -622,16 +625,21 @@ fun LogScreen(activity: ComponentActivity, initialLogType: LogType, onBack: (() 
         // 首次读取:整份日志与轮次锚点都在 IO 线程解析,读完才置 loaded,
         // 中间的空列表显示「加载中」而不是「(空)」
         var lastParts: List<List<LogEntry>> = emptyList()
-        val (firstParts, anchors) = withContext(Dispatchers.IO) {
+        // 先只读本页日志（增量、很轻），立刻放行首屏；
+        // 轮次要扫运行日志全文，放到首屏之后再算，否则切到日志页要干等「加载中」。
+        val firstParts = withContext(Dispatchers.IO) {
             syncHostLogs()
-            currentTab.types.map { readers.getValue(it).poll(it.forAccount(account)) } to readRuntimeAnchors(account)
+            currentTab.types.map { readers.getValue(it).poll(it.forAccount(account)) }
         }
         lastParts = firstParts
         entries = mergeLogParts(firstParts)
-        runtimeAnchors = anchors
         loaded = true
+        runtimeAnchors = withContext(Dispatchers.IO) { readRuntimeAnchors(account) }
         while (true) {
             delay(LOG_REFRESH_INTERVAL_MS)
+            if (!screenActive) {
+                continue
+            }
             if (!activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
                 continue
             }
@@ -726,7 +734,7 @@ fun LogScreen(activity: ComponentActivity, initialLogType: LogType, onBack: (() 
 
     Scaffold(
         topBar = {},
-        containerColor = MiuixTheme.colorScheme.surface,
+        containerColor = glassPageContainerColor(),
         // 两种模式都由组件自己处理 inset，Scaffold 不再重复预留
         contentWindowInsets = WindowInsets(0, 0, 0, 0)
     ) { padding ->
@@ -803,7 +811,7 @@ fun LogScreen(activity: ComponentActivity, initialLogType: LogType, onBack: (() 
                                         if (account != null && account != previous) {
                                             AccountHeader(item.accountTitle ?: account, showDivider = index + 1 < displayList.size)
                                         }
-                                        LogEntryCard(item)
+                                        LogEntryCard(item, showIcon = currentTab == LogTab.RUNTIME)
                                     }
                                 }
                                 is LogRunEntry -> RunEntryCard(
@@ -1425,7 +1433,33 @@ private fun trimLogSeparator(text: String): String =
  * <p>行首图标（⛔账号级限制）一并摘下来放到模块名之后，
  * 因此图标永远在名字右边，正文起点固定在同一列。
  */
-private fun splitLogLine(body: String, tag: String?): LogLineParts {
+/**
+ * 详细日志的白话注解：只解释容易误解的术语，按顺序取第一条命中，命中不到就不加。
+ * <p>简略模式（关闭「日志详略」）完全不加，保持原始短句。
+ */
+private val LOG_VERBOSE_NOTES = listOf(
+    "熔断" to "（请求失败太多，已自动暂停该模块，属保护不是故障）",
+    "本轮无操作" to "（这一轮没有需要执行的任务）",
+    "无响应" to "（服务端没有返回数据）",
+    "风控" to "（触发了支付宝账号风控）",
+    "限流" to "（请求太快被服务端限速）",
+    "已暂停至" to "（到时间会自动恢复）",
+    "待领取" to "（有奖励还没领）"
+)
+
+private fun logVerboseNote(text: String): String {
+    if (text.isEmpty()) {
+        return ""
+    }
+    for (pair in LOG_VERBOSE_NOTES) {
+        if (pair.second.isNotEmpty() && text.contains(pair.first)) {
+            return pair.second
+        }
+    }
+    return ""
+}
+
+private fun splitLogLine(body: String, tag: String?, showIcon: Boolean = true): LogLineParts {
     val accountMatch = LOG_ACCOUNT_PREFIX.find(body)
     val account = accountMatch?.groupValues?.getOrNull(1)
     var content = if (accountMatch == null) body else body.substring(accountMatch.range.last + 1).trimStart()
@@ -1491,7 +1525,7 @@ private fun splitLogLine(body: String, tag: String?): LogLineParts {
         afterName = if (afterName.isEmpty()) moved else moved + afterName
     }
     val title = prefixHit?.second ?: LOG_TITLE_ALIAS[rawTitle] ?: rawTitle
-    val icon = innerIcon ?: statusIcon ?: leadingIcon ?: logTagIcon(tag)
+    val icon = if (!showIcon) "" else (innerIcon ?: statusIcon ?: leadingIcon ?: logTagIcon(tag))
     // 固定句式的行整体当正文：否则「开始处理第」「开始处理子任」会被当成模块名，图标插进句子中间
     if (rawTitle.length < 2 || (afterName.isEmpty() && prefixHit == null) ||
         LOG_TITLE_NOT_NAME.any { content.startsWith(it) }
@@ -1513,7 +1547,7 @@ private fun splitLogLine(body: String, tag: String?): LogLineParts {
  * 级别只由分隔圆点的颜色表达，时间与正文始终保持正常文字色，不做整片飘红。
  */
 @Composable
-fun LogTimelineRow(entry: LogEntry) {
+fun LogTimelineRow(entry: LogEntry, showIcon: Boolean = true) {
     val tone = logEntryTone(entry.body)
     val dotColor = when (tone) {
         LogEntryTone.ERROR -> Color(0xFFFF3B30)
@@ -1522,8 +1556,11 @@ fun LogTimelineRow(entry: LogEntry) {
     }
     val timeColor = MiuixTheme.colorScheme.onSurface
     val bodyColor = MiuixTheme.colorScheme.onBackground
-    val parts = remember(entry.body, entry.tag) { splitLogLine(entry.body, entry.tag) }
-    val line = remember(entry.body, entry.tag, dotColor, timeColor, bodyColor) {
+    val parts = remember(entry.body, entry.tag, showIcon) { splitLogLine(entry.body, entry.tag, showIcon) }
+    // 详细模式：给术语补一句白话说明，省得看不懂「熔断/无响应」到底是不是故障
+    val verbose = AppConfig.INSTANCE.logVerboseDetail ?: true
+    val note = remember(entry.body, verbose) { if (verbose) logVerboseNote(parts.text) else "" }
+    val line = remember(entry.body, entry.tag, dotColor, timeColor, bodyColor, showIcon, note) {
         buildAnnotatedString {
             withStyle(SpanStyle(color = timeColor, fontFeatureSettings = "tnum")) {
                 append(entry.time ?: "")
@@ -1544,16 +1581,23 @@ fun LogTimelineRow(entry: LogEntry) {
                 withStyle(SpanStyle(fontWeight = FontWeight.Medium, color = bodyColor)) {
                     append(title)
                 }
-                if (title.length < LOG_TITLE_COLUMN) {
+                // 去掉图标的行不再补满四列，文字直接顺位接上，不留空档
+                if (showIcon && title.length < LOG_TITLE_COLUMN) {
                     append("\u3000".repeat(LOG_TITLE_COLUMN - title.length))
                 }
-            } else {
+            } else if (showIcon) {
                 append("\u3000".repeat(LOG_TITLE_COLUMN))
             }
             append(parts.icon)
             if (parts.text.isNotEmpty()) {
                 append(' ')
                 append(parts.text)
+            }
+            if (note.isNotEmpty()) {
+                withStyle(SpanStyle(color = Color(0xFFB8B8B8))) {
+                    append(' ')
+                    append(note)
+                }
             }
         }
     }
@@ -1569,8 +1613,8 @@ fun LogTimelineRow(entry: LogEntry) {
 
 /** 单条日志卡片沿用统一时间轴格式。 */
 @Composable
-fun LogEntryCard(entry: LogEntry) {
-    LogTimelineRow(entry)
+fun LogEntryCard(entry: LogEntry, showIcon: Boolean = true) {
+    LogTimelineRow(entry, showIcon)
 }
 
 /** 账号分组标题：切换账号时插一条分割线，组内每行不再重复 [账号N]。 */
@@ -1742,7 +1786,12 @@ fun LogTopBar(
     Column(
         Modifier
             .fillMaxWidth()
-            .then(if (transparentBackground) Modifier else Modifier.background(MiuixTheme.colorScheme.surface))
+            // 选了内置壁纸时顶栏改为透明：继续用 surface 会在页面上方留下一条与壁纸不连通的色带，
+            // 顶栏文字已随壁纸反色，透出壁纸反而更整体。
+            .then(
+                if (transparentBackground || glassAmbientActive()) Modifier
+                else Modifier.background(MiuixTheme.colorScheme.surface)
+            )
             .then(if (statusBars) Modifier.statusBarsPadding() else Modifier)
     ) {
         Row(

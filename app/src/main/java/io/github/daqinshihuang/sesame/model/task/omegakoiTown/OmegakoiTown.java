@@ -84,7 +84,6 @@ public class OmegakoiTown extends ModelTask {
         try {
             // 本轮闸门：每日预算 + 单轮请求预算 + 同 key 尝试上限 + 连续失败熔断
             OmegakoiTownRequestGate.beginRound();
-            RuntimeInfo.getInstance().put("omegakoiTown", System.currentTimeMillis());
             if (checkStopped("任务")) {
                 return;
             }
@@ -97,6 +96,8 @@ public class OmegakoiTown extends ModelTask {
                 return;
             }
             houseProduct();
+            // 整条链路跑完才记 6 小时节流：熔断/异常不记，下轮重试
+            RuntimeInfo.getInstance().put("omegakoiTown", System.currentTimeMillis());
         } catch (Throwable t) {
             Log.err(TAG, "start.run err:", t);
         }

@@ -68,6 +68,8 @@ fun LiquidBottomTabs(
     accentColor: Color = Color(0xFF0088FF),
     glass: Boolean = true,
     refraction: Float = 1f,
+    edgeHighlightAlpha: Float = 1f,
+    capsuleChromaticAberration: Boolean = true,
     content: @Composable RowScope.() -> Unit
 ) {
 
@@ -177,6 +179,9 @@ fun LiquidBottomTabs(
                         if (glass) blur(8f.dp.toPx() * ratio)
                         if (refraction > 0f) lens(24f.dp.toPx() * ratio, 24f.dp.toPx() * ratio * refraction)
                     },
+                    highlight = {
+                        Highlight.Default.copy(alpha = Highlight.Default.alpha * edgeHighlightAlpha)
+                    },
                     layerBlock = {
                         val progress = dampedDragAnimation.pressProgress
                         val scale = lerp(1f, 1f + 16f.dp.toPx() * ratio / size.width, progress)
@@ -252,7 +257,7 @@ fun LiquidBottomTabs(
                         if (refraction > 0f) lens(
                             10f.dp.toPx() * ratio * progress,
                             14f.dp.toPx() * ratio * progress * refraction,
-                            chromaticAberration = true
+                            chromaticAberration = capsuleChromaticAberration
                         )
                     },
                     highlight = {

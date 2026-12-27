@@ -82,7 +82,7 @@ private val TERMS: List<Term> = listOf(
     ),
     Term(
         "数据处理",
-        "本模块自身**未申请网络权限**；注入后代码运行在支付宝进程内，网络请求经由宿主应用的网络权限发出，仅用于完成你已授权的操作。作者不运营任何接收用户数据的服务器，**不收集、不存储、不上传**你的账号凭证、好友列表、能量与任务数据。"
+        "作者不运营任何接收用户数据的服务器，**不收集、不存储、不上传**你的账号凭证、好友列表、能量与任务数据；本模块自身**未申请网络权限**。本机写了哪些文件、请求经由哪条路径发出，详见关于页的「隐私政策」。"
     ),
     Term(
         "AI 答题",
@@ -187,7 +187,7 @@ fun AgreementScreen(onAgree: () -> Unit, onExit: () -> Unit, readOnly: Boolean =
 
     if (readOnly) {
         // 关于页只读查看：不出现勾选、承诺短语与倒计时，也没有「同意/退出」语义
-        Scaffold(topBar = {}, containerColor = MiuixTheme.colorScheme.surface) { padding ->
+        Scaffold(topBar = {}, containerColor = glassPageContainerColor()) { padding ->
             Column(modifier = Modifier.fillMaxSize().padding(padding).imePadding()) {
                 Header()
                 Column(
@@ -222,7 +222,7 @@ fun AgreementScreen(onAgree: () -> Unit, onExit: () -> Unit, readOnly: Boolean =
         return
     }
 
-    Scaffold(topBar = {}, containerColor = MiuixTheme.colorScheme.surface) { padding ->
+    Scaffold(topBar = {}, containerColor = glassPageContainerColor()) { padding ->
         // MiuixBaseActivity 关掉了 decor fits system windows，键盘不会挤压内容，
         // 不显式消费 ime inset，底部按钮会被键盘完全盖住。
         Column(modifier = Modifier.fillMaxSize().padding(padding).imePadding()) {

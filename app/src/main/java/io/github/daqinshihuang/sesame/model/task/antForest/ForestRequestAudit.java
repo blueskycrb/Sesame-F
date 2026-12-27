@@ -82,7 +82,7 @@ public final class ForestRequestAudit {
             {"AntForestTask.java", "20"}, {"AntForestGame.java", "12"},
             {"AntForestEnergyLog.java", "9"}, {"AntForestPatrol.java", "12"},
             {"AntForestProp.java", "10"}, {"MultiplierCardPlanner.java", "20"},
-            {"AntForestV2.java", "12"}, {"FriendCleanup.java", "10"},
+            {"AntForestV2.java", "11"}, {"FriendCleanup.java", "10"},
             {"AntForestEnergy.java", "15"}, {"AntForestDress.java", "3"}};
 
     public static List<Check> run(String repoRoot) {
@@ -92,6 +92,22 @@ public final class ForestRequestAudit {
         String gate = read(repoRoot, GATE);
         String rpc = read(repoRoot, RPC);
         String rpcCode = stripComments(rpc);
+        String secKill = stripComments(read(repoRoot, F + "ForestVitalitySecKill.java"));
+        // 零等待通道只允许秒杀专用类消费：其它森林类出现 Ungated( 即视为绕过统一闸门
+        boolean ungatedOnlyInSecKill = true;
+        String[] siblings = new File(repoRoot, F).list();
+        if (siblings != null) {
+            for (String name : siblings) {
+                if (!name.endsWith(".java") || "AntForestRpcCall.java".equals(name)
+                        || "ForestVitalitySecKill.java".equals(name)) {
+                    continue;
+                }
+                if (stripComments(read(repoRoot, F + name)).contains("Ungated(")) {
+                    ungatedOnlyInSecKill = false;
+                    break;
+                }
+            }
+        }
         String main = read(repoRoot, MAIN);
         String mainCode = stripComments(main);
         String energy = stripComments(read(repoRoot, ENERGY));
@@ -150,8 +166,13 @@ public final class ForestRequestAudit {
                         && gate.contains("if (MemberActionBudget.CAT_FOREST_MALL.equals(category)) {\n            return 40;"),
                 "闸门节拍/预算/尝试上限参数缺失、未按分类给同 key 上限（好友批量收能量/能量雨/打地鼠循环会被误熔断）"));
 
-        out.add(new Check("门控语义：熔断→同 key 尝试→分类预算；成功口径与上限类按收尾不熔断整轮",
-                gate.contains("return !GATE.isStopped()\n                && GATE.tryRequest(key, maxAttemptsFor(category))\n                && GATE.consumeBudget(category);")
+        out.add(new Check("门控语义：熔断→同 key 尝试→分类预算（收取主链路不吃预算）；成功口径与上限类按收尾不熔断整轮",
+                gate.contains("if (GATE.isStopped() || !GATE.tryRequest(key, maxAttemptsFor(category))) {\n            return false;\n        }\n        if (isCoreApi(key)) {")
+                        && gate.contains("return GATE.consumeBudget(category);")
+                        && gate.contains("private static final Set<String> CORE_APIS")
+                        && gate.contains("\"alipay.antforest.forest.h5.queryHomePage\"")
+                        && gate.contains("\"alipay.antforest.forest.h5.queryFriendHomePage\"")
+                        && gate.contains("\"alipay.antmember.forest.h5.collectEnergy\"")
                         && gate.contains("if (jo.optBoolean(\"success\", false) || jo.optBoolean(\"isSuccess\", false)) {")
                         && gate.contains("if (\"100\".equals(resultCode) || \"SUCCESS\".equalsIgnoreCase(resultCode)) {")
                         && gate.contains("if (\"SUCCESS\".equalsIgnoreCase(jo.optString(\"memo\", \"\").trim())) {")
@@ -180,16 +201,21 @@ public final class ForestRequestAudit {
                         && gate.contains("public static String stopDetail()"),
                 "pause 未走统一节拍、未尊重任务停留/收取间隔，或熔断后仍空等"));
 
-        out.add(new Check("RPC 统一入口：先门控再发请求，异常与结果都登记并节拍等待，拒绝返回空对象；仅存一处 requestString",
+        out.add(new Check("RPC 统一入口：先门控再发请求，异常与结果都登记并节拍等待，拒绝返回空对象；requestString 仅存 call 与秒杀专用 callUngated",
                 rpcCode.contains("if (!ForestRequestGate.allow(requestKey(api, data), category)) {\n            return \"{}\";\n        }")
                         && rpcCode.contains("resp = ApplicationHook.requestString(api, data, headers, tryCount, retryInterval);")
                         && rpcCode.contains("ForestRequestGate.recordFailure();")
                         && rpcCode.contains("ForestRequestGate.record(resp);")
                         && rpcCode.contains("ForestRequestGate.sleep();")
                         && rpcCode.contains("static String call(RpcEntity entity) {\n        if (entity == null) {\n            return \"{}\";\n        }")
-                        && count(rpcCode, "ApplicationHook.requestString(") == 1
-                        && rpcCode.contains("private static String call(String api, String data, String headers, int tryCount, int retryInterval)"),
-                "call() 未门控 / 异常未登记 / 结果未分级 / 未节拍等待，或仍有 requestString 绕过 call"));
+                        && count(rpcCode, "ApplicationHook.requestString(") == 2
+                        && rpcCode.contains("private static String call(String api, String data, String headers, int tryCount, int retryInterval)")
+                        && rpcCode.contains("static String callUngated(String api, String data) {\n        return ApplicationHook.requestString(api, data, null, 1, -1);\n    }")
+                        && secKill.contains("AntForestRpcCall.exchangeBenefitUngated(")
+                        && secKill.contains("AntForestRpcCall.itemListUngated(")
+                        && secKill.contains("MemberRequestGate GATE")
+                        && ungatedOnlyInSecKill,
+                "call() 未门控 / 异常未登记 / 结果未分级 / 未节拍等待，或零等待通道被秒杀类以外的代码使用"));
 
         out.add(new Check("方法→分类映射完整：大富翁/巡护/合种/游戏/道具/收能量/任务/商城/主页 + categoryOf 与 requestKey",
                 rpc.contains("lower.startsWith(\"alipay.antisle.monopoly.\")")
@@ -223,7 +249,9 @@ public final class ForestRequestAudit {
                         && browse.contains("AntForestRpcCall.call(")
                         && !browse.contains("ApplicationHook.requestString")
                         && energy.contains("ApplicationHook.requestObject(rpcEntity, 0, 0);")
-                        && energy.contains("if (!ForestRequestGate.allow(AntForestRpcCall.requestKey(reqMethod, reqData),\n                        AntForestRpcCall.categoryOf(reqMethod, reqData))) {\n                    return;\n                }")
+                        && energy.contains("if (!ForestRequestGate.allow(AntForestRpcCall.requestKey(reqMethod, reqData),")
+                        && energy.contains("noteSkipReason(why);")
+                        && energy.contains("收取能量⏸")
                         && energy.contains("ForestRequestGate.recordFailure();")
                         && energy.contains("ForestRequestGate.record(rpcEntity.getResponseString());")
                         && energy.contains("ForestRequestGate.sleep();")
@@ -289,12 +317,12 @@ public final class ForestRequestAudit {
                         && gameFlat.contains("if(ForestRequestGate.isStopped()){break;}")
                         && taskFlat.contains("if(ForestRequestGate.isStopped()){break;}")
                         && count(stripComments(read(repoRoot, F + "MultiplierCardPlanner.java")), "if (ForestRequestGate.isStopped()) {") >= 20,
-                "循环守卫数量不足（应 >=186，实际应为 188），或关键循环未在熔断后退出"));
+                "循环守卫数量不足（应 >=186，实际 186：活力值普通兑换下线后减少 2 处），或关键循环未在熔断后退出"));
 
         boolean hasTests = new File(repoRoot, BUDGET_TEST).isFile()
                 && new File(repoRoot, AUDIT_TEST).isFile()
                 && new File(repoRoot, GATE_TEST).isFile();
-        boolean coversCats = budgetTest.contains("assertEquals(236, m.size());");
+        boolean coversCats = budgetTest.contains("assertEquals(241, m.size());");
         for (String c : NEW_CATS) {
             if (!budgetTest.contains("MemberActionBudget." + c)) {
                 coversCats = false;
@@ -303,7 +331,7 @@ public final class ForestRequestAudit {
         }
         out.add(new Check("预算测试覆盖 10 类新分类并具备森林审计与闸门测试资产（可进 CI）",
                 hasTests && coversCats,
-                "MemberActionBudgetTest 未覆盖新分类/分类数(236)，或缺少 ForestRequestAuditTest / ForestRequestGateTest"));
+                "MemberActionBudgetTest 未覆盖新分类/分类数(241)，或缺少 ForestRequestAuditTest / ForestRequestGateTest"));
 
         return out;
     }

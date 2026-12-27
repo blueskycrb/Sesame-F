@@ -6,8 +6,11 @@ import org.json.JSONObject;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 import io.github.daqinshihuang.sesame.util.Log;
 import io.github.daqinshihuang.sesame.util.MessageUtil;
@@ -40,15 +43,130 @@ final class AntForestMall {
     private static final String FLAG_VITALITY_SKU_RETRY = "forest::vitalitySkuListRetry";
 
     // skuId, sku
-    private static final Map<String, JSONObject> skuInfo = new HashMap<>();
+    // 秒杀预热会在子任务线程里整体刷新（clear + put），与主流程读写并发，必须用并发映射
+    private static final Map<String, JSONObject> skuInfo = new ConcurrentHashMap<>();
 
     /**
      * 最近一次清单拉取是否完整：有分类请求失败即为 false。
      * 不完整时不能把缺失的 skuId 判为「已下架」，否则一次网络抖动会把配置里的兑换项全部拉黑。
      */
-    private static boolean skuListComplete = false;
+    private static volatile boolean skuListComplete = false;
 
     private AntForestMall() {
+    }
+
+    /** 单个 SKU 当前缓存（含 spuId / skuName / itemStatusList），供 12 点秒杀预热与候选准备使用。 */
+    static JSONObject getSkuInfo(String skuId) {
+        if (skuId == null) {
+            return null;
+        }
+        return skuInfo.get(skuId);
+    }
+
+    /**
+     * 商店里「限时折扣」商品的 skuId 列表，按名称排序保证开抢顺序稳定。
+     * <p>不再让用户手勾秒杀清单：勾选 12 点秒杀即表示只抢折扣款，原价商品一律不碰。
+     */
+    static List<String> discountedSkuIds() {
+        List<String> out = new ArrayList<>();
+        for (Map.Entry<String, JSONObject> entry : skuInfo.entrySet()) {
+            JSONObject sku = entry.getValue();
+            if (sku != null && isLimitedDiscount(sku)) {
+                out.add(entry.getKey());
+            }
+        }
+        out.sort((a, b) -> {
+            JSONObject sa = skuInfo.get(a);
+            JSONObject sb = skuInfo.get(b);
+            String na = sa == null ? a : sa.optString("skuName", a);
+            String nb = sb == null ? b : sb.optString("skuName", b);
+            return na.compareTo(nb);
+        });
+        return out;
+    }
+
+    /**
+     * 是否限时折扣商品：认秒杀价标签（msPrice / 秒杀价）、划线价（underlinePrice），
+     * 以及名称里的「秒杀 / 限时 / 折扣 / N 折」字样。识别不到折扣信号就一律不抢。
+     */
+    private static boolean isLimitedDiscount(JSONObject sku) {
+        String text = sku.toString();
+        if (text.contains("msPrice") || text.contains("秒杀价") || text.contains("underlinePrice")
+                || text.contains("discountPrice") || text.contains("discountRate")) {
+            return true;
+        }
+        String name = sku.optString("skuName");
+        return name.contains("秒杀") || name.contains("限时") || name.contains("折扣")
+                || name.contains("折购") || name.contains("折");
+    }
+
+    /**
+     * 12 点秒杀前的强制刷新：商品状态/库存会在整点变化，不能沿用早上拉到的当日快照。
+     * <p>走 {@link ForestVitalitySecKill#itemList} 的零等待闸门，避免被常规 350ms 节拍拖慢；
+     * 刷新失败时保留旧缓存（至少还能用上午的 spuId 去抢），并返回 false 供调用方写日志。
+     */
+    static boolean refreshSkuInfoForSecKill() {
+        Map<String, JSONObject> backup = new HashMap<>(skuInfo);
+        skuInfo.clear();
+        skuListComplete = false;
+        try {
+            String uid = UserIdMap.getCurrentUid();
+            if (VitalityBenefitIdMap.getMap().isEmpty()) {
+                VitalityBenefitIdMap.load(uid);
+            }
+            boolean complete = true;
+            int got = 0;
+            for (String labelType : VITALITY_LABEL_TYPES) {
+                if (ForestVitalitySecKill.isStopped()) {
+                    complete = false;
+                    break;
+                }
+                int cnt = 0;
+                for (int page = 0; page < VITALITY_ITEM_MAX_PAGES; page++) {
+                    if (ForestVitalitySecKill.isStopped()) {
+                        complete = false;
+                        break;
+                    }
+                    JSONObject jo = ForestVitalitySecKill.itemList(labelType,
+                            page * AntForestRpcCall.VITALITY_ITEM_PAGE_SIZE);
+                    if (jo == null || !MessageUtil.checkSuccess(TAG, jo)) {
+                        complete = false;
+                        break;
+                    }
+                    JSONArray itemInfoVOList = optItemInfoVOList(jo);
+                    if (itemInfoVOList == null || itemInfoVOList.length() == 0) {
+                        break;
+                    }
+                    for (int i = 0; i < itemInfoVOList.length(); i++) {
+                        JSONObject spuItem = itemInfoVOList.optJSONObject(i);
+                        if (spuItem != null && getSkuInfoByItemInfoVO(spuItem)) {
+                            cnt++;
+                        }
+                    }
+                    if (!hasMore(jo)) {
+                        break;
+                    }
+                }
+                got += cnt;
+            }
+            VitalityBenefitIdMap.save(uid);
+            skuListComplete = got > 0 && complete;
+            if (skuListComplete) {
+                Status.flagToday("forest::vitalitySkuList");
+                Status.setIntFlagToday(FLAG_VITALITY_SKU_RETRY, 0);
+                return true;
+            }
+            if (got == 0 && !backup.isEmpty()) {
+                // 整点前网络抖动/风控：退回整点前的缓存，至少不要因为一次刷新失败直接放弃
+                skuInfo.putAll(backup);
+            }
+        } catch (Throwable th) {
+            Log.err(TAG, "refreshSkuInfoForSecKill err:", th);
+            if (skuInfo.isEmpty() && !backup.isEmpty()) {
+                skuInfo.putAll(backup);
+            }
+        }
+        return false;
     }
 
     /**

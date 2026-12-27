@@ -59,6 +59,7 @@ import io.github.daqinshihuang.sesame.model.task.antMember.AntMember;
 import io.github.daqinshihuang.sesame.model.task.antMember.GameCenter;
 import io.github.daqinshihuang.sesame.model.task.antMember.MidnightWindow;
 import io.github.daqinshihuang.sesame.data.ModelGroup;
+import io.github.daqinshihuang.sesame.data.PerformanceMode;
 import io.github.daqinshihuang.sesame.data.RunType;
 import io.github.daqinshihuang.sesame.data.TokenConfig;
 import io.github.daqinshihuang.sesame.data.ViewAppInfo;
@@ -95,6 +96,7 @@ import io.github.daqinshihuang.sesame.util.RunGeneration;
 import io.github.daqinshihuang.sesame.util.Statistics;
 import io.github.daqinshihuang.sesame.util.Status;
 import io.github.daqinshihuang.sesame.util.StringUtil;
+import io.github.daqinshihuang.sesame.util.TaskCancelledException;
 import io.github.daqinshihuang.sesame.util.TimeUtil;
 import io.github.daqinshihuang.sesame.util.idMap.UserIdMap;
 import io.github.daqinshihuang.sesame.model.task.antForest.AntForestEnergyLog;
@@ -410,6 +412,66 @@ public class ApplicationHook {
         ApplicationHook.offline = offline;
     }
 
+    /**
+     * RPC 桥是否就绪(初始化完成且桥已成功加载): 启动屏障判定用。
+     * rpcBridge 只在 load() 成功后才挂全局(见 initHandler), 因此非 null 即代表反射成员可用。
+     */
+    public static boolean isRpcBridgeReady() {
+        return init && rpcBridge != null;
+    }
+
+    /** 启动保护线程快照是否已落盘(每进程只落一次, 避免风暴期间反复刷错误日志) */
+    private static volatile boolean bootStormThreadDumped = false;
+
+    /**
+     * 启动保护触发时 dump 一次全部线程栈(重点线程优先), 写进错误日志。
+     * <p>启动风暴意味着上一代进程大概率被 ANR/崩溃杀死, 此时保留的线程栈是
+     * 定位「关键线程阻塞」最直接的证据; 宿主自身线程数量巨大, 只保留
+     * 主线程与模块相关线程, 并限制总长度防止日志文件爆炸。
+     */
+    private static void dumpThreadsOnBootStorm() {
+        if (bootStormThreadDumped) {
+            return;
+        }
+        bootStormThreadDumped = true;
+        try {
+            StringBuilder sb = new StringBuilder(4096);
+            sb.append("启动保护线程快照(启动风暴#每进程一次):\n");
+            int written = 0;
+            for (Map.Entry<Thread, StackTraceElement[]> e : Thread.getAllStackTraces().entrySet()) {
+                Thread th = e.getKey();
+                StackTraceElement[] st = e.getValue();
+                if (th == null || st == null || st.length == 0) {
+                    continue;
+                }
+                String name = th.getName();
+                boolean interesting = "main".equals(name)
+                        || name.contains("Sesame") || name.contains("sesame")
+                        || name.contains("MAIN_TASK") || name.contains("ModelTask")
+                        || name.contains("RPC") || name.contains("Rpc")
+                        || name.contains("pool");
+                if (!interesting) {
+                    continue;
+                }
+                sb.append('[').append(name).append("] ").append(th.getState()).append('\n');
+                for (StackTraceElement el : st) {
+                    sb.append("  at ").append(el).append('\n');
+                }
+                written++;
+                if (sb.length() > 30_000) {
+                    sb.append("...(快照超长截断)\n");
+                    break;
+                }
+            }
+            if (written == 0) {
+                sb.append("(无匹配的重点线程)\n");
+            }
+            Log.error(sb.toString());
+        } catch (Throwable t) {
+            Log.err(TAG, "启动保护线程快照失败:", t);
+        }
+    }
+
     static void setRuntimeFrameworkInfo(String name, boolean rootKnown, boolean root, String moduleApkPath) {
         runtimeFrameworkName = name;
         runtimeFrameworkRootKnown = rootKnown;
@@ -526,10 +588,15 @@ public class ApplicationHook {
                             try {
                                 Thread.sleep(1_500);
                                 for (String appId : AuthCodeBridge.pending()) {
-                                    String code = AuthCodeHelper.fetchDirect(appId);
-                                    if (code != null) {
-                                        AuthCodeBridge.put(appId, code);
-                                        Log.record("授权码桥✅[" + lpparam.processName + "][" + appId + "]");
+                                    try {
+                                        String code = AuthCodeHelper.fetchDirect(appId);
+                                        if (code != null) {
+                                            AuthCodeBridge.put(appId, code);
+                                            Log.record("授权码桥✅[" + lpparam.processName + "][" + appId + "]");
+                                        }
+                                    } finally {
+                                        // 每个请求只取一次：无论成败都消费掉，避免失败或缓存过期后每 1.5 秒重复取授权码
+                                        AuthCodeBridge.consume(appId);
                                     }
                                 }
                             } catch (InterruptedException e) {
@@ -720,10 +787,25 @@ public class ApplicationHook {
                         } catch (Throwable th) {
                             Log.err(TAG, "checkPendingProfile in onResume err:", th);
                         }
+                        // 隐藏支付宝底栏按钮（理财/视频/消息），移植自 Sesame-M
+                        try {
+                            if (param.thisObject instanceof Activity) {
+                                AlipayTabHook.syncTabs((Activity) param.thisObject);
+                            }
+                        } catch (Throwable th) {
+                            Log.err(TAG, "AlipayTabHook.syncTabs in onResume err:", th);
+                        }
                     }
                 });
             } catch (Throwable t) {
                 Log.err(TAG, "hook Activity.onResume err:", t);
+            }
+            // 支付宝底栏隐藏：独立挂载（不依赖 onResume 那条链是否启用）。
+            // 挂上后由 syncTabs 每次读 appConfig.json，未勾选时只做一次 stat 就返回。
+            try {
+                AlipayTabHook.install();
+            } catch (Throwable t) {
+                Log.err(TAG, "AlipayTabHook.install err:", t);
             }
             // 支付宝以小窗/分屏形态在前台时，被模块 App 拉起只是抢到窗口焦点，不会重新走 onResume，
             // 标记就没人消费，最后落到兜底广播——那条路要在后台任务里启动页面，系统必补一个中转页。
@@ -789,22 +871,18 @@ public class ApplicationHook {
                                 int checkInterval = 0;
                                 try {
                                     checkInterval = BaseModel.getCheckInterval().getValue();
+                                    if (PerformanceMode.isMinInterval()) {
+                                        // 主任务轮次固定保留 1 秒下限，不采用请求间隔的 0，避免空转占满 CPU。
+                                        checkInterval = (int) PerformanceMode.MIN_MAIN_INTERVAL_MS;
+                                    }
                                     if (!init) {
                                         return;
                                     }
-                                    // 自动切号：切号中/轮次等待中不再启动新一轮任务
+                                    // 自动切号正在执行（切号中）：不再启动新一轮任务
                                     if (AccountSwitchController.isPaused()) {
                                         Log.record("自动切号中，暂停任务执行");
                                         return;
                                     }
-                                    /*
-                                     * 轮次等待期间：常态保持账号已经切回来了，
-                                     * 要停着等「切号轮次间隔」再开始下一轮 ——
-                                     * 这里不能让它按执行间隔自己跑一轮，
-                                     * 否则「切回常态账号 → 又执行一次任务」。
-                                     * <p>这一轮不跑任务，但要排上下一跳，
-                                     * 否则任务链会断。
-                                     */
                                     /*
                                      * 跨账号执行进行中：当前账号的任务不该起跑。
                                      * <p>这时支付宝可能正停在别的账号上，
@@ -818,7 +896,27 @@ public class ApplicationHook {
                                                 + (checkInterval > 0 ? checkInterval : FALLBACK_INTERVAL));
                                         return;
                                     }
-                                    if (AccountSwitchController.isRoundWaiting()) {
+                                    /*
+                                     * 轮次等待期间：只停「切号」，不停「干活」。
+                                     * <p>常态保持账号切回来之后仍可能有没做完的任务
+                                     * （浇水/收能量/喂鸡等），原先这里直接跳过整轮，
+                                     * 于是保持账号要一直干等到「切号轮次间隔」结束，
+                                     * 也就是用户反馈的「常驻账号在等待期完全不干活」。
+                                     * <p>现在按普通轮次再跑一轮：不切号（tick 走 awaitingResume
+                                     * 分支，根本到不了切号判定）、不动 resumeAt、不打断轮次计时。
+                                     * 补跑由 AccountSwitchController 节流（间隔不小于常规检查周期），
+                                     * 定时切号到点仍由 tick 优先抢占。
+                                     * 没配常态保持账号、当前登录的不是保持账号、或还没到补跑点时，
+                                     * 仍走原来的「暂不执行任务」并排下一跳。
+                                     */
+                                    boolean roundWaitCatchUp = AccountSwitchController.isRoundWaiting()
+                                            && AccountSwitchController.tryRoundWaitCatchUp(
+                                                    checkInterval > 0 ? checkInterval : FALLBACK_INTERVAL);
+                                    if (roundWaitCatchUp) {
+                                        Log.record("轮次等待中·保持账号补跑（本次等待第 "
+                                                + AccountSwitchController.getRoundWaitCatchUpCount()
+                                                + " 次，只跑任务不切号）");
+                                    } else if (AccountSwitchController.isRoundWaiting()) {
                                         Log.record("轮次等待中，暂不执行任务");
                                         execDelayedHandler(checkInterval > 0 ? checkInterval : FALLBACK_INTERVAL);
                                         /*
@@ -844,7 +942,9 @@ public class ApplicationHook {
                                      * 任务会继续按「今日已达上限」跳过，看起来像功能失效。
                                      */
                                     updateDay();
-                                    if (lastExecTime + 2000 > System.currentTimeMillis()) {
+                                    long duplicateWindow = PerformanceMode.isMinInterval()
+                                            ? PerformanceMode.MIN_MAIN_INTERVAL_MS : 2000L;
+                                    if (lastExecTime + duplicateWindow > System.currentTimeMillis()) {
                                         Log.record("执行间隔较短，跳过执行");
                                         // 重复入口不能推迟已有的快速重试/定时排期；没有排期时才补一条常规下一跳
                                         if (!tickScheduled) {
@@ -862,6 +962,9 @@ public class ApplicationHook {
                                     if (bootStormDetected) {
                                         Log.record("启动保护：宿主 " + (BOOT_STORM_WINDOW_MS / 60_000)
                                                 + " 分钟内已启动 " + bootStormCount + " 次，本轮跳过自动执行（下一轮自动恢复）");
+                                        // 可观测性: 启动风暴往往源自上一代进程被 ANR/崩溃杀死,
+                                        // 落一次线程快照到错误日志, 下次排障可直接看到挂死/阻塞点
+                                        dumpThreadsOnBootStorm();
                                         bootStormDetected = false;
                                         // 只跳过任务，不冻结切号：否则驻留再久也等不到切号判定
                                         AccountSwitchController.onRoundSkippedByBootStorm();
@@ -935,11 +1038,20 @@ public class ApplicationHook {
                                             Log.record("执行已中断：结束本轮检查，不触发重登");
                                             return;
                                         }
+                                        if (isServerGuardSuspension(e)) {
+                                            // 风控暂停是计划内行为：不能触发重登，也不必刷整段堆栈
+                                            Log.record("服务端要求验证/限流，已按计划暂停，本轮不再重登");
+                                            return;
+                                        }
                                         Log.record("执行失败：检查异常");
                                         reLogin();
                                         Log.printStackTrace(TAG, e);
                                         return;
                                     } catch (Exception e) {
+                                        if (isServerGuardSuspension(e)) {
+                                            Log.record("服务端要求验证/限流，已按计划暂停，本轮不再重登");
+                                            return;
+                                        }
                                         Log.record("执行失败：检查异常");
                                         reLogin();
                                         Log.printStackTrace(TAG, e);
@@ -1418,12 +1530,17 @@ public class ApplicationHook {
                         }
                     }, 2000);
                 }
+                // 只有 load() 成功才挂到全局: 3.9.0 曾把未加载完成的桥先赋给 rpcBridge,
+                // load 抛异常后全局残留一个反射成员为 null 的桥实例,
+                // 后续请求对 null Method invoke 直接 NPE(排查报告 2.4(b) 的崩溃来源)
+                RpcBridge loadingBridge;
                 if (AppConfig.INSTANCE.getNewRpc()) {
-                    rpcBridge = new NewRpcBridge();
+                    loadingBridge = new NewRpcBridge();
                 } else {
-                    rpcBridge = new OldRpcBridge();
+                    loadingBridge = new OldRpcBridge();
                 }
-                rpcBridge.load();
+                loadingBridge.load();
+                rpcBridge = loadingBridge;
                 rpcVersion = rpcBridge.getVersion();
                 if (BaseModel.getStayAwake().getValue()) {
                     try {
@@ -1460,12 +1577,13 @@ public class ApplicationHook {
             scheduleMidnightCash();
             // 切号/重载会清空所有子任务，整点秒杀必须在这里补排，否则到点没有任何执行
             io.github.daqinshihuang.sesame.model.task.antMember.AntMemberExchange.rearmSecKill();
+            io.github.daqinshihuang.sesame.model.task.antForest.ForestVitalitySecKill.rearm();
             if (exec) {
                 AccountSwitchController.onRunResumed(resolveLoggedUid());
                 execHandler();
                 /*
-                 * 轮次等待中的兜底：这一轮不会跑任务，没人刷新通知正文，
-                 * 状态栏会停在 runInit 里写下的「启动中」。
+                 * 轮次等待中的兜底：这一跳可能不跑任务（没配保持账号或补跑被节流），
+                 * 没人刷新通知正文，状态栏会停在 runInit 里写下的「启动中」。
                  * MAIN_TASK 线程起跳后也会写一次（那里写得更准），
                  * 这里只是防止线程没抢到执行槽时正文一直停在「启动中」。
                  */
@@ -1797,23 +1915,40 @@ public class ApplicationHook {
         return hooked;
     }
 
-    /** 兜底: hook 静态 Mtop.build(MtopBuilder), 保证任何版本/任何发送路径都能捕获请求。 */
+    /**
+     * 兜底: hook Mtop 的 build/instance 方法, 保证任何版本/任何发送路径都能捕获请求与实例。
+     * <p>关键修复(3.9.0 在支付宝 12.12.68.8000 上「实例未捕获」的根因之一):
+     * 新版 mtopsdk 的 {@code Mtop.build(MtopBuilder)} 是<b>实例</b>方法而非静态方法,
+     * 旧实现只匹配静态 build → fallback overloads=0 → 永远抓不到实例。
+     * 现改为: 实例 build 直接捕获 thisObject(那就是宿主 Mtop 单例),
+     * 静态 instance(...) 工厂捕获返回值, 静态/实例 build 一并覆盖。
+     */
     private static void hookMtopBuild(ClassLoader cl) {
         try {
             Class<?> mtopClazz = XHelpers.findClassIfExists("mtopsdk.mtop.intf.Mtop", cl);
             if (mtopClazz == null) {
+                Log.i(TAG, "mtopsdk.mtop.intf.Mtop not ready, Mtop.build hook skipped");
                 return;
             }
             int hooked = 0;
             for (java.lang.reflect.Method m : mtopClazz.getDeclaredMethods()) {
-                if (!m.getName().equals("build") || !java.lang.reflect.Modifier.isStatic(m.getModifiers())) {
+                String n = m.getName();
+                boolean isBuild = n.equals("build") || n.startsWith("build");
+                boolean isFactory = n.equals("instance");
+                if (!isBuild && !isFactory) {
                     continue;
                 }
+                final boolean captureThisObject = isBuild
+                        && !java.lang.reflect.Modifier.isStatic(m.getModifiers());
                 try {
                     m.setAccessible(true);
                     XHelpers.hookMember(m, new XC_MethodHook() {
                         @Override
                         protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                            // 实例方法 build: thisObject 就是宿主 Mtop 实例, 直接捕获
+                            if (captureThisObject && param.thisObject != null) {
+                                MtopSender.captureMtopInstance(param.thisObject);
+                            }
                             // 仅对真正的 MtopBuilder 参数 dump, 避免 Mtop.build 内部半成品请求刷出空 REQ
                             if (param.args != null && param.args.length > 0 && param.args[0] != null
                                     && isMtopBuilderClassName(param.args[0].getClass().getName())) {
@@ -1823,13 +1958,21 @@ public class ApplicationHook {
                                 }
                             }
                         }
+
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                            // instance(...) 工厂: 返回值就是宿主 Mtop 单例; 非 Mtop 类型由内部校验过滤
+                            if (param.getResult() != null) {
+                                MtopSender.captureMtopInstance(param.getResult());
+                            }
+                        }
                     });
                     hooked++;
                 } catch (Throwable t) {
-                    Log.i(TAG, "hook Mtop.build err: " + t);
+                    Log.i(TAG, "hook Mtop." + n + " err: " + t);
                 }
             }
-            Log.i(TAG, "hook Mtop.build fallback overloads=" + hooked);
+            Log.i(TAG, "hook Mtop build/instance fallback overloads=" + hooked);
         } catch (Throwable t) {
             Log.err(TAG, "locate Mtop.build err:", t);
         }
@@ -2344,6 +2487,18 @@ public class ApplicationHook {
      *
      * @return OK=登录态正常；NETWORK_UNAVAILABLE=网络不通，别动登录态；NEEDS_LOGIN=网络已就绪仍失败
      */
+    /** 异常链里是否是 ServerGuard 的风控暂停（要求验证 / 限流），这类情况不应触发重登。 */
+    private static boolean isServerGuardSuspension(Throwable t) {
+        while (t != null) {
+            String msg = t.getMessage();
+            if (msg != null && (msg.contains("服务端要求验证") || msg.contains("服务端限流"))) {
+                return true;
+            }
+            t = t.getCause();
+        }
+        return false;
+    }
+
     private static AntMemberRpcCall.CheckResult probeLoginState(long checkStartTimestamp)
             throws InterruptedException, ExecutionException {
         AntMemberRpcCall.CheckResult result = runCheckOnce(checkStartTimestamp);
@@ -2453,7 +2608,8 @@ public class ApplicationHook {
 
     /**
      * 轮次等待期间刷新一次通知正文。
-     * <p>轮次等待中这一轮不跑任务，没人调用 trackTaskStart/trackTaskEnd，
+     * <p>轮次等待中这一跳可能不跑任务（没配保持账号或补跑被节流），
+     * 没人调用 trackTaskStart/trackTaskEnd，
      * updateLastExecText 也就不会被触发，通知正文会停在「启动中」。
      * 这里补写「等待执行 + 下次执行」，下次执行用轮次到期时刻（resumeAt）。
      * <p>不在轮次等待中时什么都不做：正常路径由模块任务收尾写「等待执行」。
@@ -2647,6 +2803,10 @@ public class ApplicationHook {
     }
 
     private static void execDelayedHandler(long delayMillis) {
+        if (PerformanceMode.isMinInterval()) {
+            // 所有主任务排期统一收口，覆盖初始化、普通轮次与失败后的下一次执行。
+            delayMillis = PerformanceMode.MIN_MAIN_INTERVAL_MS;
+        }
         // 调度时立即记录下次执行时间，所有任务完成时 updateLastExecText 会一并写入
         try {
             NotificationUtil.setNextExecTime(System.currentTimeMillis() + delayMillis);
@@ -2829,19 +2989,36 @@ public class ApplicationHook {
             + "\"resultCode\":\"RPC_NOT_READY\",\"resultDesc\":\"RPC尚未就绪，已跳过本次请求\","
             + "\"errorMessage\":\"RPC尚未就绪，已跳过本次请求\",\"retryable\":true}";
 
+    /** 桥抛异常时的降级响应: 不向任务线程抛 NPE, 业务侧按普通失败处理(本轮不重试)。 */
+    private static final String RPC_BRIDGE_ERROR_RESPONSE = "{\"success\":false,\"code\":\"RPC_BRIDGE_ERROR\","
+            + "\"resultCode\":\"RPC_BRIDGE_ERROR\",\"resultDesc\":\"RPC桥调用异常，已降级为失败响应\","
+            + "\"errorMessage\":\"RPC桥调用异常，已降级为失败响应\",\"retryable\":false}";
+
     private static String requestStringWithRecovery(String method, String data, String relation,
                                                     int tryCount, int retryInterval) {
         RpcBridge bridge = rpcBridge;
         if (bridge == null) {
             return RPC_NOT_READY_RESPONSE;
         }
-        String response = bridge.requestString(method, data, relation, tryCount, retryInterval);
+        String response;
+        try {
+            response = bridge.requestString(method, data, relation, tryCount, retryInterval);
+        } catch (Throwable t) {
+            // 桥内部任何异常(含历史 NPE)都降级为结构化失败响应, 绝不让异常穿透到任务线程
+            Log.err(TAG, "RPC请求异常#已降级为失败响应:" + method, t);
+            return RPC_BRIDGE_ERROR_RESPONSE;
+        }
         if (isNetworkUnavailableResponse(response) && recoverNetworkDuringRun(method)) {
             bridge = rpcBridge;
             if (bridge == null) {
                 return RPC_NOT_READY_RESPONSE;
             }
-            response = bridge.requestString(method, data, relation, tryCount, retryInterval);
+            try {
+                response = bridge.requestString(method, data, relation, tryCount, retryInterval);
+            } catch (Throwable t) {
+                Log.err(TAG, "RPC重试异常#已降级为失败响应:" + method, t);
+                return RPC_BRIDGE_ERROR_RESPONSE;
+            }
         }
         if (response == null || response.trim().isEmpty()) {
             return "{\"success\":false,\"code\":\"RPC_EMPTY_RESPONSE\",\"errorMessage\":\"RPC未返回数据\",\"retryable\":true}";
@@ -2854,7 +3031,16 @@ public class ApplicationHook {
         if (bridge == null) {
             return notReadyEntity(request);
         }
-        RpcEntity entity = bridge.requestObject(request, tryCount, retryInterval);
+        RpcEntity entity;
+        try {
+            entity = bridge.requestObject(request, tryCount, retryInterval);
+        } catch (TaskCancelledException t) {
+            // 任务作废属于正常控制流, 原样上抛交给调度层
+            throw t;
+        } catch (Throwable t) {
+            Log.err(TAG, "RPC请求异常#已降级为失败实体:" + request.getRequestMethod(), t);
+            return bridgeErrorEntity(request);
+        }
         if (entity != null && isNetworkUnavailableResponse(entity.getResponseString())
                 && recoverNetworkDuringRun(request.getRequestMethod())) {
             // 使用新实体重试，避免首次失败的 hasError/response 残留污染成功结果。
@@ -2862,8 +3048,15 @@ public class ApplicationHook {
             if (bridge == null) {
                 return notReadyEntity(request);
             }
-            return bridge.requestObject(request.getRequestMethod(), request.getRequestData(),
-                    request.getRequestRelation(), tryCount, retryInterval);
+            try {
+                return bridge.requestObject(request.getRequestMethod(), request.getRequestData(),
+                        request.getRequestRelation(), tryCount, retryInterval);
+            } catch (TaskCancelledException t) {
+                throw t;
+            } catch (Throwable t) {
+                Log.err(TAG, "RPC重试异常#已降级为失败实体:" + request.getRequestMethod(), t);
+                return bridgeErrorEntity(request);
+            }
         }
         return entity;
     }
@@ -2872,6 +3065,14 @@ public class ApplicationHook {
     private static RpcEntity notReadyEntity(RpcEntity request) {
         request.setResponseObject(io.github.daqinshihuang.sesame.util.ServerGuard.parseBody(RPC_NOT_READY_RESPONSE),
                 RPC_NOT_READY_RESPONSE);
+        request.setError();
+        return request;
+    }
+
+    /** 桥调用抛异常时返回的降级失败实体，语义与 notReadyEntity 一致。 */
+    private static RpcEntity bridgeErrorEntity(RpcEntity request) {
+        request.setResponseObject(io.github.daqinshihuang.sesame.util.ServerGuard.parseBody(RPC_BRIDGE_ERROR_RESPONSE),
+                RPC_BRIDGE_ERROR_RESPONSE);
         request.setError();
         return request;
     }

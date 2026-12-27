@@ -100,6 +100,36 @@ public class AntMemberRpcCall {
         return ApplicationHook.requestString("alipay.antmember.biz.rpc.membertask.h5.queryAllStatusTaskList", args);
     }
 
+    /** 官方新版赚积分/签到领积分任务列表：一次返回全量任务池（resultData.categoryTaskList）。 */
+    public static String signPageTaskListV2() {
+        String args = "[{\"pageNo\":1,\"pageSize\":8,\"source\":\"index\",\"sourceInfo\":\"index\","
+                + "\"sourcePassMap\":{\"innerSource\":\"\",\"source\":\"myTab\",\"unid\":\"\"},"
+                + "\"switchNormal\":true,\"taskTopConfigId\":\"\"}]";
+        return ApplicationHook.requestString("com.alipay.amic.memtask.h5.MemTaskListQueryFacade.signPageTaskList", args);
+    }
+
+    /** 官方新版会员任务列表：响应数据在 resultData.taskProcessVOList / taskHistoryVOList。 */
+    public static String queryAllStatusTaskListV2() {
+        String args = "[{\"source\":\"signInAd\"}]";
+        return ApplicationHook.requestString("com.alipay.amic.memtask.h5.MemTaskListQueryFacade.queryAllStatusTaskList", args);
+    }
+
+    /** 官方新版批量申请任务：一次提交本轮多个任务 configId，减少请求频次。 */
+    public static String batchApplyTask(String pageMark, JSONArray taskConfigIdList) {
+        JSONObject body = new JSONObject();
+        try {
+            JSONObject sourcePassMap = new JSONObject();
+            sourcePassMap.put("innerSource", "");
+            sourcePassMap.put("source", "myTab");
+            sourcePassMap.put("unid", "");
+            body.put("pageMark", pageMark == null || pageMark.isEmpty() ? "adFeeds" : pageMark);
+            body.put("sourcePassMap", sourcePassMap);
+            body.put("taskConfigIdList", taskConfigIdList == null ? new JSONArray() : taskConfigIdList);
+        } catch (Throwable ignored) {
+        }
+        return ApplicationHook.requestString("com.alipay.amic.memtask.h5.MemTaskManagerFacade.batchApplyTask", "[" + body + "]");
+    }
+
     /* 广告任务(adTask=true): 申请, extMap 为任务自带的 lightsAdExtMap; scene/sourcePassMap/spaceCode 等字段抓包确认必传 */
     public static String applyAdTask(String adBizId, String adId, int awardNum, JSONObject extMap) {
         JSONObject body = new JSONObject();
@@ -1232,5 +1262,81 @@ public class AntMemberRpcCall {
             Log.printStackTrace("AntMemberRpcCall", t);
             return "{}";
         }
+    }
+
+    /* ================= 支付宝会员 · 积分许愿（wishCamp） =================
+     * 抓包（2026-12-21 07:54）实测调用链：
+     *   1) WishCampFacade.batchDecide  → {"playId":"PLAY202611020552779540"}（拿当前许愿活动）
+     *   2) PlayConsultFacade.consult   operation=wishCampConsult    → remainWishCount / wishPointCost / mainOrderId
+     *   3) PlayTriggerFacade.trigger   operation=wishCampWishMake  → 许愿一次（costPoint=30）
+     * 每天 7 次（remainWishCount 7→0），每次扣 30 积分。
+     * ★ 注意：许愿是**部分账号**才有的活动（部分账号 batchDecide 返回空/无活动），
+     *   调用方必须按「没拿到 playId 就当没这活动」处理，不能当失败重试。
+     */
+
+    /** 许愿活动「当前活动」：返回 playId */
+    public static String wishCampBatchDecide() {
+        try {
+            JSONObject sp = new JSONObject();
+            sp.put("innerSource", "");
+            sp.put("source", "");
+            sp.put("unid", "");
+            JSONObject body = new JSONObject();
+            body.put("sourcePassMap", sp);
+            return ApplicationHook.requestString(
+                    "com.alipay.amic.biz.rpc.activity.h5.WishCampFacade.batchDecide",
+                    new JSONArray().put(body).toString());
+        } catch (Throwable e) {
+            return null;
+        }
+    }
+
+    /** 许愿活动 consult（查剩余次数/单次点数/主订单） */
+    public static String wishCampConsult(String playId) {
+        try {
+            JSONObject sp = new JSONObject();
+            sp.put("innerSource", "");
+            sp.put("source", "");
+            sp.put("unid", "");
+            JSONObject body = new JSONObject();
+            body.put("operation", "wishCampConsult");
+            body.put("outBizNo", wishOutBizNo());
+            body.put("playId", playId);
+            body.put("sourcePassMap", sp);
+            return ApplicationHook.requestString(
+                    "com.alipay.amic.biz.rpc.activity.h5.PlayConsultFacade.consult",
+                    new JSONArray().put(body).toString());
+        } catch (Throwable e) {
+            return null;
+        }
+    }
+
+    /** 许愿一次 */
+    public static String wishCampMake(String playId, String mainOrderId, int costPoint) {
+        try {
+            JSONObject params = new JSONObject();
+            params.put("costPoint", costPoint);
+            params.put("mainOrderId", mainOrderId);
+            JSONObject sp = new JSONObject();
+            sp.put("innerSource", "");
+            sp.put("source", "");
+            sp.put("unid", "");
+            JSONObject body = new JSONObject();
+            body.put("operation", "wishCampWishMake");
+            body.put("outBizNo", wishOutBizNo());
+            body.put("params", params);
+            body.put("playId", playId);
+            body.put("sourcePassMap", sp);
+            return ApplicationHook.requestString(
+                    "com.alipay.amic.biz.rpc.activity.h5.PlayTriggerFacade.trigger",
+                    new JSONArray().put(body).toString());
+        } catch (Throwable e) {
+            return null;
+        }
+    }
+
+    /** outBizNo 形如 "73786153-1797810904275-outBizNo"（随机整数 + 毫秒时间戳 + 后缀） */
+    private static String wishOutBizNo() {
+        return RandomUtil.nextInt(10000000, 99999999) + "-" + System.currentTimeMillis() + "-outBizNo";
     }
 }

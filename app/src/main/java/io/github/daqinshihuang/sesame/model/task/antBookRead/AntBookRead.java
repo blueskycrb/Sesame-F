@@ -69,8 +69,8 @@ public class AntBookRead extends ModelTask {
         long now = System.currentTimeMillis();
         long executeTime = RuntimeInfo.getInstance().getLong("antBookRead", 0);
         if (Boolean.TRUE.equals(bookRead.getValue()) && now - executeTime >= 21600000) {
+            boolean finished = false;
             try {
-                RuntimeInfo.getInstance().put("antBookRead", now);
                 queryTaskCenterPage();
                 if (!checkStopped("任务中心")) {
                     queryTask();
@@ -78,8 +78,16 @@ public class AntBookRead extends ModelTask {
                 if (!checkStopped("任务列表")) {
                     queryTreasureBox();
                 }
+                // 只有整条链路跑完才记时间戳：原先把 put 放在最前面，
+                // 一旦请求熔断或抛异常也要空等 6 小时才重试，表现为「读书听书一整天都不做任务」
+                finished = !BookReadRequestGate.isStopped();
             } catch (Throwable t) {
                 Log.err(TAG, "start.run err:", t);
+            }
+            if (finished) {
+                RuntimeInfo.getInstance().put("antBookRead", now);
+            } else {
+                Log.record(TAG + "本轮任务未跑完（熔断或异常），不记 6 小时节流，下轮重试");
             }
         }
         if (Boolean.TRUE.equals(readForest.getValue())) {

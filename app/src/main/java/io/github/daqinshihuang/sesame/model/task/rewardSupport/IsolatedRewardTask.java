@@ -81,11 +81,11 @@ public abstract class IsolatedRewardTask extends ModelTask {
                             if (RewardRunPolicy.sameAccount(currentUid, UserIdMap.getCurrentUid()) && check().booleanValue()) {
                                 Run run = new Run(currentUid, RuntimeInfo.getInstance());
                                 run.requireCurrent();
-                                run.state.put(nextKey(), Long.valueOf(System.currentTimeMillis() + (((long) this.intervalHours.getValue().intValue()) * 3600000)));
                                 execute(run);
+                                // 跑完才记间隔：原先先写再跑，一次异常也要空等整个间隔小时数
+                                run.state.put(nextKey(), Long.valueOf(System.currentTimeMillis() + (((long) this.intervalHours.getValue().intValue()) * 3600000)));
                                 reentrantLock.unlock();
-                                return;
-                            }
+                                return;                            }
                             reentrantLock.unlock();
                         } catch (Stopped unused) {
                             RUN_LOCK.unlock();

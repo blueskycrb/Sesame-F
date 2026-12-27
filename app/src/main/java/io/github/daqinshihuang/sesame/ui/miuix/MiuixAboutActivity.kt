@@ -37,6 +37,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import io.github.daqinshihuang.sesame.BuildConfig
 import io.github.daqinshihuang.sesame.R
 import io.github.daqinshihuang.sesame.data.Agreement
 import io.github.daqinshihuang.sesame.data.ViewAppInfo
@@ -50,7 +51,6 @@ import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.preference.ArrowPreference
 import top.yukonga.miuix.kmp.preference.RadioButtonPreference
-import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 /** 关于应用二级页:图标 + 项目名 + 版本 + 链接/维护者信息,与其它二级页统一风格(LogTopBar)。 */
@@ -68,11 +68,12 @@ class MiuixAboutActivity : MiuixBaseActivity() {
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 fun AboutScreen(activity: MiuixAboutActivity) {
-    var autoCheck by remember { mutableStateOf(AppUpdateManager.isAutoCheckEnabled(activity)) }
     var updateChannel by remember { mutableStateOf(AppUpdateManager.getUpdateChannel(activity)) }
     var showChannelDialog by remember { mutableStateOf(false) }
     // 应用内只读协议页：返回后触发同意时间重新读取
     var showAgreement by rememberSaveable { mutableStateOf(false) }
+    // 授权说明/免责说明/隐私政策/同类模块共用同一个只读说明页
+    var infoDoc by rememberSaveable { mutableStateOf(InfoDoc.NONE) }
     val acceptedAt = remember(showAgreement) { Agreement.acceptedAtText() }
     // 上次检查更新的落点：让用户能区分「已是最新」和「没查成（网络/限流）」
     val lastCheck = AppUpdateManager.lastCheck.value
@@ -89,6 +90,10 @@ fun AboutScreen(activity: MiuixAboutActivity) {
         )
         return
     }
+    if (infoDoc != InfoDoc.NONE) {
+        InfoDocScreen(doc = infoDoc, onBack = { infoDoc = InfoDoc.NONE })
+        return
+    }
     Scaffold(
         topBar = {
             LogTopBar(
@@ -96,7 +101,7 @@ fun AboutScreen(activity: MiuixAboutActivity) {
                 onBack = { activity.finish() }
             )
         },
-        containerColor = MiuixTheme.colorScheme.surface
+        containerColor = glassPageContainerColor()
     ) { padding ->
         Column(
             modifier = Modifier
@@ -122,17 +127,28 @@ fun AboutScreen(activity: MiuixAboutActivity) {
             }
             Spacer(Modifier.height(16.dp))
             Text(
-                text = ViewAppInfo.getAppTitle(),
+                // 用资源里的应用名：ViewAppInfo.getAppTitle() 自带版本号，会和下面的版本行重复
+                text = activity.getString(R.string.app_name),
                 fontSize = 24.sp,
                 fontWeight = FontWeight.Bold,
                 color = MiuixTheme.colorScheme.onBackground
             )
             Spacer(Modifier.height(4.dp))
-            Text(
-                text = "版本: ${ViewAppInfo.getAppVersion()}",
-                fontSize = 13.sp,
-                color = MiuixTheme.colorScheme.onSurfaceVariantSummary
-            )
+            // 两行左对齐成一列：外层 Column 是居中对齐，这里靠内层 Start 保证「版本：」「更新：」上下对齐
+            Column(horizontalAlignment = Alignment.Start) {
+                Text(
+                    // 版本号带构建号，便于用户反馈时定位到具体一次构建
+                    text = "版本：${ViewAppInfo.getAppVersion()}(${BuildConfig.VERSION_CODE})",
+                    fontSize = 13.sp,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = "更新：${buildTimeText()}",
+                    fontSize = 13.sp,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                )
+            }
             Spacer(Modifier.height(24.dp))
             CardColumn {
                 ArrowPreference(
@@ -151,23 +167,14 @@ fun AboutScreen(activity: MiuixAboutActivity) {
                     onClick = { joinQQGroup(activity) }
                 )
                 ArrowPreference(
-                    title = "在 GitHub 查看源码",
+                    title = "查看源码",
                     onClick = { openWebUrl(activity, "https://github.com/Daqinshihuang/Sesame-F") }
                 )
                 ArrowPreference(
                     title = "检查更新",
-                    summary = lastCheckText ?: "检查并安装 GitHub 最新版本",
+                    // 自动检查开关并在更新弹窗里（关于页不再单列一行），这里只提示入口
+                    summary = lastCheckText ?: "检查 GitHub 最新版本，可设置自动检查",
                     onClick = { AppUpdateManager.openDialog(activity, recheck = true) }
-                )
-                SwitchPreference(
-                    title = "自动检查更新",
-                    summary = "启动或回到前台时检查 GitHub Release（30 分钟内不重复）",
-                    checked = autoCheck,
-                    onCheckedChange = {
-                        autoCheck = it
-                        AppUpdateManager.setAutoCheckEnabled(activity, it)
-                        if (!it) hasUpdateState.value = false
-                    }
                 )
                 ArrowPreference(
                     title = "更新渠道",
@@ -176,6 +183,26 @@ fun AboutScreen(activity: MiuixAboutActivity) {
                         UpdateChannel.BETA -> "测试版（含 beta / pre 版本）"
                     },
                     onClick = { showChannelDialog = true }
+                )
+                ArrowPreference(
+                    title = InfoDoc.AUTHORIZATION.title,
+                    summary = "开源许可证、上游来源与再分发义务",
+                    onClick = { infoDoc = InfoDoc.AUTHORIZATION }
+                )
+                ArrowPreference(
+                    title = InfoDoc.DISCLAIMER.title,
+                    summary = "项目性质、使用风险与作者责任范围",
+                    onClick = { infoDoc = InfoDoc.DISCLAIMER }
+                )
+                ArrowPreference(
+                    title = InfoDoc.PRIVACY.title,
+                    summary = "本机保存哪些数据、网络请求走哪条路径",
+                    onClick = { infoDoc = InfoDoc.PRIVACY }
+                )
+                ArrowPreference(
+                    title = InfoDoc.SIBLINGS.title,
+                    summary = "芝麻粒-M / GR / XU / AG / Lovesky、VoltX-Next",
+                    onClick = { infoDoc = InfoDoc.SIBLINGS }
                 )
                 ArrowPreference(
                     title = "用户协议",
@@ -231,6 +258,16 @@ fun AboutScreen(activity: MiuixAboutActivity) {
             }
         }
     }
+}
+
+/**
+ * 构建时间转成「2026.12.27.16:00」：BUILD_TIME 由构建脚本注入为 yyyy-MM-dd HH:mm:ss，
+ * 取到分钟即可，秒对用户没有意义。
+ */
+private fun buildTimeText(): String {
+    val raw = BuildConfig.BUILD_TIME
+    if (raw.length < 16) return raw.ifBlank { "未知" }
+    return raw.substring(0, 16).replace('-', '.').replace(' ', '.')
 }
 
 private fun openWebUrl(activity: MiuixBaseActivity, url: String) {

@@ -556,6 +556,9 @@ public class Log {
     /** 本线程在「代际作废」期间被静音的错误日志条数 */
     private static final ThreadLocal<Integer> staleLogDropped = ThreadLocal.withInitial(() -> 0);
 
+    /** 非默认执行强度/线程的归因提示只在进程内写一次，避免每条错误都刷一遍。 */
+    private static volatile boolean stressHintLogged = false;
+
     /** 取出并清零本线程被静音的错误日志条数 */
     public static int takeDroppedStaleLogCount() {
         int dropped = staleLogDropped.get();
@@ -581,6 +584,14 @@ public class Log {
         if (RunGeneration.isStale()) {
             staleLogDropped.set(staleLogDropped.get() + 1);
             return;
+        }
+        // 进程内第一次出错时，若非默认口径就补一句归因：避免把强度/线程开太猛误判成程序缺陷
+        if (!stressHintLogged) {
+            stressHintLogged = true;
+            String hint = io.github.daqinshihuang.sesame.data.StressHint.blameHint();
+            if (!hint.isEmpty()) {
+                s = hint + "\n" + s;
+            }
         }
         boolean toError = io.github.daqinshihuang.sesame.data.AppConfig.INSTANCE.getEnableViewErrorLog();
         boolean toRuntime = runtimeFileLoggingEnabled

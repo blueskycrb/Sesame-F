@@ -420,14 +420,24 @@ public class ConfigV2 {
                             Log.record("以下键当前代码未识别，已原样保留不清理: " + userName + " " + keptKeys);
                         }
                     } else {
-                        Log.i(TAG, "格式化配置: " + userName);
-                        FileUtil.backupConfigV2WithRolling(userId);
-                        if (!WriteResultPolicy.isSaved(FileUtil.write2File(formatted, configV2File))) {
-                            Log.err(TAG, WriteResultPolicy.failedText("格式化配置"));
-                        }
                         List<String> removedKeys = JsonUtil.removedKeys(json, formatted);
-                        if (!removedKeys.isEmpty()) {
-                            Log.record("清理配置里的废弃键: " + userName + " " + removedKeys);
+                        if (!isModelRegistryReady()) {
+                            // 跨天/重载时模型可能还没 boot 完，此时 formatted 里几乎没有模块字段，
+                            // 照常回写会把整份配置当「废弃键」清空（00:00 配置被重置的根因）
+                            Log.record("模型尚未初始化，跳过格式化回写以免清空配置: " + userName);
+                        } else if (removedKeys.size() > MAX_FORMAT_REMOVED_KEYS) {
+                            // 正常升级只会淘汰个别字段；成批删除必然是异常，宁可不写盘
+                            Log.record("格式化将删除 " + removedKeys.size() + " 个配置键，超过安全阈值，已跳过回写: "
+                                    + userName + " " + removedKeys);
+                        } else {
+                            Log.i(TAG, "格式化配置: " + userName);
+                            FileUtil.backupConfigV2WithRolling(userId);
+                            if (!WriteResultPolicy.isSaved(FileUtil.write2File(formatted, configV2File))) {
+                                Log.err(TAG, WriteResultPolicy.failedText("格式化配置"));
+                            }
+                            if (!removedKeys.isEmpty()) {
+                                Log.record("清理配置里的废弃键: " + userName + " " + removedKeys);
+                            }
                         }
                     }
                 }
@@ -971,6 +981,29 @@ public class ConfigV2 {
         } catch (Throwable t) {
             Log.printStackTrace(TAG, t);
         }
+    }
+
+    /** 格式化回写允许淘汰的字段数上限：超过即视为异常，直接拒绝写盘。 */
+    private static final int MAX_FORMAT_REMOVED_KEYS = 8;
+
+    /**
+     * 模型是否已完成初始化（bootAllModel 注册出字段）。
+     * 未初始化时内存里的配置对象几乎是空壳，不能拿它回写磁盘。
+     */
+    private static boolean isModelRegistryReady() {
+        try {
+            Map<String, ModelConfig> map = Model.getModelConfigMap();
+            if (map == null || map.isEmpty()) {
+                return false;
+            }
+            for (ModelConfig config : map.values()) {
+                if (config != null && config.getFields() != null && !config.getFields().isEmpty()) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
     }
 
     /**
