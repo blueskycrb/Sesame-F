@@ -747,6 +747,17 @@ public abstract class ModelTask extends Model {
                     Log.err("ModelTask", "打开支付宝触发失败:" + task.getName(), t);
                 }
             }
+            // 庄园「投喂小鸡」轻量检查（不占 5 个活动的每日一次名额）：
+            // 今日庄园整轮已跑过时，每次满足触发间隔的打开支付宝都单独查一次庄园状态，
+            // 检测「有没有饲料」与「小鸡是否需要喂食」，两样都满足才投喂（一天可多次）。
+            // 若本轮庄园整轮会跑（今日标记未写），由庄园任务内部投喂，这里不重复检查。
+            if (io.github.daqinshihuang.sesame.hook.AppOpenTrigger.isDailyDone(ModelGroup.FARM)) {
+                try {
+                    io.github.daqinshihuang.sesame.model.task.antFarm.FarmFeedCheck.checkAndFeed("打开支付宝");
+                } catch (Throwable t) {
+                    Log.err("ModelTask", "打开支付宝触发庄园喂鸡检查失败", t);
+                }
+            }
         } finally {
             roundDispatching.decrementAndGet();
             // 全部任务被跳过 / 同步任务已跑完时本轮即结束；异步任务还在跑则等最后一个任务收尾再清标记
