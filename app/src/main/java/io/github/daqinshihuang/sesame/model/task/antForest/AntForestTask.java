@@ -814,6 +814,8 @@ final class AntForestTask {
             }
         }
         Log.forest("森林任务⏳[" + taskType + "]#行为已发但列表未确认，下次运行重试");
+        // 行为已发但本轮未确认完成：声明未完成，保留当日补跑机会
+        Log.markUnresolved();
         return false;
     }
 

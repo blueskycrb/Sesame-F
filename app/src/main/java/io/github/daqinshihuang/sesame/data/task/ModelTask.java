@@ -269,12 +269,21 @@ public abstract class ModelTask extends Model {
                 }
                 RpcStats.end(rpcSession);
                 Log.endModule(prevModule);
-                // 打开支付宝触发的每日活动：只有本轮正常跑完且未被代际作废才写「今日已执行」。
+                // 打开支付宝触发的活动：只有本轮正常跑完且未被代际作废才写「今日已执行」。
                 // 进程被杀（划掉后台）不会进入收尾逻辑，取消（代际递增）或抛异常也不写标记，
                 // 标记保持未写，下次（过了触发间隔）打开支付宝会重新执行这些活动。
+                // 若本轮仍有未完成/未领取项（如奖励被限流/接口冷却挡住），当天保留有限次补跑机会：
+                // 不写每日标记，下一次触发时该活动会再跑一遍把漏领的补上（上限见 allowUnresolvedRetry）。
                 if (completedNormally && run.markDailyOnDone && task.generation == myGen) {
                     try {
-                        io.github.daqinshihuang.sesame.hook.AppOpenTrigger.markDailyDone(group);
+                        boolean retryLater = unresolved
+                                && io.github.daqinshihuang.sesame.hook.AppOpenTrigger.allowUnresolvedRetry(group);
+                        if (retryLater) {
+                            Log.record("打开支付宝：" + task.getName()
+                                    + "仍有未完成/未领取项，今日保留补跑（下次触发间隔到后再试）");
+                        } else {
+                            io.github.daqinshihuang.sesame.hook.AppOpenTrigger.markDailyDone(group);
+                        }
                     } catch (Throwable t) {
                         Log.printStackTrace(t);
                     }
@@ -721,13 +730,12 @@ public abstract class ModelTask extends Model {
                 ModelTask task = (ModelTask) model;
                 ModelGroup group = task.getGroup();
 
-                // 森林每次都跑；其余四个每天只跑一次
-                boolean dailyOnce = !io.github.daqinshihuang.sesame.hook.AppOpenTrigger.isForest(group);
-                if (dailyOnce) {
-                    if (io.github.daqinshihuang.sesame.hook.AppOpenTrigger.isDailyDone(group)) {
-                        Log.record("打开支付宝：" + task.getName() + "今日已执行，跳过");
-                        continue;
-                    }
+                // 5 个活动统一每日只跑一次（森林也在内）：完成后写每日标记，
+                // 避免满足触发间隔后每次打开支付宝都把森林重复跑一遍
+                boolean dailyOnce = true;
+                if (io.github.daqinshihuang.sesame.hook.AppOpenTrigger.isDailyDone(group)) {
+                    Log.record("打开支付宝：" + task.getName() + "今日已执行，跳过");
+                    continue;
                 }
                 try {
                     // 每日活动的「今日已执行」标记不在起跑时写，而是传给任务线程：

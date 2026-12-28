@@ -46,7 +46,14 @@ public final class AppOpenTrigger {
     /** 当前配置的最小触发间隔（毫秒），范围 1~72 小时，非法值回落默认 4 小时。 */
     public static long intervalMs() {
         try {
-            Integer hours = io.github.daqinshihuang.sesame.data.AppConfig.INSTANCE.getAppOpenIntervalHours();
+            io.github.daqinshihuang.sesame.data.AppConfig cfg =
+                    io.github.daqinshihuang.sesame.data.AppConfig.INSTANCE;
+            // 冷启动时触发可能早于本进程的配置加载（多进程宿主）：此时 INSTANCE 还是默认值 4 小时，
+            // 会把用户设置的 1 小时误判成 4 小时而跳过整轮。这里先确保配置已加载再读取。
+            if (!cfg.isInit()) {
+                io.github.daqinshihuang.sesame.data.AppConfig.load();
+            }
+            Integer hours = cfg.getAppOpenIntervalHours();
             if (hours == null || hours < 1 || hours > 72) {
                 return DEFAULT_INTERVAL_MS;
             }
@@ -452,8 +459,36 @@ public final class AppOpenTrigger {
         Status.flagToday(DAILY_FLAG_PREFIX + group.getCode());
     }
 
-    /** 森林每次都跑，不受每日标记约束。 */
+    /** 森林与其余活动一致：每日一次（完成后同样写每日标记，避免每次满足间隔就重复跑）。 */
     public static boolean isForest(ModelGroup group) {
         return group == ModelGroup.FOREST;
+    }
+
+    /** 每日一次标记前缀：5 个活动统一使用，完成正常的一轮后写入。 */
+    private static final String RETRY_FLAG_PREFIX = "appopen::unresolvedRetry::";
+    /** 本轮仍有未完成/未领取项时，当天最多再保留补跑的次数（避免无限重复整轮）。 */
+    private static final int MAX_UNRESOLVED_RETRY_PER_DAY = 2;
+
+    /**
+     * 模块正常跑完但仍有未完成/未领取项（待办任务、奖励被限流未领、接口冷却被拦等）时，
+     * 是否保留今日补跑机会（不写每日标记，等下一次触发间隔到了再跑一遍）。
+     * <p>每个活动每天最多补跑 {@link #MAX_UNRESOLVED_RETRY_PER_DAY} 次，超过后仍写每日标记，
+     * 避免某类永远无法完成的任务把整个活动拖成每轮都跑。
+     */
+    public static boolean allowUnresolvedRetry(ModelGroup group) {
+        if (group == null) {
+            return false;
+        }
+        try {
+            String key = RETRY_FLAG_PREFIX + group.getCode();
+            int used = Status.getIntFlagToday(key);
+            if (used >= MAX_UNRESOLVED_RETRY_PER_DAY) {
+                return false;
+            }
+            Status.setIntFlagToday(key, used + 1);
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
     }
 }

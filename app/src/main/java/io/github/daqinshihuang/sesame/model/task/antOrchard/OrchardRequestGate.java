@@ -207,7 +207,10 @@ public final class OrchardRequestGate {
                 || all.contains("次数上限") || all.contains("次数已用完") || all.contains("次数不足")
                 || all.contains("每日上限") || all.contains("领取上限") || all.contains("超过上限")
                 || all.contains("库存不足") || all.contains("未中奖") || all.contains("今日次数")
-                || all.contains("H54") || all.contains("602")) {
+                || all.contains("H54") || all.contains("602")
+                // 「不在合种队伍」是账号业务状态而非接口故障：亲密度查询按多场景重试时会连续返回它，
+                // 归到 UNKNOWN 会累计连续失败把整轮熔断（后续施肥等步骤被连带提前结束）
+                || all.contains("NOTINTEAMPLANTERROR") || all.contains("非合种")) {
             return MemberResultPolicy.Outcome.ALREADY_DONE;
         }
         if (all.contains("TIMEOUT") || all.contains("NETWORK") || all.contains("SYSTEM_ERROR")

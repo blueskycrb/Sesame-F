@@ -586,11 +586,21 @@ public class TaskAttemptPolicy {
         ProbeResult pr = null;
         // 状态确认仍需有限次结束；火力全开只加强轮询，不让未完成任务形成零等待死循环。
         int rounds = PerformanceMode.retryAttempts(PROBE_ROUNDS);
+        int unknownStreak = 0;
         for (int round = 1; round <= rounds; round++) {
             TimeUtil.sleep(PROBE_INTERVAL_MS);
             pr = probe.probe(key);
             if (isDone(pr)) {
                 return pr;
+            }
+            // 探针本身拿不到结果（请求被闸门拦下 / 持续无响应）时，再等下去也只是重复空撞：
+            // 连续 3 次 UNKNOWN 即收手，把 30 秒空等缩短到 9 秒，结果仍按未确认处理。
+            if (pr == ProbeResult.UNKNOWN) {
+                if (++unknownStreak >= 3) {
+                    return pr;
+                }
+            } else {
+                unknownStreak = 0;
             }
         }
         return pr;

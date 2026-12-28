@@ -608,12 +608,8 @@ public class AntFarm extends ModelTask {
                 donation();
             }
 
-            // 1.6.2：先领后做 + 做完补领；槽满只停领奖不停做任务，限流按次容错（详见 processFeedTaskLists）
-            if (checkStopped("饲料任务")) {
-                return;
-            }
-            processFeedTaskLists();
-
+            // 先投喂腾出饲料仓容量：饲料仓有上限（如 1800g），只有投喂消耗库存后才装得下任务奖励；
+            // 以前先领后喂，满仓时当轮本可投喂腾出空间却整轮领不到（只留下「仓已满暂无法领取」）
             // 小鸡不在家也照常填槽：召回已在前面做过，小鸡回来自己吃，饲料不浪费
             if (checkStopped("投喂小鸡")) {
                 return;
@@ -637,6 +633,12 @@ public class AntFarm extends ModelTask {
                     FarmRequestGate.pause(1000);
                 }
             }
+
+            // 1.6.2：先领后做 + 做完补领；槽满只停领奖不停做任务，限流按次容错（详见 processFeedTaskLists）
+            if (checkStopped("饲料任务")) {
+                return;
+            }
+            processFeedTaskLists();
 
             if (checkStopped("补领任务奖励")) {
                 return;

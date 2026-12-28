@@ -260,6 +260,8 @@ public abstract class BaseAntMember extends ModelTask {
     protected void runMemberTaskList(Set<String> blacklist) {
         ListResult res = fetchTaskList(false);
         if (res.risk) {
+            // 列表被平台限流(1009)只是本轮暂停，冷却到期后应补跑；声明未完成以保留补跑机会
+            Log.markUnresolved();
             logOnceResult("memberv2::risk", LABEL + "⏭️任务列表被平台限流，本轮暂停");
             return;
         }
@@ -268,6 +270,8 @@ public abstract class BaseAntMember extends ModelTask {
             return;
         }
         if (!res.ok) {
+            // 冷却中 / 请求失败 / 预算受限等本轮没拿到列表：留待下次补跑（当日补跑次数有上限）
+            Log.markUnresolved();
             return;
         }
         try {

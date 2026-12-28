@@ -250,6 +250,12 @@ public class AntOcean extends ModelTask {
 
         } catch (Throwable t) {
             Log.err(TAG, "AntOcean.start.run err:", t);
+        } finally {
+            // 本轮被闸门/熔断提前结束（请求额度、连续失败、风控等）时，后续步骤没跑完：
+            // 声明为未完成，让上层保留补跑机会（见 AppOpenTrigger.allowUnresolvedRetry）
+            if (OceanRequestGate.isStopped()) {
+                Log.markUnresolved();
+            }
         }
     }
 
@@ -1159,6 +1165,8 @@ if (OceanRequestGate.isStopped()) {
         try {
             JSONObject jo = parse(AntOceanRpcCall.queryTaskList());
             if (!MessageUtil.checkResultCode(TAG, jo)) {
+                // 列表没拿到（请求被闸门拦下 / 网络失败）：本轮无法确认与领取，留待下次补跑
+                Log.markUnresolved();
                 return;
             }
             JSONArray ja = jo.optJSONArray("antOceanTaskVOList");
@@ -1167,6 +1175,7 @@ if (OceanRequestGate.isStopped()) {
             }
             for (int i = 0; i < ja.length(); i++) {
                 if (OceanRequestGate.isStopped()) {
+                    Log.markUnresolved();
                     return;
                 }
 try {
@@ -1206,10 +1215,15 @@ try {
                                                 + (gs.gained > 0 ? "奖励#获得[" + gs.gained + "块拼图]" : ""));
                                     } else {
                                         OceanRequestGate.pause(500);
-                                        receiveTaskAward(sceneCode, taskType, taskTitle);
+                                        if (!receiveTaskAward(sceneCode, taskType, taskTitle)) {
+                                            // 已完成但领奖没成功：留待下次补跑补领
+                                            Log.markUnresolved();
+                                        }
                                     }
                                 } else {
                                     Log.i("海洋任务本轮游戏未确认完成[" + taskTitle + "]");
+                                    // 游戏上报结果未确认：交下次补跑复核
+                                    Log.markUnresolved();
                                 }
                                 continue;
                             }
@@ -1221,6 +1235,11 @@ try {
                         TaskAttemptPolicy.ProbeResult probe = probeOceanStatus(sceneCode, taskType);
                         claimable = probe == TaskAttemptPolicy.ProbeResult.FINISHED;
                         if (!claimable) {
+                            // 探针没拿到结果（请求失败/闸门拦截）：下次补跑再确认并领取；
+                            // TODO/RECEIVED/GONE 属明确状态，不在此列
+                            if (probe == TaskAttemptPolicy.ProbeResult.UNKNOWN) {
+                                Log.markUnresolved();
+                            }
                             continue;
                         }
                     }
@@ -1234,6 +1253,9 @@ try {
                     OceanRequestGate.pause(500);
                     if (receiveTaskAward(sceneCode, taskType, taskTitle)) {
                         Status.flagToday(flagKey);
+                    } else {
+                        // 已确认完成但领奖失败（限流/冷却/无响应）：留待下次补跑补领
+                        Log.markUnresolved();
                     }
                 } catch (Throwable itemErr) {
                     // 单条坏任务不拖停整列
@@ -1353,6 +1375,11 @@ try {
                 }
                 progressed = progressed || outcome == Outcome.DONE || outcome == Outcome.TRIGGERED;
                 if (outcome != Outcome.DONE && outcome != Outcome.TRIGGERED) {
+                    // 临时故障 / 行为已发但列表未确认（handle 把未确认的 DONE 归为 RETRY）：
+                    // 声明未完成，让上层保留补跑机会，下次触发间隔到后再确认并领奖
+                    if (outcome == Outcome.RETRY) {
+                        Log.markUnresolved();
+                    }
                     break; // 做不了就收手，不再空转剩余次数
                 }
                 OceanRequestGate.pause(1000);

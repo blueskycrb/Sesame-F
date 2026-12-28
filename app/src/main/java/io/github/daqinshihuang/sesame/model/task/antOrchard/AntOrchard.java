@@ -535,6 +535,10 @@ public class AntOrchard extends ModelTask {
         } catch (Throwable t) {
             Log.err(TAG, "start.run err:", t);
         } finally {
+            // 本轮被闸门/熔断提前结束（后续步骤没跑完）时声明未完成，让上层保留补跑机会
+            if (OrchardRequestGate.isStopped()) {
+                Log.markUnresolved();
+            }
             // 农场模块结束：输出该账号本轮肥料汇总（庄园/新村等来源一并计入）
             FarmFertilizerStats.logAccountSummary();
         }

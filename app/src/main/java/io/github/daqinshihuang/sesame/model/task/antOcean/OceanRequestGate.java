@@ -83,10 +83,17 @@ public final class OceanRequestGate {
      * 拼图分类放宽（翻页列表与同一鱼多条拼图替换）；摸鱼分类大幅放宽（摸鱼循环最多 200 次同 key）。
      */
     static int maxAttemptsFor(String category) {
-        if (MemberActionBudget.CAT_OCEAN_TASK.equals(category)
-                || MemberActionBudget.CAT_OCEAN_REPLICA.equals(category)
-                || MemberActionBudget.CAT_OCEAN_ANTFISH_TASK.equals(category)) {
-            return 24;
+        if (MemberActionBudget.CAT_OCEAN_TASK.equals(category)) {
+            // 海洋任务列表探针每次完成/领奖后都会重拉列表核对；单轮 17+ 个任务各核对一次就会超过原先的 24 次，
+            // 结果最后一个任务完成上报成功后被同 key 上限挡掉探针，领奖直接漏掉。
+            // 放宽到每日预算同量级，真正兜底交给每日预算（ocean.task=160）与节流。
+            return 240;
+        }
+        if (MemberActionBudget.CAT_OCEAN_REPLICA.equals(category)) {
+            return 120;
+        }
+        if (MemberActionBudget.CAT_OCEAN_ANTFISH_TASK.equals(category)) {
+            return 120;
         }
         if (MemberActionBudget.CAT_OCEAN_FRIEND.equals(category)) {
             return 30;
