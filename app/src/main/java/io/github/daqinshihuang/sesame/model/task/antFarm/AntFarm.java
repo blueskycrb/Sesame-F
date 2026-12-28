@@ -2687,6 +2687,8 @@ public class AntFarm extends ModelTask {
             if (Objects.equals(awardType, "ALLPURPOSE")) {
                 if (foodStock >= foodStockLimit || awardCount + foodStock > foodStockLimit) {
                     unReceiveTaskAward++;
+                    // 仓满领不下：属于「待领取」，声明未完成以保留当日补跑（投喂腾仓后再领）
+                    Log.markUnresolved();
                     return false;
                 }
             }
@@ -2694,6 +2696,8 @@ public class AntFarm extends ModelTask {
             // 本地冷却回放没有打到服务端：不占真实 102 熔断次数，也不复核或拉黑任务。
             if (ServerGuard.isReplay(jo) && MessageUtil.isServerBusy(jo)) {
                 Log.i(TAG, "领奖接口冷却回放，忽略熔断计数[taskId=" + taskId + "]");
+                // 冷却挡住导致本轮没领到：声明未完成，冷却到期后当日补跑补领
+                Log.markUnresolved();
                 return false;
             }
             if (!MessageUtil.checkMemo(TAG, jo)) {
@@ -2727,6 +2731,8 @@ public class AntFarm extends ModelTask {
                         Log.record("领奖已连续限流" + farmTaskBusyCount + "次，本轮先不再领，待做任务照常跑");
                     }
                     TodayLedger.failure("饲料领取[" + task.optString("title", "") + "]：接口限流102");
+                    // 限流导致没领到：声明未完成，保留当日补跑补领
+                    Log.markUnresolved();
                     return false;
                 }
                 // 槽已满(331)：与具体任务无关，继续领只会逐个被拒
@@ -2737,6 +2743,8 @@ public class AntFarm extends ModelTask {
                 TodayLedger.failure("饲料领取[" + task.optString("title", "") + "]："
                         + jo.optString("memo", jo.optString("resultDesc",
                         jo.optString("resultCode", "未返回原因"))));
+                // 领奖失败（槽满/被拒/无响应）：声明未完成，保留当日补跑补领
+                Log.markUnresolved();
                 return false;
             }
             if (awardType.equals("ALLPURPOSE")) {
@@ -4129,9 +4137,9 @@ public class AntFarm extends ModelTask {
         } finally {
             // 抽抽乐统计不再单独打：模块收尾统一由 ModelTask 打一条汇总（"庄园✅本轮完成"），
             // 这张统计表与之信息重叠；需要细节时可查配置页任务列表或在 doFarmDrawTask 临时留痕
-            if (drawStatTodo > 0 || (drawStatSkipped - drawStatBlack) > 0) {
-                Log.markUnresolved();
-            }
+            // 注意：这里不再把「待复核/跳过」的抽抽乐任务计为「未完成」——那是常驻状态（游戏任务要等平台
+            // 复核），每天都会出现，标成未完成会让庄园每天都多补跑一轮整轮。真正影响领取的
+            // 「仓满 / 102 限流 / 冷却回放 / 领奖失败」已在 receiveFarmTaskAward 里逐条声明未完成。
         }
     }
 

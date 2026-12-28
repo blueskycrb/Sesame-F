@@ -466,8 +466,8 @@ public final class AppOpenTrigger {
 
     /** 每日一次标记前缀：5 个活动统一使用，完成正常的一轮后写入。 */
     private static final String RETRY_FLAG_PREFIX = "appopen::unresolvedRetry::";
-    /** 本轮仍有未完成/未领取项时，当天最多再保留补跑的次数（避免无限重复整轮）。 */
-    private static final int MAX_UNRESOLVED_RETRY_PER_DAY = 2;
+    /** 本轮仍有未完成/未领取项时，当天最多再保留补跑的次数（避免反复整轮重跑增加账号风险）。 */
+    private static final int MAX_UNRESOLVED_RETRY_PER_DAY = 1;
 
     /**
      * 模块正常跑完但仍有未完成/未领取项（待办任务、奖励被限流未领、接口冷却被拦等）时，
