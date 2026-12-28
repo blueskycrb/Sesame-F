@@ -5,6 +5,7 @@ import android.content.Context;
 import android.content.res.Configuration;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -39,6 +40,18 @@ public final class HostStabilityRecorder implements ComponentCallbacks2 {
     private static final AtomicBoolean installed = new AtomicBoolean();
     private static volatile long lastAnrReportMs = 0L;
     private static volatile HostStabilityRecorder singleton;
+
+    /** 同类事件折叠窗口：宿主正常控制流可能短时间内重复抛出上万次同类异常，
+     *  逐条落盘会在几十秒内写满单文件上限，把真正的崩溃记录挤掉 */
+    private static final long EVENT_FOLD_WINDOW_MS = 10_000L;
+    /** 折叠次数达到这个量级才回写一行汇总，少量重复直接静默 */
+    private static final int EVENT_FOLD_REPORT_MIN = 20;
+    private static final Object EVENT_LOCK = new Object();
+    private static String foldKey;
+    private static String foldKind;
+    private static String foldDetail;
+    private static int foldCount;
+    private static long foldLastAt;
 
     private HostStabilityRecorder() {
     }
@@ -97,11 +110,43 @@ public final class HostStabilityRecorder implements ComponentCallbacks2 {
     /** 写统一事件时间线；纯落盘、无 Log 依赖。 */
     public static void recordEvent(String kind, String detail) {
         try {
+            String rawKind = kind == null ? "EVENT" : kind;
+            String rawDetail = detail == null ? "" : detail.replaceAll("[\\r\\n]", " ");
+            String key = rawKind + "|" + rawDetail;
+            long now = SystemClock.elapsedRealtime();
+            synchronized (EVENT_LOCK) {
+                if (key.equals(foldKey) && now - foldLastAt <= EVENT_FOLD_WINDOW_MS) {
+                    foldCount++;
+                    foldLastAt = now;
+                    return;
+                }
+                flushFolded();
+                foldKey = key;
+                foldKind = rawKind;
+                foldDetail = rawDetail;
+                foldCount = 0;
+                foldLastAt = now;
+            }
+            writeEvent(rawKind, rawDetail, "");
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 折叠段结束时补一行汇总，说明中间省略了多少条（调用方需持有 {@link #EVENT_LOCK}） */
+    private static void flushFolded() {
+        if (foldKey == null || foldCount < EVENT_FOLD_REPORT_MIN) {
+            return;
+        }
+        writeEvent(foldKind, foldDetail, "（同类事件 " + foldCount + " 次已折叠）");
+    }
+
+    private static void writeEvent(String kind, String detail, String note) {
+        try {
             String time = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(new Date());
             String safeKind = kind == null ? "EVENT" : kind.replaceAll("[^A-Z0-9_]", "");
             String safeDetail = CrashFingerprint.sanitize(detail == null ? "" : detail.replaceAll("[\\r\\n]", " "));
             String line = time + " [" + safeKind + "] pid=" + android.os.Process.myPid()
-                    + " " + safeDetail + "\n";
+                    + " " + safeDetail + note + "\n";
             DayFileAppender.append("stability", line);
         } catch (Throwable ignored) {
         }

@@ -75,9 +75,13 @@ public class LibXposedHookBackend implements HookBackend {
                         // 与原 Xposed 一致：原方法抛异常也执行 after，并允许 after 用 setResult 补救。
                         param.exception = t;
                         param.hasResult = true;
-                        // 这是宿主原方法自身抛的异常，不計入「模块回调异常」计数，仅写事件时间线留证
-                        io.github.daqinshihuang.sesame.util.HostStabilityRecorder.recordEvent(
-                                "HOST_THROW", tag + "#proceed " + t.getClass().getSimpleName());
+                        // 这是宿主原方法自身抛的异常，不計入「模块回调异常」计数，仅写事件时间线留证。
+                        // 类加载探测失败（ClassLoader 找不到类）是宿主的正常控制流，不是稳定性信号：
+                        // 逐条记录会在几十秒内写满日志单文件上限，把真正的崩溃记录挤掉
+                        if (!isBenignLoadProbe(tag, t)) {
+                            io.github.daqinshihuang.sesame.util.HostStabilityRecorder.recordEvent(
+                                    "HOST_THROW", tag + "#proceed " + t.getClass().getSimpleName());
+                        }
                     }
                     try {
                         callback.callAfter(param);
@@ -90,5 +94,11 @@ public class LibXposedHookBackend implements HookBackend {
                     return param.result;
                 });
         return handle::unhook;
+    }
+
+    /** 类加载探测失败属正常控制流：宿主大量用 try/catch ClassNotFoundException 判断可选类是否存在 */
+    private static boolean isBenignLoadProbe(String tag, Throwable t) {
+        return (t instanceof ClassNotFoundException || t instanceof NoClassDefFoundError)
+                && tag != null && tag.startsWith("ClassLoader.");
     }
 }

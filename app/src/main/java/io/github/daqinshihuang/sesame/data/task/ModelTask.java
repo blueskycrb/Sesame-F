@@ -317,7 +317,7 @@ public abstract class ModelTask extends Model {
             return "执行结束-" + name + "，跳过#本轮无操作";
         }
         return "执行结束-" + name + "，耗时" + formatCost(netMs)
-                + (waitedMs >= 1000L ? "#含等待" + formatCost(waitedMs) : "");
+                + (waitedMs >= 1000L ? "#其中等待" + formatCost(waitedMs) + "未计入" : "");
     }
 
     /**

@@ -19,6 +19,39 @@ description: Syncs fixes and optimizations from Sesame-F upstream forks into thi
    `remote-voltx` 是独立 root fork（包名 `voltx.next`），永不整仓合并。
 4. **构建成功才推进 `sync-state.json`**，并与源码一起提交；失败时源码保留、基线不动。
 
+### 新功能固定顺序：先闸门守卫，后四档开关
+
+作者明确授权合入新功能时，先把每个新增 RPC / 裸 HTTP / 登录、上线、回流与动作上报出口接入对应中央闸门、轮内守卫、结果分级、节拍和按账号业务日预算；再逐项确认 `PerformanceMode` 四档对这些底层机制生效，默认档不放宽。最后构建与相关单测通过后推进基线。不得先放宽执行强度再补门控。
+
+## 0.5 合并后必做：本地守门扫描（不依赖记忆）
+
+本机有一套不上库的守门工具：`tools/local-guard` 是软链，指向 `/workspace/.local-guard`，
+已在 `.git/info/exclude` 里隐藏，`git status` 与 `git add -A` 都看不到，也不会被推送。
+
+**任何一次把外部代码落进工作区之后**（`sync-upstream.sh` 落盘、手动 cherry-pick、合入别人的 PR），
+先回答“这次到底引入了什么”：
+
+```bash
+python3 tools/local-guard/guard_scan.py --base <落盘前的提交或基线 sha>
+```
+
+判读口径：
+
+- 高危项（不可见字符、同形字、`Runtime.exec` / `ProcessBuilder`、动态加载、构建脚本远程
+  `apply from`、未知仓库、动态版本与 `SNAPSHOT`、新增二进制）必须逐条回看到源码与构建脚本；
+  解释不清就整段回退，不允许“先合了再构建看看”。
+- 留意项（外网地址、Base64 解码、`setAccessible`、网络通道、反射密集）按改动语义确认，
+  通常可接受，但要能说出用途。
+- 工具本身报错或缺失时先修工具，不要绕过。
+
+工具被 `git clean` 清掉、或换到新 clone 时恢复：
+
+```bash
+bash /workspace/.local-guard/install.sh
+```
+
+恢复脚本会重建软链、补写 exclude、重装 pre-commit / pre-push 钩子。
+
 ## 1. Remote 对应
 
 | Remote | 上游 |
@@ -97,4 +130,6 @@ GRADLE_USER_HOME=/workspace/.gradle-home \
 
 上游带来的内容只写进 `changelog/vX.Y.Z.md` 的 `### 合并` 段，
 每条一个上游、带仓库链接；不得重复写进「新增/优化/修复」。
-本次同步没有净新增内容时，整段省略。
+每个上游条目末尾必须像致谢 PR 作者一样致谢上游作者，例如
+`- 合并 [aw1y2z/Sesame-M](https://github.com/aw1y2z/Sesame-M)：…（感谢 @aw1y2z）`；
+只写仓库不署名视为不合规。本次同步没有净新增内容时，整段省略。

@@ -215,6 +215,13 @@ PY
 - **默认发布正式版**：创建 Release 时不要加 `--prerelease`，也不要事后改成 prerelease；
   只有用户明确说「测试版 / 预发布」时才加。发布后核对：
   `gh release view vX.Y.Z --json isDraft,isPrerelease` → 两者都为 `false`。
+- **发版必须四件事一起做完，缺一件不算发完**（用户长期规则，不许漏、不许等提醒）：
+  1. GitHub 正式版 Release（`vX.Y.Z`，非 prerelease）；
+  2. 更新源码快照站 `37rn0dh5jmpikppd6fm`（`Sesame-F-source-main-<短提交>.zip`）；
+  3. 更新源码/资料/签名 APK 站 `37rjmojsmme5aq9fy57`；
+  4. 备份技能、脚本等关键资产：先把 `/workspace/.trae/skills/*/SKILL.md` 覆盖到仓库
+     `skills-backup/<技能名>/SKILL.md`，再跑 `scripts/backup-sesame.sh` 生成整仓灾备。
+     只发 Release 不更新站点、不备份技能，等于发布没做完。
 - **Release 标题必须是 `芝麻粒-F X.Y.Z`**（CI 依据版本自动设置，不要加「正式版」等后缀）。
 - **`versionCode` 自动递增** = `git rev-list --count HEAD`（每次提交 +1），覆盖安装要求同证书且更高。
 - **签名证书基线（跨版本必须一致）**：

@@ -22,6 +22,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -36,6 +37,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import io.github.daqinshihuang.sesame.BuildConfig
 import io.github.daqinshihuang.sesame.ui.settings.TodayStatusPolicy
 import io.github.daqinshihuang.sesame.util.TodayReportClient
 import kotlinx.coroutines.Dispatchers
@@ -125,6 +129,18 @@ fun TodayReportScreen(activity: MiuixTodayActivity) {
     }
 
     LaunchedEffect(Unit) { load() }
+    // 回到前台再拉一次：页面只拉一次的话，从后台切回来会一直显示上次的快照（版本号也停在旧值）
+    var firstResumeConsumed by remember { mutableStateOf(false) }
+    DisposableEffect(activity) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                // 首次 ON_RESUME 与 LaunchedEffect 的首次拉取重合，跳过以免发两次请求
+                if (!firstResumeConsumed) firstResumeConsumed = true else load()
+            }
+        }
+        activity.lifecycle.addObserver(observer)
+        onDispose { activity.lifecycle.removeObserver(observer) }
+    }
 
     if (showClearConfirm) {
         ConfirmDialog(
@@ -189,6 +205,31 @@ fun TodayReportScreen(activity: MiuixTodayActivity) {
                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                         fontSize = 12.sp
                     )
+                    // 版本对不上就直说：要么页面停在旧快照，要么内置的模块不是这一版
+                    TodayStatusPolicy.versionMismatchHint(
+                        snapshot?.version.orEmpty(),
+                        BuildConfig.VERSION_NAME
+                    )?.let { hint ->
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = hint,
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                            fontSize = 12.sp
+                        )
+                    }
+                    // 快照放久了会把旧数字当现状，超过阈值就标注
+                    TodayStatusPolicy.staleHint(
+                        snapshot?.generatedAt ?: 0L,
+                        System.currentTimeMillis(),
+                        TodayStatusPolicy.STALE_AFTER_MS
+                    )?.let { hint ->
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = hint,
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                            fontSize = 12.sp
+                        )
+                    }
                     if (TodayStatusPolicy.shouldShowRetry(report != null, error, loading, clearing)) {
                         Spacer(Modifier.height(8.dp))
                         TextButton(text = TodayStatusPolicy.retryText(), onClick = { load() })

@@ -146,9 +146,10 @@ public class ParcelJourney extends ModelTask {
             if (Status.hasFlagToday(FLAG_DONE)) {
                 Log.i("包裹游历📦[今日已处理，跳过]");
                 String info = RuntimeInfo.getInstance().getString(INFO_KEY);
+                // 回放的是今天早些时候那一轮的结论，必须标「上次」，否则紧跟着「本轮无操作」会读成前后矛盾
                 Log.info(info.isEmpty()
                         ? "包裹游历📦[" + UserIdMap.getShowName(UserIdMap.getCurrentUid()) + "]今日已处理;"
-                        : info);
+                        : "包裹游历📦[上次]" + info);
                 return;
             }
             Log.i("包裹游历📦执行开始");

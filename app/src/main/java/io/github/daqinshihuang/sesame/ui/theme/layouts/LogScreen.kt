@@ -438,6 +438,9 @@ fun LogScreen(activity: ComponentActivity, initialLogType: LogType, onBack: (() 
         entries = mergeLogParts(firstParts)
         runtimeAnchors = anchors
         loaded = true
+        // 首屏直接停在最新一条：reverseLayout 下索引 0 在底部。数据没到位时前面的 scrollToItem 是空操作，
+        // 不补这一下会停在最旧的一条，用户得手动往上滑才能看到最新日志。
+        listState.scrollToItem(0)
         while (true) {
             delay(LOG_REFRESH_INTERVAL_MS)
             if (!activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
@@ -448,6 +451,13 @@ fun LogScreen(activity: ComponentActivity, initialLogType: LogType, onBack: (() 
             if (!autoFollow || listState.isScrollInProgress || !atBottom) {
                 continue
             }
+            /*
+             * 先记下「读取前是否贴底」。新日志是插到索引 0（底部）的，列表会按 key 锚住原来那条，
+             * 插入完成后再看 firstVisibleItemIndex 已经不是 0 —— 原来放在重组后判断的跟随因此永远错过，
+             * 表现就是新日志来了要手动往上滑一下才看得到。
+             */
+            val stickToNewest = !listState.isScrollInProgress &&
+                    listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0
             val parts = withContext(Dispatchers.IO) {
                 syncHostLogs()
                 currentTab.types.map { readers.getValue(it).poll(it.forAccount(account)) }
@@ -460,6 +470,10 @@ fun LogScreen(activity: ComponentActivity, initialLogType: LogType, onBack: (() 
             lastParts = parts
             entries = mergeLogParts(parts)
             revision++
+            // 读取期间用户如果已经开始自己滑，就不再抢滚动位置
+            if (stickToNewest && !listState.isScrollInProgress) {
+                listState.scrollToItem(0)
+            }
         }
     }
 

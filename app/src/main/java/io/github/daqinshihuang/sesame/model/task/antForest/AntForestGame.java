@@ -741,13 +741,31 @@ public final class AntForestGame {
                 if (ForestRequestGate.isStopped()) {
                     break;
                 }
-                JSONObject jo = new JSONObject(AntForestRpcCall.queryOptionalPlay());
+                String optionalPlayRaw = AntForestRpcCall.queryOptionalPlay();
+                // null 直接 new JSONObject 会抛异常，先归一成空对象，走下面的「无响应补查」分支
+                JSONObject jo = new JSONObject(optionalPlayRaw == null || optionalPlayRaw.trim().isEmpty()
+                        ? "{}" : optionalPlayRaw);
                 if (!MessageUtil.checkSuccess(TAG, jo)) {
-                    Log.forest("森林乐园⚠️任务列表拉取失败[" + TaskAlternative.describe(jo) + "]");
-                    return;
+                    // 空响应是接口偶发不返回（不是账号真拉不到任务）：补查一次再下结论，
+                    // 否则一次空包就被记成「任务列表拉取失败[无响应]」，整轮乐园任务白跳过
+                    if ("无响应".equals(TaskAlternative.describe(jo))) {
+                        ForestRequestGate.pause(1200L);
+                        String retryRaw = AntForestRpcCall.queryOptionalPlay();
+                        jo = new JSONObject(retryRaw == null || retryRaw.trim().isEmpty() ? "{}" : retryRaw);
+                    }
+                    if (!MessageUtil.checkSuccess(TAG, jo)) {
+                        String desc = TaskAlternative.describe(jo);
+                        if ("无响应".equals(desc)) {
+                            Log.record("森林乐园⚠️任务列表本次无响应（补查后仍为空），本轮跳过");
+                        } else {
+                            Log.forest("森林乐园⚠️任务列表拉取失败[" + desc + "]");
+                        }
+                        return;
+                    }
                 }
                 if (!jo.has("taskTriggerPlayInfo")) {
-                    Log.forest("森林乐园⚠️任务列表缺少任务信息");
+                    // 活动未对该账号开放时不下发 taskTriggerPlayInfo，按「本轮无任务」处理
+                    Log.record("森林乐园🎈任务列表未下发任务信息，本轮跳过");
                     return;
                 }
                 JSONObject taskTriggerPlayInfo = jo.optJSONObject("taskTriggerPlayInfo");

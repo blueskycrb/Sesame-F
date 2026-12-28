@@ -16,6 +16,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import io.github.daqinshihuang.sesame.BuildConfig;
 import io.github.daqinshihuang.sesame.ui.HostBridge;
 
 /**
@@ -30,7 +31,7 @@ import io.github.daqinshihuang.sesame.ui.HostBridge;
 public final class TodayReportClient {
 
     /** 候选端口：与宿主 ModuleHttpServerManager 的首选/备用保持一致 */
-    private static final int[] PORT_CANDIDATES = {8080, 18081, 18082};
+    private static final int[] PORT_CANDIDATES = {8080, 18081, 18082, 18083, 18084, 18085};
     /** 响应上限：快照只有几 KB，留足余量但防止异常响应撑爆内存 */
     private static final int MAX_BODY = 512 * 1024;
 
@@ -41,6 +42,8 @@ public final class TodayReportClient {
     public static final class Report {
         public long generatedAt;
         public String version = "";
+        /** 应答方包名：用于确认应答来自本应用，空串表示旧版宿主未上报 */
+        public String app = "";
         public String uid = "";
         public boolean online = true;
         public boolean suspended;
@@ -119,7 +122,13 @@ public final class TodayReportClient {
                     continue;
                 }
                 String body = new String(FileUtil.readAllBytes(connection.getInputStream(), MAX_BODY), "UTF-8");
-                return parse(body);
+                Report report = parse(body);
+                // 端口上应答的不是本应用（同一端口可能被其它服务占用）：丢弃这份数据，换下一个
+                if (!report.app.isEmpty() && !report.app.equals(BuildConfig.APPLICATION_ID)) {
+                    last = new IllegalStateException("端口 " + port + " 的应答不是本应用：" + report.app);
+                    continue;
+                }
+                return report;
             } catch (SecurityException se) {
                 throw se;
             } catch (Throwable t) {
@@ -201,6 +210,7 @@ public final class TodayReportClient {
         Report report = new Report();
         report.generatedAt = root.optLong("generatedAt", 0L);
         report.version = root.optString("version", "");
+        report.app = root.optString("app", "");
         report.uid = root.optString("uid", "");
         report.online = root.optBoolean("online", true);
 

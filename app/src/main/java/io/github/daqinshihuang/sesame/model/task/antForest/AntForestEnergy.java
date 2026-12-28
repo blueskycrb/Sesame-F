@@ -8,6 +8,12 @@ import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import io.github.daqinshihuang.sesame.data.RuntimeInfo;
 import io.github.daqinshihuang.sesame.data.task.ModelTask.ChildModelTask;
@@ -76,6 +82,9 @@ final class AntForestEnergy {
             io.github.daqinshihuang.sesame.data.task.SystemChildTaskExecutor.BOOST_CHILD_TASK_THREADS;
     /** 抢点并发放开的持续窗口（毫秒）：覆盖蹲点集中触发到收取完成 */
     private static final long BOOST_CONCURRENCY_WINDOW_MS = 60_000L;
+
+    /** 并发收取的整体等待上限（分钟）：超时说明线程被阻塞，直接放弃剩余好友，避免拖住整轮 */
+    private static final long PARALLEL_COLLECT_TIMEOUT_MINUTES = 10L;
 
     AntForestEnergy(AntForestV2 host) {
         this.host = host;
@@ -760,6 +769,12 @@ final class AntForestEnergy {
                 noteSkipReason("好友榜缺少friendRanking字段");
                 return;
             }
+            // 并发条数由宿主持有：开关打开、正处只收能量窗口、未降档三个条件同时满足才会大于 1
+            int parallelLines = host.parallelCollectLines();
+            if (parallelLines > 1) {
+                collectFriendsEnergyParallel(jaFriendRanking, getType, parallelLines);
+                return;
+            }
             for (int i = 0, len = jaFriendRanking.length(); i < len; i++) {
                 if (ForestRequestGate.isStopped()) {
                     break;
@@ -773,72 +788,164 @@ final class AntForestEnergy {
                     break;
                 }
                 try {
-                    JSONObject friendObject = jaFriendRanking.optJSONObject(i);
-                    String userId = friendObject == null ? "" : friendObject.optString("userId", "");
-                    if (userId.isEmpty() || Objects.equals(userId, host.selfId)) {
-                        continue;
-                    }
-                    // 好友能量罩未过期：整段跳过（含帮收保护/礼盒），避免每次启动重复进主页
-                    if (Status.getFriendShieldUntil(userId) > System.currentTimeMillis()) {
-                        continue;
-                    }
-                    JSONObject userHomeObject = null;
-                    if (getType.equals("PK")) {
-                        boolean collectEnergy = true;
-                        if (!friendObject.optBoolean("canCollectEnergy")) {
-                            long canCollectLaterTime = friendObject.optLong("canCollectLaterTime", 0);
-                            if (canCollectLaterTime <= 0 || (canCollectLaterTime - System.currentTimeMillis() > host.checkIntervalInt)) {
-                                collectEnergy = false;
-                            }
-                        }
-                        if (collectEnergy) {
-                            userHomeObject = collectFriendEnergy(userId, getType);
-                        }
-                    } else {
-                        if (host.collectEnergy.getValue() && !host.dontCollectMap.contains(userId)) {
-                            boolean collectEnergy = true;
-                            if (!friendObject.optBoolean("canCollectEnergy")) {
-                                long canCollectLaterTime = friendObject.optLong("canCollectLaterTime", 0);
-                                if (canCollectLaterTime <= 0 || (canCollectLaterTime - System.currentTimeMillis() > host.checkIntervalInt)) {
-                                    collectEnergy = false;
-                                }
-                            }
-                            if (collectEnergy) {
-                                userHomeObject = collectFriendEnergy(userId, getType);
-                            } /* else {
-                  Log.i("不收取[" + UserIdMap.getNameById(userId) + "], userId=" + userId);
-              }*/
-                        }
-
-                        if (host.helpFriendCollectType.getValue() != AntForestV2.HelpFriendCollectType.NONE && friendObject.optBoolean("canProtectBubble") && !Status.hasFlagToday("forest::protectBubble")) {
-                            boolean isHelpCollect = host.helpFriendCollectList.getValue().contains(userId);
-                            if (host.helpFriendCollectType.getValue() != AntForestV2.HelpFriendCollectType.HELP) {
-                                isHelpCollect = !isHelpCollect;
-                            }
-                            if (isHelpCollect) {
-                                if (userHomeObject == null) {
-                                    userHomeObject = queryFriendHome(userId);
-                                }
-                                if (userHomeObject != null) {
-                                    protectFriendEnergy(userHomeObject);
-                                }
-                            }
-                        }
-                        if (host.collectGiftBox.getValue() && friendObject.optBoolean("canCollectGiftBox", false)) {
-                            if (userHomeObject == null) {
-                                userHomeObject = queryFriendHome(userId);
-                            }
-                            if (userHomeObject != null) {
-                                collectGiftBox(userHomeObject);
-                            }
-                        }
-                    }
+                    collectFriendHomeEnergy(jaFriendRanking.optJSONObject(i), getType);
                 } catch (Exception t) {
                     Log.err(TAG, "collectFriendEnergy err:", t);
                 }
             }
         } catch (Exception e) {
             Log.printStackTrace(e);
+        }
+    }
+
+    /**
+     * 并发收取好友能量：多条线程共用一条好友队列，收完一个取下一个。
+     * <p>只有宿主判定「开关打开 + 处于只收能量时间 + 档位为 L0」时才会走到这里，串行分支保持原样。
+     * 每条线程取号前仍做熔断、封禁、降档检查；一旦有好友抛异常或档位被抬高，
+     * 立刻恢复原节流且只留触发降级的那条线程把剩余好友按原节拍收完，避免并发把一次异常放大成整轮失败。
+     */
+    private void collectFriendsEnergyParallel(JSONArray jaFriendRanking, String getType, int lines) {
+        List<JSONObject> targets = new ArrayList<>();
+        for (int i = 0, len = jaFriendRanking.length(); i < len; i++) {
+            JSONObject friendObject = jaFriendRanking.optJSONObject(i);
+            if (friendObject == null) {
+                continue;
+            }
+            String userId = friendObject.optString("userId", "");
+            // 自己与能量罩未过期的好友先剔掉，省得每条线程重复判断
+            if (userId.isEmpty() || Objects.equals(userId, host.selfId)) {
+                continue;
+            }
+            if (Status.getFriendShieldUntil(userId) > System.currentTimeMillis()) {
+                continue;
+            }
+            targets.add(friendObject);
+        }
+        if (targets.isEmpty()) {
+            return;
+        }
+        final int threads = Math.min(lines, targets.size());
+        final AtomicInteger cursor = new AtomicInteger(0);
+        final AtomicBoolean degraded = new AtomicBoolean(false);
+        final AtomicReference<Thread> degradeOwner = new AtomicReference<>();
+        host.applyParallelSpeedup(threads);
+        Log.record("并发收取⚡本次开" + threads + "条线程，待收好友[" + targets.size() + "]位（仅限只收能量时间）");
+        ExecutorService pool = Executors.newFixedThreadPool(threads, r -> {
+            Thread thread = new Thread(r, "forest-parallel-collect");
+            thread.setDaemon(true);
+            return thread;
+        });
+        try {
+            for (int t = 0; t < threads; t++) {
+                pool.execute(() -> {
+                    while (true) {
+                        // 降级后只留触发降级的那条线程继续跑，其余立即退出
+                        if (degraded.get() && degradeOwner.get() != Thread.currentThread()) {
+                            return;
+                        }
+                        if (ForestRequestGate.isStopped()
+                                || io.github.daqinshihuang.sesame.model.base.TaskCommon.isForestRestricted()
+                                || ForestCollectThrottle.shouldSkipRemainingFriends(host.selfId)) {
+                            return;
+                        }
+                        if (ForestCollectThrottle.level(host.selfId) > 0 && degraded.compareAndSet(false, true)) {
+                            // 档位被抬高＝已经踩到风控边缘：先退回串行节拍，再把剩余好友收完
+                            degradeOwner.set(Thread.currentThread());
+                            host.clearParallelSpeedup();
+                        }
+                        int index = cursor.getAndIncrement();
+                        if (index >= targets.size()) {
+                            return;
+                        }
+                        try {
+                            collectFriendHomeEnergy(targets.get(index), getType);
+                        } catch (Throwable th) {
+                            Log.err(TAG, "并发收取好友异常，本轮转串行:", th);
+                            if (degraded.compareAndSet(false, true)) {
+                                degradeOwner.set(Thread.currentThread());
+                                host.clearParallelSpeedup();
+                            }
+                        }
+                    }
+                });
+            }
+            pool.shutdown();
+            if (!pool.awaitTermination(PARALLEL_COLLECT_TIMEOUT_MINUTES, TimeUnit.MINUTES)) {
+                Log.record("并发收取⏱等待超时，剩余好友本轮放弃");
+                pool.shutdownNow();
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            pool.shutdownNow();
+        } finally {
+            host.clearParallelSpeedup();
+        }
+        if (degraded.get()) {
+            Log.record("并发收取⚠️本轮退回单线程节拍，剩余好友继续收取");
+        }
+    }
+
+    /**
+     * 处理单个好友：收能量 + 复活保护 + 礼盒。
+     * <p>串行与并发两条路径共用，熔断/降档判断由调用方负责；原来循环里的 continue 在这里改为 return。
+     */
+    private void collectFriendHomeEnergy(JSONObject friendObject, String getType) {
+        String userId = friendObject == null ? "" : friendObject.optString("userId", "");
+        if (userId.isEmpty() || Objects.equals(userId, host.selfId)) {
+            return;
+        }
+        // 好友能量罩未过期：整段跳过（含帮收保护/礼盒），避免每次启动重复进主页
+        if (Status.getFriendShieldUntil(userId) > System.currentTimeMillis()) {
+            return;
+        }
+        JSONObject userHomeObject = null;
+        if (getType.equals("PK")) {
+            boolean collectEnergy = true;
+            if (!friendObject.optBoolean("canCollectEnergy")) {
+                long canCollectLaterTime = friendObject.optLong("canCollectLaterTime", 0);
+                if (canCollectLaterTime <= 0 || (canCollectLaterTime - System.currentTimeMillis() > host.checkIntervalInt)) {
+                    collectEnergy = false;
+                }
+            }
+            if (collectEnergy) {
+                userHomeObject = collectFriendEnergy(userId, getType);
+            }
+        } else {
+            if (host.collectEnergy.getValue() && !host.dontCollectMap.contains(userId)) {
+                boolean collectEnergy = true;
+                if (!friendObject.optBoolean("canCollectEnergy")) {
+                    long canCollectLaterTime = friendObject.optLong("canCollectLaterTime", 0);
+                    if (canCollectLaterTime <= 0 || (canCollectLaterTime - System.currentTimeMillis() > host.checkIntervalInt)) {
+                        collectEnergy = false;
+                    }
+                }
+                if (collectEnergy) {
+                    userHomeObject = collectFriendEnergy(userId, getType);
+                }
+            }
+
+            if (host.helpFriendCollectType.getValue() != AntForestV2.HelpFriendCollectType.NONE && friendObject.optBoolean("canProtectBubble") && !Status.hasFlagToday("forest::protectBubble")) {
+                boolean isHelpCollect = host.helpFriendCollectList.getValue().contains(userId);
+                if (host.helpFriendCollectType.getValue() != AntForestV2.HelpFriendCollectType.HELP) {
+                    isHelpCollect = !isHelpCollect;
+                }
+                if (isHelpCollect) {
+                    if (userHomeObject == null) {
+                        userHomeObject = queryFriendHome(userId);
+                    }
+                    if (userHomeObject != null) {
+                        protectFriendEnergy(userHomeObject);
+                    }
+                }
+            }
+            if (host.collectGiftBox.getValue() && friendObject.optBoolean("canCollectGiftBox", false)) {
+                if (userHomeObject == null) {
+                    userHomeObject = queryFriendHome(userId);
+                }
+                if (userHomeObject != null) {
+                    collectGiftBox(userHomeObject);
+                }
+            }
         }
     }
 
@@ -1107,6 +1214,8 @@ final class AntForestEnergy {
                     Log.forest("[" + username + "]收取回包缺少气泡列表，跳过本次结果");
                     return;
                 }
+                // 干净回包：降档后的恢复按实际正常请求累计，不必干等 10 分钟衰减
+                ForestCollectThrottle.onCleanCollect(host.selfId);
 
                 int jaBubbleLength = jaBubbles.length();
                 if (jaBubbleLength > 1) {

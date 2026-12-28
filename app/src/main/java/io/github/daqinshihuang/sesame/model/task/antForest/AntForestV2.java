@@ -115,6 +115,13 @@ public class AntForestV2 extends ModelTask {
     private IntegerModelField retryInterval;
     private SelectModelField dontCollectList;
 
+    /** 并发收取：只在「只收能量时间(范围)」窗口内启用，窗口外保持原节奏 */
+    BooleanModelField parallelCollect;
+    /** 并发收取 | 并发线程：同时处理的好友条数 */
+    IntegerModelField parallelThreads;
+    /** 好友主页查询节流实例：并发窗口内按线程数放宽，窗口结束恢复原值 */
+    private FixedOrRangeIntervalLimit friendHomeIntervalLimit;
+
     private BooleanModelField teamPriority;
     ChoiceModelField CollectSelfEnergyType;
 
@@ -278,6 +285,16 @@ public class AntForestV2 extends ModelTask {
         modelFields.addField(advanceTime = new IntegerModelField("advanceTime", "提前时间(毫秒)", 0, 0, 500));
         modelFields.addField(tryCount = new IntegerModelField("tryCount", "尝试收取(次数)", 1, 0, 10));
         modelFields.addField(retryInterval = new IntegerModelField("retryInterval", "重试间隔(毫秒)", 1000, 0, 10000));
+        // 并发收取：窗口内多条线程同时跑不同好友，把「成熟即被抢」的时间差夺回来
+        modelFields.addField(parallelCollect = new BooleanModelField("parallelCollect", "并发收取", false)
+                .setDescription("打开后只在基础设置「只收能量时间(范围)」内生效：多条线程分头去不同好友家，成熟的那一刻同时开抢，"
+                        + "同一段窗口能跑完更多好友；窗口之外仍按原来的节奏单线程执行。"
+                        + "中途连续出错或命中风控会立即退回单线程节拍，不会把一次异常放大成整轮失败。"));
+        modelFields.addField(parallelThreads = new IntegerModelField("parallelThreads", "并发线程", 8, 1, 20)
+                .setDependsOn("parallelCollect")
+                .setDescription("同时开几条线程去收好友能量，1-20，默认 8。条数越多抢得越快，被风控盯上的概率也越高；"
+                        + "开太多会撞到节流下限（单次请求最快 40 毫秒一发），再加也不会更快，反而更容易被风控；"
+                        + "只在「只收能量时间」内生效，风控档位不为 0 时自动按 1 条执行。"));
         AntForestGame.addGameCenterFields(modelFields);
         modelFields.addField(CollectBombEnergyLimit = new IntegerModelField("CollectBombEnergyLimit", "单个炸弹能量大于该值收取", 0, 0, 100000));
         modelFields.addField(continuousUseCardOptions = new SelectAndCountModelField("continuousUseCardOptions", "连续兑换道具卡", new LinkedHashMap<>(), CustomOption::getContinuousUseCardOptions, "请填写使用次数(每日,0不限)"));
@@ -368,7 +385,7 @@ public class AntForestV2 extends ModelTask {
         RpcIntervalLimit.addIntervalLimit("alipay.antforest.forest.h5.queryHomePage",
                 new FixedOrRangeIntervalLimit(queryInterval.getValue(), 10, 10000));
         RpcIntervalLimit.addIntervalLimit("alipay.antforest.forest.h5.queryFriendHomePage",
-                new FixedOrRangeIntervalLimit(queryInterval.getValue(), 10, 10000));
+                friendHomeIntervalLimit = new FixedOrRangeIntervalLimit(queryInterval.getValue(), 10, 10000));
         RpcIntervalLimit.addIntervalLimit("alipay.antmember.forest.h5.collectEnergy", 0);
         RpcIntervalLimit.addIntervalLimit("alipay.antmember.forest.h5.queryEnergyRanking", 100);
         RpcIntervalLimit.addIntervalLimit("alipay.antforest.forest.h5.fillUserRobFlag", 500);
@@ -390,6 +407,57 @@ public class AntForestV2 extends ModelTask {
         }
         Log.record("蚂蚁森林⏹️[" + stage + "]请求已熔断提前结束：" + ForestRequestGate.stopDetail());
         return true;
+    }
+
+    /**
+     * 本次好友收取可用的并发条数，返回 1 表示按原来的串行方式跑。
+     * <p>三个条件缺一不可：开关打开、当前正处在「只收能量时间(范围)」窗口内、风控档位为 L0。
+     * 任何一条不满足就回落到串行——既不让提速溢出到窗口之外，也不顶着风控继续加码。
+     */
+    int parallelCollectLines() {
+        if (parallelCollect == null || !parallelCollect.getValue()) {
+            return 1;
+        }
+        if (!TaskCommon.IS_ENERGY_TIME) {
+            return 1;
+        }
+        if (selfId != null && ForestCollectThrottle.level(selfId) > 0) {
+            return 1;
+        }
+        Integer configured = parallelThreads.getValue();
+        int lines = configured == null ? 1 : configured;
+        return Math.max(1, Math.min(20, lines));
+    }
+
+    /**
+     * 进入并发收取：把好友主页查询与收能量的公共节流按条数放宽。
+     * <p>RPC 间隔锁是全局的，不缩放的话多条线程仍旧逐条排队，并发只是换了个地方串行，
+     * 「抢在第一个收、覆盖更多好友」就无从谈起。
+     */
+    void applyParallelSpeedup(int lines) {
+        int factor = Math.max(1, lines);
+        if (friendHomeIntervalLimit != null) {
+            friendHomeIntervalLimit.setSpeedFactor(factor);
+        }
+        if (collectIntervalEntity != null) {
+            collectIntervalEntity.setSpeedFactor(factor);
+        }
+        if (doubleCollectIntervalEntity != null) {
+            doubleCollectIntervalEntity.setSpeedFactor(factor);
+        }
+    }
+
+    /** 退出并发收取：正常跑完与异常回退都调用，立刻恢复原节流，不放宽后的间隔留在窗口之外。 */
+    void clearParallelSpeedup() {
+        if (friendHomeIntervalLimit != null) {
+            friendHomeIntervalLimit.setSpeedFactor(1);
+        }
+        if (collectIntervalEntity != null) {
+            collectIntervalEntity.setSpeedFactor(1);
+        }
+        if (doubleCollectIntervalEntity != null) {
+            doubleCollectIntervalEntity.setSpeedFactor(1);
+        }
     }
 
     @Override

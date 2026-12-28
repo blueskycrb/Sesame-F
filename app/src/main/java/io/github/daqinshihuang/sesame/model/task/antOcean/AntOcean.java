@@ -2503,8 +2503,13 @@ try {
                         Log.forest("海洋摸鱼🐟摸到了[" + displayName + "]的鱼获得" + popup.optInt("rightsNums", 0) + "g能量");
                         Toast.show("海洋摸鱼🐟获得" + popup.optInt("rightsNums", 0) + "g能量");
                     } else {
-                        Log.forest("海洋摸鱼🐟[" + popup.optString("name", "") + "]" + popup.optInt("rightsNums", 0) + "g");
-                        Toast.show("海洋摸鱼🐟获得" + popup.optInt("rightsNums", 0) + "g能量");
+                        String popupName = popup.optString("name", "");
+                        int popupEnergy = popup.optInt("rightsNums", 0);
+                        // 服务端的 name 常自带克数（摸到纯能量66g），后面再拼一次会变成「66g]66g」
+                        boolean nameHasEnergy = popupEnergy > 0 && popupName.contains(popupEnergy + "g");
+                        Log.forest("海洋摸鱼🐟[" + popupName + "]"
+                                + (popupEnergy > 0 && !nameHasEnergy ? popupEnergy + "g" : ""));
+                        Toast.show("海洋摸鱼🐟获得" + popupEnergy + "g能量");
                     }
 
                     totalEnergy += energyGain;

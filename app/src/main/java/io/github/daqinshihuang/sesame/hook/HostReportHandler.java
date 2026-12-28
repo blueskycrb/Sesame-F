@@ -48,6 +48,8 @@ public class HostReportHandler extends BaseHandler {
         long now = System.currentTimeMillis();
         data.put("generatedAt", now);
         data.put("version", BuildConfig.VERSION_NAME);
+        // 回环端口可能被其它服务占用，App 侧靠这个字段确认应答来源
+        data.put("app", BuildConfig.APPLICATION_ID);
         String uid = UserIdMap.getCurrentUid();
         uid = uid == null ? "" : uid;
         data.put("uid", uid);

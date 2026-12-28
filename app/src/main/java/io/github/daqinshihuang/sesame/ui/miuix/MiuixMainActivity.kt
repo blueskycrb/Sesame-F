@@ -275,11 +275,36 @@ class MiuixMainActivity : MiuixBaseActivity() {
         }
     }
 
+    /** 「自定义版本号 → 获取最新版本号」宿主回包结果（ConfigTab 观察这些字段） */
+    var latestVersionRefreshed by mutableStateOf(0)
+    var latestVersionName: String = ""
+    var latestVersionCode: Long = 0L
+    var latestVersionPhase: String = ""
+    var latestVersionStatus: String = ""
+    var latestVersionError: String = ""
+
     private val broadcastReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             val action = intent.action
             if (action != null) {
                 when (action) {
+                    BuildConfig.APPLICATION_ID + ".updateversion" -> {
+                        val token = intent.getStringExtra("token")
+                        if (token == null || token != HostBridge.getToken(context)) {
+                            Log.i("updateversion reply without valid token, ignored")
+                            return
+                        }
+                        latestVersionName = intent.getStringExtra("newestVersion") ?: ""
+                        latestVersionCode = intent.getLongExtra("newestVersionCode", 0L)
+                        latestVersionStatus = intent.getStringExtra("resultStatus") ?: ""
+                        latestVersionPhase = intent.getStringExtra("phase") ?: "all"
+                        latestVersionError = when {
+                            latestVersionName.isNotEmpty() -> ""
+                            latestVersionStatus == "rate_limited" -> "查询太频繁，请稍等再试"
+                            else -> "未获取到最新版本号"
+                        }
+                        latestVersionRefreshed = latestVersionRefreshed + 1
+                    }
                     BuildConfig.APPLICATION_ID + ".status" -> {
                         // 回包必须带本机已配对的令牌：缺失或对不上就是别人伪造的探活，忽略
                         val token = intent.getStringExtra("token")
@@ -372,6 +397,7 @@ class MiuixMainActivity : MiuixBaseActivity() {
         }
         val intentFilter = IntentFilter()
         intentFilter.addAction(BuildConfig.APPLICATION_ID + ".status")
+        intentFilter.addAction(BuildConfig.APPLICATION_ID + ".updateversion")
         // 状态广播来自注入宿主的模块进程 ⇒ EXPORTED；低版本由兼容层忽略该参数
         ContextCompat.registerReceiver(this, broadcastReceiver, intentFilter, ContextCompat.RECEIVER_EXPORTED)
         setAppContent {
@@ -1940,6 +1966,123 @@ fun ConfigTab(activity: MiuixMainActivity, onAccountDragChange: (Boolean) -> Uni
                     showTabDialog = false
                 },
                 onDismiss = { showTabDialog = false }
+            )
+        }
+
+        // ===== 自定义支付宝版本号（全局，不分账号） =====
+        // 把支付宝对外显示的 PackageInfo.versionName / versionCode 改成这里填的值（宿主侧 FakeVersionHook）。
+        var fakeVerEnabled by remember { mutableStateOf(AppConfig.INSTANCE.fakeVersionEnabled == true) }
+        BooleanSwitch("自定义版本号", fakeVerEnabled,
+            summary = "把支付宝对外显示的版本改成下面填的值（如 12.12.68.8000 / 212670，需重启支付宝后用）") {
+            AppConfig.INSTANCE.fakeVersionEnabled = it
+            saveAppConfigOrToast(context)
+            fakeVerEnabled = it
+            activity.broadcastReloadConfig()
+        }
+        if (fakeVerEnabled) {
+            var fakeVerName by remember { mutableStateOf(AppConfig.INSTANCE.fakeVersionName ?: "") }
+            top.yukonga.miuix.kmp.basic.TextField(
+                value = fakeVerName,
+                onValueChange = { text ->
+                    val filtered = text.filter { it.isDigit() || it == '.' }.take(24)
+                    fakeVerName = filtered
+                    AppConfig.INSTANCE.fakeVersionName = filtered
+                    saveAppConfigOrToast(context)
+                    // 不逐字发 reloadConfig：受控通道 reloadConfig 有 10 秒频控，逐字发只有第一下能过；
+                    // 统一由下方 600ms 防抖 LaunchedEffect 发一次
+                },
+                label = "版本名 versionName（例：12.12.68.8000）",
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                colors = liquidTextFieldColors(),
+                trailingIcon = {
+                    if (fakeVerName.isNotEmpty()) {
+                        Text(
+                            "×",
+                            fontSize = 18.sp,
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                            modifier = Modifier.padding(end = 12.dp).clickable {
+                                fakeVerName = ""
+                                AppConfig.INSTANCE.fakeVersionName = ""
+                                saveAppConfigOrToast(context)
+                            }
+                        )
+                    }
+                }
+            )
+            var fakeVerCode by remember { mutableStateOf((AppConfig.INSTANCE.fakeVersionCode ?: 0L).let { if (it <= 0L) "" else it.toString() }) }
+            top.yukonga.miuix.kmp.basic.TextField(
+                value = fakeVerCode,
+                onValueChange = { text ->
+                    val filtered = text.filter { it.isDigit() }.take(12)
+                    fakeVerCode = filtered
+                    AppConfig.INSTANCE.fakeVersionCode = filtered.toLongOrNull() ?: 0L
+                    saveAppConfigOrToast(context)
+                },
+                label = "版本码 versionCode（例：212670）",
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                colors = liquidTextFieldColors(),
+                trailingIcon = {
+                    if (fakeVerCode.isNotEmpty()) {
+                        Text(
+                            "×",
+                            fontSize = 18.sp,
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                            modifier = Modifier.padding(end = 12.dp).clickable {
+                                fakeVerCode = ""
+                                AppConfig.INSTANCE.fakeVersionCode = 0L
+                                saveAppConfigOrToast(context)
+                            }
+                        )
+                    }
+                }
+            )
+            // 输入防抖：值变化后 600ms 统一发一次 reloadConfig（避开 10 秒频控丢包）
+            androidx.compose.runtime.LaunchedEffect(fakeVerName, fakeVerCode) {
+                androidx.compose.runtime.withFrameNanos { }
+                kotlinx.coroutines.delay(600)
+                activity.broadcastReloadConfig()
+            }
+            // 「获取最新版本号」：让宿主调支付宝检查更新 RPC 取服务端最新版；回包走 updateversion 广播
+            val refreshed = activity.latestVersionRefreshed
+            var queryTip by remember { mutableStateOf("") }
+            androidx.compose.runtime.LaunchedEffect(refreshed) {
+                if (refreshed > 0) {
+                    val v = activity.latestVersionName
+                    val vc = activity.latestVersionCode
+                    val phase = activity.latestVersionPhase
+                    if (v.isNotEmpty()) {
+                        if (fakeVerName != v) {
+                            fakeVerName = v
+                            AppConfig.INSTANCE.fakeVersionName = v
+                        }
+                        if (vc > 0L && fakeVerCode != vc.toString()) {
+                            fakeVerCode = vc.toString()
+                            AppConfig.INSTANCE.fakeVersionCode = vc
+                        }
+                        AppConfig.save()
+                        activity.broadcastReloadConfig()
+                        queryTip = if (vc > 0L) {
+                            "已填入最新版本 $v / $vc"
+                        } else if (phase == "vn") {
+                            "已填入版本号 $v，正在读取版本码…"
+                        } else {
+                            "已填入最新版本号 $v（版本码未取到）"
+                        }
+                    } else {
+                        queryTip = activity.latestVersionError.ifEmpty { "查询失败" }
+                    }
+                }
+            }
+            ArrowPreference(
+                title = "获取最新版本号",
+                summary = when {
+                    queryTip.isNotEmpty() -> queryTip
+                    else -> "需先在支付宝「关于 → 检测更新」手动点一次（只记地址、不下载），之后再点这里"
+                },
+                onClick = {
+                    queryTip = "正在查询…"
+                    HostBridge.send(context, "queryUpdateVersion", null, null, false)
+                }
             )
         }
         var gameAutoCapture by remember { mutableStateOf(AppConfig.INSTANCE.gameAutoCapture ?: true) }

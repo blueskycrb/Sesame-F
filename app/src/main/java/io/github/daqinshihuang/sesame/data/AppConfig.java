@@ -30,6 +30,39 @@ public class AppConfig {
     @JsonIgnore
     private boolean init;
 
+    // ===== 自定义支付宝版本号（全局，不分账号）=====
+    /** 开启后把支付宝对外暴露的 PackageInfo.versionName / versionCode 改成下面两个值 */
+    private Boolean fakeVersionEnabled = false;
+    /** 自定义 versionName（如 10.8.30.8000）；空则不覆盖 */
+    private String fakeVersionName = "";
+    /** 自定义 versionCode（long，如 1881）；<=0 则不覆盖 */
+    private Long fakeVersionCode = 0L;
+
+    // Kotlin(UI) 编译早于 Java 注解处理，显式写访问器，不依赖 lombok @Data 生成
+    public Boolean getFakeVersionEnabled() {
+        return fakeVersionEnabled;
+    }
+
+    public void setFakeVersionEnabled(Boolean value) {
+        fakeVersionEnabled = value;
+    }
+
+    public String getFakeVersionName() {
+        return fakeVersionName;
+    }
+
+    public void setFakeVersionName(String value) {
+        fakeVersionName = value == null ? "" : value;
+    }
+
+    public Long getFakeVersionCode() {
+        return fakeVersionCode;
+    }
+
+    public void setFakeVersionCode(Long value) {
+        fakeVersionCode = value == null ? 0L : value;
+    }
+
     private Boolean newUI = true;
     private Boolean languageSimplifiedChinese = true;
 
