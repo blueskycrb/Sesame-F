@@ -272,18 +272,12 @@ public abstract class ModelTask extends Model {
                 // 打开支付宝触发的活动：只有本轮正常跑完且未被代际作废才写「今日已执行」。
                 // 进程被杀（划掉后台）不会进入收尾逻辑，取消（代际递增）或抛异常也不写标记，
                 // 标记保持未写，下次（过了触发间隔）打开支付宝会重新执行这些活动。
-                // 若本轮仍有未完成/未领取项（如奖励被限流/接口冷却挡住），当天保留有限次补跑机会：
-                // 不写每日标记，下一次触发时该活动会再跑一遍把漏领的补上（上限见 allowUnresolvedRetry）。
+                // 5 个活动统一「每天只跑一次」：只要本轮正常收尾就写每日标记，即使还有个别
+                // 未领取/待复核项也不再整轮重跑（重复跑整轮会把游戏任务等再拉一遍，影响账号质量）；
+                // 漏领项靠单轮内的补领逻辑处理，或等次日下一轮。
                 if (completedNormally && run.markDailyOnDone && task.generation == myGen) {
                     try {
-                        boolean retryLater = unresolved
-                                && io.github.daqinshihuang.sesame.hook.AppOpenTrigger.allowUnresolvedRetry(group);
-                        if (retryLater) {
-                            Log.record("打开支付宝：" + task.getName()
-                                    + "仍有未完成/未领取项，今日保留补跑（下次触发间隔到后再试）");
-                        } else {
-                            io.github.daqinshihuang.sesame.hook.AppOpenTrigger.markDailyDone(group);
-                        }
+                        io.github.daqinshihuang.sesame.hook.AppOpenTrigger.markDailyDone(group);
                     } catch (Throwable t) {
                         Log.printStackTrace(t);
                     }
@@ -673,9 +667,9 @@ public abstract class ModelTask extends Model {
      * 精简版：由「打开支付宝」事件触发的一轮执行。
      * <p>与原 {@link #startAllTask()} 的区别：
      * <ul>
-     *   <li>4 小时节流：距上次触发不足 4 小时，整轮跳过（森林也不跑）；</li>
-     *   <li>森林每次都跑（内部可多次收能量）；</li>
-     *   <li>海洋 / 庄园 / 农场 / 会员每天只跑一次，跑过即落当日标记。</li>
+     *   <li>按配置间隔节流（appOpenIntervalHours，默认 4 小时）：距上次触发不足间隔，整轮跳过；</li>
+     *   <li>5 个活动（森林 / 海洋 / 庄园 / 农场 / 会员）每天只跑一次，跑过即落当日标记，
+     *       当天再打开支付宝只跳过，不再整轮重跑。</li>
      * </ul>
      * 复用原执行链的所有前置动作（轮次序号、能量清零、配置备份、RPC 请求等），
      * 只是把「逐模型起跑」换成带节流的版本。

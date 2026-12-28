@@ -45,6 +45,12 @@ public final class AppOpenTrigger {
 
     /** 当前配置的最小触发间隔（毫秒），范围 1~72 小时，非法值回落默认 4 小时。 */
     public static long intervalMs() {
+        // 优先直接读配置文件：宿主多进程/配置重载瞬间，内存里的 AppConfig 可能仍是默认 4 小时，
+        // 会把用户设的 1 小时误判成 4 小时（日志出现「距上次执行不足 4 小时」）。
+        Integer fromFile = readIntervalHoursFromFile();
+        if (fromFile != null && fromFile >= 1 && fromFile <= 72) {
+            return fromFile.longValue() * 60L * 60L * 1000L;
+        }
         try {
             io.github.daqinshihuang.sesame.data.AppConfig cfg =
                     io.github.daqinshihuang.sesame.data.AppConfig.INSTANCE;
@@ -61,6 +67,28 @@ public final class AppOpenTrigger {
         } catch (Throwable t) {
             return DEFAULT_INTERVAL_MS;
         }
+    }
+
+    /** 直接从 appConfig.json 读取 appOpenIntervalHours（不依赖内存配置是否已加载），失败返回 null。 */
+    private static Integer readIntervalHoursFromFile() {
+        try {
+            File f = new File(FileUtil.MAIN_DIRECTORY_FILE, "appConfig.json");
+            if (!f.exists()) {
+                return null;
+            }
+            String json = FileUtil.readFromFile(f);
+            if (json == null || json.isEmpty()) {
+                return null;
+            }
+            java.util.regex.Matcher m = java.util.regex.Pattern
+                    .compile("\"appOpenIntervalHours\"\\s*:\\s*\"?(\\d{1,2})\"?")
+                    .matcher(json);
+            if (m.find()) {
+                return Integer.parseInt(m.group(1));
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
     }
 
     /** 每日一次的标记前缀，存进按账号隔离的 status.json */
@@ -462,33 +490,5 @@ public final class AppOpenTrigger {
     /** 森林与其余活动一致：每日一次（完成后同样写每日标记，避免每次满足间隔就重复跑）。 */
     public static boolean isForest(ModelGroup group) {
         return group == ModelGroup.FOREST;
-    }
-
-    /** 每日一次标记前缀：5 个活动统一使用，完成正常的一轮后写入。 */
-    private static final String RETRY_FLAG_PREFIX = "appopen::unresolvedRetry::";
-    /** 本轮仍有未完成/未领取项时，当天最多再保留补跑的次数（避免反复整轮重跑增加账号风险）。 */
-    private static final int MAX_UNRESOLVED_RETRY_PER_DAY = 1;
-
-    /**
-     * 模块正常跑完但仍有未完成/未领取项（待办任务、奖励被限流未领、接口冷却被拦等）时，
-     * 是否保留今日补跑机会（不写每日标记，等下一次触发间隔到了再跑一遍）。
-     * <p>每个活动每天最多补跑 {@link #MAX_UNRESOLVED_RETRY_PER_DAY} 次，超过后仍写每日标记，
-     * 避免某类永远无法完成的任务把整个活动拖成每轮都跑。
-     */
-    public static boolean allowUnresolvedRetry(ModelGroup group) {
-        if (group == null) {
-            return false;
-        }
-        try {
-            String key = RETRY_FLAG_PREFIX + group.getCode();
-            int used = Status.getIntFlagToday(key);
-            if (used >= MAX_UNRESOLVED_RETRY_PER_DAY) {
-                return false;
-            }
-            Status.setIntFlagToday(key, used + 1);
-            return true;
-        } catch (Throwable t) {
-            return false;
-        }
     }
 }
