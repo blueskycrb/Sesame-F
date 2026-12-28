@@ -35,6 +35,10 @@ public final class MemberRequestGate {
     private final MemberActionPacer pacer;
     private final MemberLoopGuard guard;
     private final BudgetGate budgetGate;
+    /** 核心入口分类：预算耗尽时仍放行（只受节拍、同 key 上限与熔断约束）。 */
+    private final java.util.Set<String> coreCategories;
+    /** 核心入口接口（key 的接口路径部分）：预算耗尽时仍放行。 */
+    private final java.util.Set<String> coreApis;
     private String dayKey = "";
 
     public MemberRequestGate(String scope) {
@@ -46,10 +50,21 @@ public final class MemberRequestGate {
     }
 
     public MemberRequestGate(String scope, MemberActionPacer pacer, MemberLoopGuard guard, BudgetGate budgetGate) {
+        this(scope, pacer, guard, budgetGate, null, null);
+    }
+
+    /**
+     * @param coreCategories 不允许被每日预算拦下的分类（如模块的唯一入口所在分类），可为空
+     * @param coreApis       不允许被每日预算拦下的接口路径，可为空
+     */
+    public MemberRequestGate(String scope, MemberActionPacer pacer, MemberLoopGuard guard, BudgetGate budgetGate,
+                            java.util.Set<String> coreCategories, java.util.Set<String> coreApis) {
         this.scope = scope == null ? "" : scope.trim();
         this.pacer = pacer == null ? new MemberActionPacer() : pacer;
         this.guard = guard == null ? new MemberLoopGuard() : guard;
         this.budgetGate = budgetGate;
+        this.coreCategories = coreCategories;
+        this.coreApis = coreApis;
     }
 
     /** 轮询型模块每轮开头调用：重置节拍与守卫，并记录当前业务日。 */
@@ -85,6 +100,25 @@ public final class MemberRequestGate {
             return true;
         }
         return gate.consume(category);
+    }
+
+    /**
+     * 是否属于「核心入口」：分类或接口命中即视为核心，不扣也不校验每日预算。
+     *
+     * <p>用于模块唯一入口（运动中心上报步数、神奇海洋状态/首页）这类接口——它们被预算拦下时，
+     * 整个模块当天连状态都读不到，表现成「本轮无操作、RPC 0 次」，用户看到的就是这个任务不干活。
+     * 核心入口仍受节拍、同 key 单轮上限与风控熔断约束，不会无限刷。
+     */
+    public boolean isCore(String key, String category) {
+        if (category != null && coreCategories != null && coreCategories.contains(category)) {
+            return true;
+        }
+        if (key == null || coreApis == null || coreApis.isEmpty()) {
+            return false;
+        }
+        int bar = key.indexOf('|');
+        String api = (bar < 0 ? key : key.substring(0, bar)).trim();
+        return coreApis.contains(api);
     }
 
     /** 占一次本轮请求预算。 */

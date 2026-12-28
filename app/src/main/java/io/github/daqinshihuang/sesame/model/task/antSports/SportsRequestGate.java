@@ -48,7 +48,11 @@ public final class SportsRequestGate {
             new MemberActionPacer(MAX_ROUND_REQUESTS, MIN_INTERVAL_MS, JITTER_MS, MAX_CONSECUTIVE_FAILURES),
             new MemberLoopGuard(MAX_ROUND_REQUESTS, 20, DEFAULT_MAX_ATTEMPTS_PER_KEY,
                     MAX_CONSECUTIVE_FAILURES, 3),
-            SportsBudget::consume);
+            SportsBudget::consume,
+            null,
+            // 步数上报是运动中心的唯一入口：本接口被预算拦下时 run() 直接 return，
+            // 整轮 0 秒结束（日志只剩「行走路线/120 已达上限」+「执行结束-运动，耗时0秒」）。
+            new java.util.HashSet<>(java.util.Collections.singletonList("alipay.antsports.steps.query")));
 
     private SportsRequestGate() {
     }
@@ -67,13 +71,16 @@ public final class SportsRequestGate {
     /**
      * 请求前门控：未熔断 + 同 key 本轮尝试未超上限 + 对应分类每日预算未超限。
      *
+     * <p>步数上报（{@code alipay.antsports.steps.query}）是唯一入口，不吃每日预算，
+     * 否则「行走路线」打满后整轮 0 秒结束、当天再也不动。
+     *
      * @param key      RPC 方法 + 关键参数（如 taskId / pathId / mapId / roomId / bubbleId）
      * @param category {@code MemberActionBudget.CAT_SPORTS_*} 分类
      */
     public static boolean allow(String key, String category) {
         return !GATE.isStopped()
                 && GATE.tryRequest(key, maxAttemptsFor(category))
-                && GATE.consumeBudget(category);
+                && (GATE.isCore(key, category) || GATE.consumeBudget(category));
     }
 
     /**

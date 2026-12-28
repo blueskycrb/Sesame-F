@@ -578,6 +578,8 @@ final class AntForestTask {
                     if (taskInfoList == null) {
                         continue;
                     }
+                    // 按「本轮是否有变化」累积：同一轮里多个 taskInfoList 不能互相覆盖，
+                    // 也不能 OR 上一轮结果（初值 true 会恒真、固定跑满上限空转刷预算）
                     if (doForsetTaskList(taskInfoList, canWaterFriend, waterFriendEnergy)) {
                         changed = true;
                     }
@@ -604,7 +606,8 @@ final class AntForestTask {
                 if (taskInfoList == null || taskInfoList.length() == 0) {
                     return;
                 }
-                doubleCheck = doForsetTaskList(taskInfoList, canWaterFriend, waterFriendEnergy) || doubleCheck;
+                // 同上：必须按本轮结果决定是否再核一遍，OR 累积会让复核固定跑满 5 遍
+                doubleCheck = doForsetTaskList(taskInfoList, canWaterFriend, waterFriendEnergy);
             }
         } catch (Throwable t) {
             Log.err(TAG, "queryTaskList err:", t);

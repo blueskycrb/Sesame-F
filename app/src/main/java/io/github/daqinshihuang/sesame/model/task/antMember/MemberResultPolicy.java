@@ -274,6 +274,24 @@ public final class MemberResultPolicy {
                 jo.optString("errorTip", ""));
     }
 
+    /**
+     * 业务码是否精确等于其中之一。
+     * <p>用于替代「拼好的文案里 contains("102"/"500")」这类子串判定：文案里只要出现含该数字的
+     * 金额、任务 id、traceId 就会误判成服务繁忙，连续 3 次就把整轮熔断。
+     */
+    public static boolean codeEquals(JSONObject jo, String... codes) {
+        String code = codeOf(jo);
+        if (code.isEmpty() || codes == null) {
+            return false;
+        }
+        for (String c : codes) {
+            if (c != null && c.equals(code)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** 提取业务文案：依次尝试常见描述字段。 */
     public static String descOf(JSONObject jo) {
         if (jo == null) {

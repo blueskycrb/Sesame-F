@@ -180,7 +180,7 @@ public final class SesameSportsRequestGate {
                 || all.contains("UNAUTHORIZED")) {
             return MemberResultPolicy.Outcome.TERMINAL;
         }
-        if (code.contains("102") || all.contains("SYSTEM_BUSY") || all.contains("BUSY")
+        if (isCode(retCode, "102") || all.contains("SYSTEM_BUSY") || all.contains("BUSY")
                 || all.contains("系统繁忙") || all.contains("服务繁忙")
                 || all.contains("开小差") || all.contains("系统拥挤")) {
             return MemberResultPolicy.Outcome.SERVER_BUSY;
@@ -197,14 +197,31 @@ public final class SesameSportsRequestGate {
             return MemberResultPolicy.Outcome.SUCCESS;
         }
         if (all.contains("TIMEOUT") || all.contains("NETWORK") || all.contains("SYSTEM_ERROR")
-                || all.contains("SERVICE_UNAVAILABLE") || all.contains("3000")
-                || all.contains("500") || all.contains("502") || all.contains("503")
-                || all.contains("504") || all.contains("网络") || all.contains("超时")
+                || all.contains("SERVICE_UNAVAILABLE")
+                || isCode(retCode, "3000", "500", "502", "503", "504")
+                || all.contains("网络") || all.contains("超时")
                 || all.contains("系统异常") || all.contains("系统出错") || all.contains("并发")
                 || all.contains("稍后再试") || all.contains("稍后重试") || all.contains("请稍后")) {
             return MemberResultPolicy.Outcome.RETRYABLE;
         }
         return MemberResultPolicy.Outcome.UNKNOWN;
+    }
+
+    /** 业务码精确匹配：retMsg 文案里含 102/500/3000 的数字（金额、任务 id）不得当成繁忙或可重试。 */
+    private static boolean isCode(String retCode, String... codes) {
+        if (retCode == null || codes == null) {
+            return false;
+        }
+        String c = retCode.trim();
+        if (c.isEmpty()) {
+            return false;
+        }
+        for (String x : codes) {
+            if (x != null && x.equals(c)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static String join(String a, String b) {

@@ -77,8 +77,13 @@ public final class ForestRequestGate {
     private static final Set<String> CORE_APIS = new HashSet<>(Arrays.asList(
             "alipay.antforest.forest.h5.queryHomePage",
             "alipay.antforest.forest.h5.queryFriendHomePage",
-            "alipay.antforest.forest.h5.queryEnergyRanking",
+            // 好友榜实际走 antmember 前缀（见 AntForestRpcCall#queryEnergyRanking），
+            // 写成 antforest 时白名单不命中，整条好友能量仍会被「主页与状态」的 320 次预算拦死。
+            "alipay.antmember.forest.h5.queryEnergyRanking",
             "alipay.antforest.forest.h5.fillUserRobFlag",
+            // 能量明细分页（pagingQueryEnergyRecord）只做当日入账校准：被预算拦下会让今日统计
+            // 整天停在旧值，与「收能量」主链路同属不该被预算锁死的一类。
+            "alipay.antmember.forest.h5.pagingQueryEnergyRecord",
             "alipay.antmember.forest.h5.collectEnergy"));
 
     private ForestRequestGate() {
@@ -260,8 +265,8 @@ public final class ForestRequestGate {
             return MemberResultPolicy.Outcome.ALREADY_DONE;
         }
         if (all.contains("TIMEOUT") || all.contains("NETWORK") || all.contains("SYSTEM_ERROR")
-                || all.contains("3000") || all.contains("500") || all.contains("502")
-                || all.contains("503") || all.contains("504") || all.contains("网络")
+                || hasCode(jo, "3000") || hasCode(jo, "500") || hasCode(jo, "502")
+                || hasCode(jo, "503") || hasCode(jo, "504") || all.contains("网络")
                 || all.contains("超时") || all.contains("系统异常") || all.contains("系统出错")
                 || all.contains("并发") || all.contains("稍后再试") || all.contains("稍后重试")
                 || all.contains("请稍后")) {

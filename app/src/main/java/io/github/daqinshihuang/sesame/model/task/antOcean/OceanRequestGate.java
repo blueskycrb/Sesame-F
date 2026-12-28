@@ -49,7 +49,12 @@ public final class OceanRequestGate {
             new MemberActionPacer(MAX_ROUND_REQUESTS, MIN_INTERVAL_MS, JITTER_MS, MAX_CONSECUTIVE_FAILURES),
             new MemberLoopGuard(MAX_ROUND_REQUESTS, 20, DEFAULT_MAX_ATTEMPTS_PER_KEY,
                     MAX_CONSECUTIVE_FAILURES, 3),
-            OceanBudget::consume);
+            OceanBudget::consume,
+            null,
+            new java.util.HashSet<>(java.util.Arrays.asList(
+                    "alipay.antocean.ocean.h5.queryOceanStatus",
+                    "alipay.antocean.ocean.h5.queryHomePage",
+                    "alipay.antocean.ocean.h5.cleanOcean")));
 
     private OceanRequestGate() {
     }
@@ -68,13 +73,16 @@ public final class OceanRequestGate {
     /**
      * 请求前门控：未熔断 + 同 key 本轮尝试未超上限 + 对应分类每日预算未超限。
      *
+     * <p>状态/首页/清理这三个接口是模块唯一入口：预算打满时若连它们一起拒绝，
+     * 整轮会因「读不到状态」直接返回，日志只剩「本轮无操作、RPC 0 次」。故它们不吃每日预算。
+     *
      * @param key      RPC 方法 + 关键参数（如 taskType / userId / pageNum / imageId）
      * @param category {@code MemberActionBudget.CAT_OCEAN_*} 分类
      */
     public static boolean allow(String key, String category) {
         return !GATE.isStopped()
                 && GATE.tryRequest(key, maxAttemptsFor(category))
-                && GATE.consumeBudget(category);
+                && (GATE.isCore(key, category) || GATE.consumeBudget(category));
     }
 
     /**
