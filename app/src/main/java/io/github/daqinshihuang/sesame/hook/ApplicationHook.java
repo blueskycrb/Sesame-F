@@ -1120,6 +1120,15 @@ public class ApplicationHook {
                         }
                         Log.record("支付宝前台服务被销毁");
                         NotificationUtil.updateStatusText("支付宝前台服务被销毁");
+                        if (ModelTask.isAnyTaskRunning()) {
+                            // 退后台/熄屏时系统会停掉宿主这个后台服务。此时若照旧 destroyHandler(true)，
+                            // 会把正在跑的任务全部作废，用户再打开又被 4 小时节流拦住。
+                            // 改为等本轮任务跑完再重载；若期间进程被系统杀掉，
+                            // 下次打开由 AppOpenTrigger 的「本轮运行中」标记回退计时并立即补跑。
+                            Log.record("宿主服务被销毁但任务仍在执行#延后重载，不中断本轮");
+                            scheduleDeferredTeardown();
+                            return;
+                        }
                         destroyHandler(true);
                         FriendWatch.unload();
                         Statistics.unload();
@@ -3154,6 +3163,51 @@ public class ApplicationHook {
             return bridge == null ? RPC_NOT_READY_RESPONSE : bridge.requestRawEnvelope(method, envelopeJson);
         }
         return response;
+    }
+
+    /** 延后重载的防重入标记：宿主服务在任务执行中被销毁时只排一条等待线程 */
+    private static final AtomicBoolean deferredTeardownPending = new AtomicBoolean(false);
+
+    /**
+     * 宿主服务（RuntimePowerService）在任务执行中被销毁（退后台/熄屏常见）时，
+     * 延后到本轮任务结束再做销毁与重载，避免把正在跑的一轮整轮作废。
+     * <p>等待期间进程若被系统杀掉，本轮标记会留下，下次打开支付宝立即补跑。
+     */
+    private static void scheduleDeferredTeardown() {
+        if (!deferredTeardownPending.compareAndSet(false, true)) {
+            return;
+        }
+        Thread t = new Thread(() -> {
+            try {
+                long deadline = System.currentTimeMillis() + 30L * 60L * 1000L;
+                while (ModelTask.isAnyTaskRunning() && System.currentTimeMillis() < deadline) {
+                    try {
+                        Thread.sleep(1000L);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                }
+                if (ModelTask.isAnyTaskRunning()) {
+                    Log.record("延后重载超时#任务仍在执行，继续保持当前环境");
+                    return;
+                }
+                Log.record("本轮任务已结束#执行延后重载");
+                destroyHandler(true);
+                FriendWatch.unload();
+                Statistics.unload();
+                ApplicationHook hook = self;
+                if (hook != null) {
+                    hook.restartSelf(true);
+                }
+            } catch (Throwable th) {
+                Log.err(TAG, "deferred teardown err:", th);
+            } finally {
+                deferredTeardownPending.set(false);
+            }
+        }, "Sesame-DeferredTeardown");
+        t.setDaemon(true);
+        t.start();
     }
 
     /**

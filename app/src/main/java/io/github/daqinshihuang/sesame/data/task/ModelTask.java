@@ -288,6 +288,12 @@ public abstract class ModelTask extends Model {
                     ConcurrencyGate.release();
                 }
                 NotificationUtil.trackTaskEnd(task.getName());
+                // 本轮最后一个任务收尾：清掉「本轮运行中」标记，让 4 小时节流恢复正常；
+                // 被中断（标记已改成已中断）则保留，下次打开支付宝立即补跑
+                try {
+                    io.github.daqinshihuang.sesame.hook.AppOpenTrigger.onTaskFinished();
+                } catch (Throwable ignored) {
+                }
                 // 云备份：本轮任务全部跑完后自动补一次备份（内部会再等 90 秒确认真的空闲）
                 io.github.daqinshihuang.sesame.hook.ApplicationHook.scheduleCloudBackupAfterTasks();
                 Log.unbindThreadAccountLabel();
@@ -676,6 +682,11 @@ public abstract class ModelTask extends Model {
             Log.record("打开支付宝：自动切号中，本次不触发");
             return;
         }
+        // 上一轮任务还在执行：不要再触发第二轮（退后台再回来、熄屏亮屏都会走到前台事件）
+        if (isAnyTaskRunning()) {
+            Log.record("打开支付宝：上一轮任务仍在执行，跳过重复触发");
+            return;
+        }
         // 4 小时节流 + 执行权申请（原子）：不足则整轮不跑，且不会与冷启动链路重复触发
         if (!io.github.daqinshihuang.sesame.hook.AppOpenTrigger.tryAcquire()) {
             long remainMin = io.github.daqinshihuang.sesame.hook.AppOpenTrigger.remainingMs() / 60_000L;
@@ -685,6 +696,8 @@ public abstract class ModelTask extends Model {
             return;
         }
         Log.record("打开支付宝：已间隔配置的触发周期，开始执行任务");
+        // 记下「本轮运行中」：进程被杀或本轮被中断时标记会留下，下次打开立即补跑
+        io.github.daqinshihuang.sesame.hook.AppOpenTrigger.beginRound(UserIdMap.getCurrentUid());
 
         FriendOperationBus.onRoundStart();
         NotificationUtil.startRound();
@@ -734,6 +747,11 @@ public abstract class ModelTask extends Model {
             }
         } finally {
             roundDispatching.decrementAndGet();
+            // 全部任务被跳过 / 同步任务已跑完时本轮即结束；异步任务还在跑则等最后一个任务收尾再清标记
+            try {
+                io.github.daqinshihuang.sesame.hook.AppOpenTrigger.onDispatchFinished();
+            } catch (Throwable ignored) {
+            }
         }
     }
 
@@ -778,6 +796,18 @@ public abstract class ModelTask extends Model {
     }
 
     public static void stopAllTask() {
+        // 正在跑的一轮被整轮叫停（重载/切号/宿主服务销毁等）：把「本轮运行中」标记改成已中断，
+        // 下次打开支付宝时回退 4 小时计时并立即补跑，而不是把中断的一轮当成刚跑过
+        if (isAnyTaskRunning()) {
+            try {
+                boolean screenOn = io.github.daqinshihuang.sesame.hook.AppOpenTrigger.isScreenOn();
+                boolean foreground = io.github.daqinshihuang.sesame.hook.AppOpenTrigger.isHostForeground();
+                io.github.daqinshihuang.sesame.hook.AppOpenTrigger.markRoundInterrupted(
+                        "任务被停止[" + (screenOn ? "屏幕亮" : "屏幕熄灭")
+                                + "/" + (foreground ? "前台" : "后台") + "]");
+            } catch (Throwable ignored) {
+            }
+        }
         for (Model model : getModelArray()) {
             if (model != null) {
                 try {

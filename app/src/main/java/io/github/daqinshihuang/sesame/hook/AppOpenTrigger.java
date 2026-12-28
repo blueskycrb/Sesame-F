@@ -33,6 +33,15 @@ public final class AppOpenTrigger {
     private static final long DEFAULT_INTERVAL_MS = 4L * 60L * 60L * 1000L;
     /** 上次触发的时间戳文件（设备级，不按账号） */
     private static final String LAST_RUN_FILE = "app_open_last_run.txt";
+    /**
+     * 本轮执行状态文件：一轮开始时写入「运行中」，全部任务正常收尾后删除。
+     * <p>进程被系统回收、或退后台/熄屏时宿主服务被销毁导致本轮被中断，这个文件会留下来：
+     * 下次打开支付宝据此判定「上一轮没跑完」，回退 4 小时节流计时并立即补跑，
+     * 而不是把被中断的一轮当成「刚跑过」继续等 4 小时。
+     */
+    private static final String ROUND_FILE = "app_open_round.txt";
+    private static final int ROUND_RUNNING = 1;
+    private static final int ROUND_INTERRUPTED = 2;
 
     /** 当前配置的最小触发间隔（毫秒），范围 1~72 小时，非法值回落默认 4 小时。 */
     public static long intervalMs() {
@@ -91,7 +100,20 @@ public final class AppOpenTrigger {
 
                     @Override
                     public void onActivityPaused(Activity activity) {
-                        resumedCount = Math.max(0, resumedCount - 1);
+                        int before = resumedCount;
+                        resumedCount = Math.max(0, before - 1);
+                        // 1 → 0：应用整体退到后台（熄屏也会走到这里）。只记录，不停止任务：
+                        // 任务线程继续跑，后续若宿主服务被系统停掉也由 ApplicationHook 延后重载。
+                        if (before == 1 && resumedCount == 0) {
+                            try {
+                                if (ModelTask.isAnyTaskRunning()) {
+                                    io.github.daqinshihuang.sesame.util.Log.record("应用退到后台"
+                                            + (isScreenOn() ? "" : "/屏幕熄灭")
+                                            + "，任务继续执行不中断");
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
                     }
 
                     @Override
@@ -202,8 +224,10 @@ public final class AppOpenTrigger {
      * 原子地「申请本轮执行权」：距上次执行已满配置间隔则落时间戳并返回 true，
      * 否则返回 false。冷启动链路与前台事件可能并发，用 synchronized 保证
      * 同一时刻只有一个线程拿到执行权，避免重复跑两轮。
+     * <p>申请前先检查上一轮是否被中断：被中断的一轮不算「跑过」，回退计时立即补跑。
      */
     public static synchronized boolean tryAcquire() {
+        recoverInterruptedIfNeeded();
         if (!isIntervalPassed()) {
             return false;
         }
@@ -218,6 +242,196 @@ public final class AppOpenTrigger {
             return 0L;
         }
         return Math.max(0L, intervalMs() - (System.currentTimeMillis() - last));
+    }
+
+    // ==================== 本轮中断识别与补跑 ====================
+
+    /** 当前进程 pid，用来判断「运行中」标记是不是上一次进程留下的。 */
+    private static int currentPid() {
+        try {
+            return android.os.Process.myPid();
+        } catch (Throwable t) {
+            return -1;
+        }
+    }
+
+    private static File roundFile() {
+        return new File(FileUtil.MAIN_DIRECTORY_FILE, ROUND_FILE);
+    }
+
+    /** 读取本轮状态文件；格式：state|pid|startedAt|uid|reason，非法或不存在返回 null。 */
+    private static String[] readRound() {
+        try {
+            File f = roundFile();
+            if (!f.exists()) {
+                return null;
+            }
+            String s = FileUtil.readFromFile(f).trim();
+            if (s.isEmpty()) {
+                return null;
+            }
+            String[] parts = s.split("\\|", 5);
+            if (parts.length < 4) {
+                f.delete();
+                return null;
+            }
+            Integer.parseInt(parts[0]);
+            Integer.parseInt(parts[1]);
+            Long.parseLong(parts[2]);
+            return parts;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** 本轮开始：写入「运行中」标记。 */
+    public static synchronized void beginRound(String uid) {
+        try {
+            String line = ROUND_RUNNING + "|" + currentPid() + "|" + System.currentTimeMillis()
+                    + "|" + (uid == null ? "" : uid) + "|";
+            FileUtil.write2File(line, roundFile());
+        } catch (Throwable t) {
+            io.github.daqinshihuang.sesame.util.Log.printStackTrace(TAG + ".beginRound", t);
+        }
+    }
+
+    /**
+     * 本轮被停止/重载/切号中断：把「运行中」标记改成「已中断」。
+     * <p>只把运行中的标记降级为已中断，不会覆盖已经中断/已完成的记录。
+     */
+    public static synchronized void markRoundInterrupted(String reason) {
+        try {
+            String[] parts = readRound();
+            if (parts == null || Integer.parseInt(parts[0]) != ROUND_RUNNING) {
+                return;
+            }
+            String safeReason = reason == null ? "" : reason.replace("|", "/").replace("\n", " ").replace("\r", " ");
+            String line = ROUND_INTERRUPTED + "|" + parts[1] + "|" + parts[2] + "|" + parts[3] + "|" + safeReason;
+            FileUtil.write2File(line, roundFile());
+        } catch (Throwable t) {
+            io.github.daqinshihuang.sesame.util.Log.printStackTrace(TAG + ".markRoundInterrupted", t);
+        }
+    }
+
+    /** 本轮所有任务已正常结束：清掉标记，让 4 小时节流照常生效。 */
+    public static synchronized void markRoundCompleted() {
+        try {
+            String[] parts = readRound();
+            if (parts != null && Integer.parseInt(parts[0]) == ROUND_RUNNING) {
+                File f = roundFile();
+                if (f.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    f.delete();
+                }
+            }
+        } catch (Throwable t) {
+            io.github.daqinshihuang.sesame.util.Log.printStackTrace(TAG + ".markRoundCompleted", t);
+        }
+    }
+
+    /** 单个任务收尾后调用：若本轮已没有任务在跑且未被标记中断，则视为本轮正常结束。 */
+    public static void onTaskFinished() {
+        try {
+            if (ModelTask.isAnyTaskRunning()) {
+                return;
+            }
+            markRoundCompleted();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 派发循环结束后调用：任务全被跳过或同步任务已跑完时，同样视为本轮结束。 */
+    public static void onDispatchFinished() {
+        try {
+            if (ModelTask.isAnyTaskRunning()) {
+                return;
+            }
+            markRoundCompleted();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * 检查上一轮是否被中断（进程被杀/宿主服务销毁/退后台熄屏），是则回退节流计时。
+     *
+     * @return true 表示已按中断处理并重置了计时，本轮应立即补跑
+     */
+    public static synchronized boolean recoverInterruptedIfNeeded() {
+        try {
+            String[] parts = readRound();
+            if (parts == null) {
+                return false;
+            }
+            int state = Integer.parseInt(parts[0]);
+            int pid = Integer.parseInt(parts[1]);
+            long startedAt = Long.parseLong(parts[2]);
+            String reason = parts.length > 4 ? parts[4] : "";
+            boolean interrupted = false;
+            String why = reason;
+            if (state == ROUND_INTERRUPTED) {
+                interrupted = true;
+                if (why == null || why.isEmpty()) {
+                    why = "任务被停止";
+                }
+            } else if (pid != currentPid()) {
+                // 标记是上一个进程写的：上一轮跑到一半进程被系统回收了
+                interrupted = true;
+                why = "上次进程被系统回收（熄屏/退后台被清理）";
+            } else if (!ModelTask.isAnyTaskRunning() && System.currentTimeMillis() - startedAt > 3000L) {
+                // 同一进程里标记仍是运行中却已无任务在跑：异常收尾没清掉标记
+                interrupted = true;
+                why = "任务异常结束";
+            }
+            if (!interrupted) {
+                return false;
+            }
+            clearLastRun();
+            File f = roundFile();
+            if (f.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                f.delete();
+            }
+            io.github.daqinshihuang.sesame.util.Log.record(
+                    "检测到上次执行被中断（" + why + "），已重置触发计时，本轮立即补跑");
+            return true;
+        } catch (Throwable t) {
+            io.github.daqinshihuang.sesame.util.Log.printStackTrace(TAG + ".recoverInterrupted", t);
+            return false;
+        }
+    }
+
+    /** 清掉上次触发时间戳（视为从未执行），让本轮立刻可跑。 */
+    private static void clearLastRun() {
+        try {
+            File f = new File(FileUtil.MAIN_DIRECTORY_FILE, LAST_RUN_FILE);
+            if (f.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                f.delete();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    // ==================== 宿主前后台与熄屏识别 ====================
+
+    /** 当前宿主是否在前台（有 resumed 的 Activity）。 */
+    public static boolean isHostForeground() {
+        return resumedCount > 0;
+    }
+
+    /** 当前屏幕是否点亮（取不到时按点亮处理，避免误判）。 */
+    public static boolean isScreenOn() {
+        try {
+            android.content.Context ctx = ApplicationHook.getContext();
+            if (ctx == null) {
+                return true;
+            }
+            android.os.PowerManager pm = (android.os.PowerManager) ctx.getSystemService(
+                    android.content.Context.POWER_SERVICE);
+            return pm == null || pm.isInteractive();
+        } catch (Throwable t) {
+            return true;
+        }
     }
 
     // ==================== 每日一次标记（森林除外）====================
