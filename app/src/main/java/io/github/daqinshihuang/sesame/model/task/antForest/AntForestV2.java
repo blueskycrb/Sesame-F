@@ -1002,6 +1002,108 @@ public class AntForestV2 extends ModelTask {
         }
     }
 
+    /**
+     * 轻量收能量：只收自己与好友能量，不跑浇水/任务/道具/乐园/1V1 等其他森林步骤。
+     * <p>供「打开支付宝」满足触发间隔时的独立收能量检查使用（森林整轮每日一次之外，
+     * 让自己与好友能量一天可多收几次）；收完同样输出本轮收能量小结。
+     */
+    public void collectEnergyOnly() {
+        boolean prioritySwitchedToTeam = false;
+        try {
+            ForestRequestGate.beginRound();
+            taskCount.set(0);
+            selfId = UserIdMap.getCurrentUid();
+            hasErrorWait = false;
+            roundCollected = 0;
+            AntForestEnergy.resetSkipReason();
+            // 组队优先：与整轮一致，先切到组队模式再收（个人能量在 mainMember 里）
+            if (teamPriority != null && teamPriority.getValue()) {
+                if (AntForestTeam.updateUserConfiginTeam(true)) {
+                    prioritySwitchedToTeam = true;
+                    Status.flagToday(AntForestTeam.FLAG_TEAM_MODE_SWITCHED);
+                }
+            }
+            // 1) 自己能量
+            JSONObject selfHomeObject = energy.collectSelfEnergy();
+            if (selfHomeObject == null) {
+                AntForestEnergy.noteSkipReason("自己首页查询失败");
+            }
+            // 2) 好友能量（好友榜 + 分页好友）
+            if (!TaskCommon.isForestRestricted()) {
+                JSONObject friendsObject = null;
+                String rankRaw = AntForestRpcCall.queryEnergyRanking();
+                if (rankRaw != null && !rankRaw.trim().isEmpty()) {
+                    try {
+                        friendsObject = new JSONObject(rankRaw);
+                    } catch (Throwable ignored) {
+                    }
+                }
+                // 好友榜偶发空响应：补查一次再判失败
+                if (friendsObject == null && !ForestRequestGate.isStopped()) {
+                    ForestRequestGate.pause(1200L);
+                    rankRaw = AntForestRpcCall.queryEnergyRanking();
+                    if (rankRaw != null && !rankRaw.trim().isEmpty()) {
+                        try {
+                            friendsObject = new JSONObject(rankRaw);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+                if (friendsObject != null && MessageUtil.checkResultCode(TAG, friendsObject)) {
+                    FriendWatch.updateEnergySummation(friendsObject);
+                    energy.collectFriendsEnergy(friendsObject, "ordinary");
+                    int pos = 20;
+                    List<String> idList = new ArrayList<>();
+                    JSONArray totalDatas = friendsObject.getJSONArray("totalDatas");
+                    while (pos < totalDatas.length()) {
+                        if (ForestRequestGate.isStopped()) {
+                            break;
+                        }
+                        JSONObject friend = totalDatas.getJSONObject(pos);
+                        idList.add(friend.getString("userId"));
+                        pos++;
+                        if (pos % 20 == 0) {
+                            energy.collectFriendsEnergy(idList, "ordinary");
+                            idList.clear();
+                        }
+                    }
+                    if (!idList.isEmpty()) {
+                        energy.collectFriendsEnergy(idList, "ordinary");
+                    }
+                } else {
+                    String why = "好友榜查询失败["
+                            + (friendsObject == null ? "无响应" : TaskAlternative.describe(friendsObject)) + "]";
+                    Log.record("好友能量⚠️" + why + "#本轮好友能量未收取");
+                    AntForestEnergy.noteSkipReason(why);
+                }
+            } else {
+                Log.record("好友能量⚠️森林已封禁，本轮跳过好友能量");
+                AntForestEnergy.noteSkipReason("森林封禁");
+            }
+            // 3) 收完好友后再收一次自己（与整轮一致：可能有新气泡）
+            energy.collectSelfEnergy();
+        } catch (Throwable t) {
+            Log.err(TAG, "collectEnergyOnly err:", t);
+        } finally {
+            int collectedThisRound = roundCollected;
+            if (collectedThisRound > 0) {
+                Log.record("森林收能量✅合计" + collectedThisRound + "g（自己+好友）");
+            } else {
+                String why = AntForestEnergy.skipReason();
+                Log.record("森林收能量⚠️0g" + (why.isEmpty()
+                        ? "#自己与好友都没有可收气泡（可能真的没有能量或已收完）"
+                        : "#原因：" + why));
+            }
+            Statistics.save();
+            FriendWatch.save();
+            if (prioritySwitchedToTeam) {
+                if (AntForestTeam.updateUserConfiginTeam(false)) {
+                    Status.clearFlag(AntForestTeam.FLAG_TEAM_MODE_SWITCHED);
+                }
+            }
+        }
+    }
+
     /** 手动执行一次 6 秒拼手速；模式关闭时按上游语义回落到兼容模式。 */
     public void manualWhackMole(int games) {
         try {

@@ -747,6 +747,16 @@ public abstract class ModelTask extends Model {
                     Log.err("ModelTask", "打开支付宝触发失败:" + task.getName(), t);
                 }
             }
+            // 森林「收能量」轻量检查（不占森林每日一次名额）：
+            // 今日森林整轮已跑过时，每次满足触发间隔的打开支付宝都单独收一次「自己+好友」能量
+            // （只收能量，不跑浇水/任务/道具/乐园等森林其他步骤；一天可多次）。
+            if (io.github.daqinshihuang.sesame.hook.AppOpenTrigger.isDailyDone(ModelGroup.FOREST)) {
+                try {
+                    io.github.daqinshihuang.sesame.model.task.antForest.ForestEnergyCheck.checkAndCollect("打开支付宝");
+                } catch (Throwable t) {
+                    Log.err("ModelTask", "打开支付宝触发森林收能量检查失败", t);
+                }
+            }
             // 庄园「投喂小鸡」轻量检查（不占 5 个活动的每日一次名额）：
             // 今日庄园整轮已跑过时，每次满足触发间隔的打开支付宝都单独查一次庄园状态，
             // 检测「有没有饲料」与「小鸡是否需要喂食」，两样都满足才投喂（一天可多次）。
