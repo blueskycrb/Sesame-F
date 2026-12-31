@@ -16,6 +16,7 @@ import io.github.daqinshihuang.sesame.model.normal.base.BaseModel;
 import io.github.daqinshihuang.sesame.model.task.friend.FriendOperationBus;
 import io.github.daqinshihuang.sesame.rpc.RpcStats;
 import io.github.daqinshihuang.sesame.util.Log;
+import io.github.daqinshihuang.sesame.util.ModuleStats;
 import io.github.daqinshihuang.sesame.util.NotificationUtil;
 import io.github.daqinshihuang.sesame.util.RunGeneration;
 import io.github.daqinshihuang.sesame.util.StringUtil;
@@ -78,6 +79,9 @@ public abstract class ModelTask extends Model {
 
     /** 执行槽（只限本实例；重载后是新对象，跨实例靠代际令牌在检查点退出）：抢不到即放弃，不用实例锁 */
     private final AtomicBoolean running = new AtomicBoolean(false);
+
+    /** 「上一代未退出」日志节流时间戳：调度每 500ms 重试一次，只在 60 秒内记首条 */
+    private volatile long lastStaleSkipLogAt = 0L;
 
     private static final int MODEL_COUNT = Math.max(getModelArray().length, 1);
 
@@ -193,6 +197,9 @@ public abstract class ModelTask extends Model {
             long myGen = run == null ? task.generation : run.generation;
             run.thread = Thread.currentThread();
             run.started = true;
+            // 单模块执行超时兜底：正常模块几十秒到几分钟，真卡在某个不返回的调用时
+            // 以往会一直占着执行槽（实测海洋卡过整 1 小时，期间整轮都没法继续）
+            scheduleRoundWatchdog(task, run, myGen);
             // 绑定本代令牌：本线程的 sleep / RPC 入口据此感知作废
             RunGeneration prevGen = RunGeneration.bind(myGen, () -> task.generation);
             // 绑定本线程的账号简称：切号后全局简称会变成新账号，
@@ -247,6 +254,8 @@ public abstract class ModelTask extends Model {
                 boolean unresolved = Log.isUnresolved();
                 TodayLedger.finish(ledgerEntry, ledgerState,
                         ledgerCostMs, ledgerReason, actions, unresolved);
+                // 当日累计：轮数、结果与净耗时（台账只留最近一轮，这里留全天）
+                ModuleStats.record(task.getName(), ledgerState, ledgerCostMs);
                 ledgerScope.close();
                 // 作废期间被静音的错误日志条数一并报告，避免真故障无声丢失
                 int dropped = Log.takeDroppedStaleLogCount();
@@ -269,26 +278,47 @@ public abstract class ModelTask extends Model {
                 }
                 RpcStats.end(rpcSession);
                 Log.endModule(prevModule);
-                // 打开支付宝触发的活动：只有本轮正常跑完且未被代际作废才写「今日已执行」。
-                // 进程被杀（划掉后台）不会进入收尾逻辑，取消（代际递增）或抛异常也不写标记，
-                // 标记保持未写，下次（过了触发间隔）打开支付宝会重新执行这些活动。
-                // 5 个活动统一「每天只跑一次」：只要本轮正常收尾就写每日标记，即使还有个别
-                // 未领取/待复核项也不再整轮重跑（重复跑整轮会把游戏任务等再拉一遍，影响账号质量）；
-                // 漏领项靠单轮内的补领逻辑处理，或等次日下一轮。
+                // 打开支付宝触发的活动：只有本轮正常跑完且未被代际作废才计入当日尝试。
+                // 进程被杀（划掉后台）不会进入收尾逻辑，取消（代际递增）或抛异常也不计数，
+                // 下次（过了触发间隔）打开支付宝会继续补跑这个活动。
+                // 每日标记写入规则：
+                //   - 本轮 ✅ 完成 / ✅ 无操作（没有待完成、待领取项）→ 写「今日已完成」标记，进入下一个活动；
+                //   - 本轮 ⏳ 仍有待完成/待领取 → 不写标记，下次打开支付宝继续补跑同一个活动；
+                //     最多尝试 MAX_ATTEMPTS_PER_DAY（首轮+2次补跑）次，达到上限才写标记跳过，
+                //     避免被限流/冷却卡住时一天反复撞同一个接口。
                 if (completedNormally && run.markDailyOnDone && task.generation == myGen) {
                     try {
-                        io.github.daqinshihuang.sesame.hook.AppOpenTrigger.markDailyDone(group);
+                        int attempts = io.github.daqinshihuang.sesame.hook.AppOpenTrigger.noteAttempt(group);
+                        if (!unresolved) {
+                            io.github.daqinshihuang.sesame.hook.AppOpenTrigger.markDailyDone(group);
+                            Log.record("每日进度：" + task.getName() + "今日已完成（第 " + attempts + " 次尝试）");
+                        } else if (attempts >= io.github.daqinshihuang.sesame.hook.AppOpenTrigger.MAX_ATTEMPTS_PER_DAY) {
+                            io.github.daqinshihuang.sesame.hook.AppOpenTrigger.markDailyDone(group);
+                            Log.record("每日进度：" + task.getName() + "⏳今日补跑已达上限(" + attempts
+                                    + "次)，标记今日已完成，剩余待领取项待明日再处理");
+                        } else {
+                            Log.record("每日进度：" + task.getName() + "⏳本轮未完成，保留补跑机会（今日第 "
+                                    + attempts + "/" + io.github.daqinshihuang.sesame.hook.AppOpenTrigger.MAX_ATTEMPTS_PER_DAY
+                                    + " 次尝试），下次打开支付宝满触发间隔后继续补跑本活动");
+                        }
                     } catch (Throwable t) {
                         Log.printStackTrace(t);
                     }
                 }
                 // 身份化移除：只删本代登记的那条，避免旧代收尾误删新一代条目
                 MAIN_TASK_MAP.remove(task, run);
-                task.running.set(false);
+                // 身份化复位：被看门狗强制接管后旧代才收尾时，不能把新一代的槽清掉
+                if (task.startRun == run) {
+                    task.running.set(false);
+                }
                 // 归还全局并发闸门槽位：本任务已结束，下一个排队的模型可以起跑（排查报告 P1-5）
                 if (run != null && run.holdSlot) {
                     run.holdSlot = false;
                     ConcurrencyGate.release();
+                }
+                // 本轮最后一个模块收尾：写一行耗时 TOP 与失败/受限/风控合计，供整轮复盘
+                if (!ModelTask.isAnyTaskRunning()) {
+                    ModuleStats.logRoundSummary();
                 }
                 NotificationUtil.trackTaskEnd(task.getName());
                 // 本轮最后一个任务收尾：清掉「本轮运行中」标记，让 4 小时节流恢复正常；
@@ -443,6 +473,53 @@ public abstract class ModelTask extends Model {
         return running.get();
     }
 
+    /** 单模块最长执行时间：超过即视为卡死，作废本代让整轮继续 */
+    private static final long MODULE_RUN_TIMEOUT_MS = 30L * 60_000L;
+    /** 作废后留给旧线程的收尾时间，仍不退出就强复位执行槽 */
+    private static final long MODULE_RUN_FORCE_MS = 60_000L;
+    private static final java.util.concurrent.ScheduledExecutorService ROUND_WATCHDOG =
+            java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread thread = new Thread(r, "Sesame-RoundWatchdog");
+                thread.setDaemon(true);
+                return thread;
+            });
+
+    private static void scheduleRoundWatchdog(ModelTask task, TaskRun run, long myGen) {
+        try {
+            ROUND_WATCHDOG.schedule(() -> abortStuckRound(task, run, myGen),
+                    MODULE_RUN_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 到点仍在跑同一代：作废旧代（递增代际 + interrupt），它会在下一个检查点退出 */
+    private static void abortStuckRound(ModelTask task, TaskRun run, long myGen) {
+        try {
+            if (!task.running.get() || task.startRun != run || task.generation != myGen) {
+                return;
+            }
+            Log.record(task.getName() + "⏰单模块执行超过" + (MODULE_RUN_TIMEOUT_MS / 60_000L)
+                    + "分钟，作废本轮让后续任务继续（疑似卡在某个不返回的请求）");
+            task.stopTask();
+            ROUND_WATCHDOG.schedule(() -> forceReleaseStuck(task, run),
+                    MODULE_RUN_FORCE_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 作废后仍不退出：强复位执行槽，下一轮才能启动（旧线程下次检查点时自行结束） */
+    private static void forceReleaseStuck(ModelTask task, TaskRun run) {
+        try {
+            if (!task.running.get() || task.startRun != run) {
+                return;
+            }
+            Log.record(task.getName() + "⏰上一代仍未退出，强制释放执行槽让下一轮接管");
+            MAIN_TASK_MAP.remove(task, run);
+            task.running.set(false);
+        } catch (Throwable ignored) {
+        }
+    }
+
     private boolean waitForIdle(long timeoutMs) {
         long deadline = System.currentTimeMillis() + timeoutMs;
         while (running.get() && System.currentTimeMillis() < deadline) {
@@ -506,7 +583,13 @@ public abstract class ModelTask extends Model {
         }
         if (!running.compareAndSet(false, true)) {
             TodayLedger.skip(getName(), "上一轮尚未结束");
-            Log.record(getName() + "⏭本实例上一代未退出，本轮跳过");
+            // 上一轮没退出时，调度器每 500ms 会再试一次；逐条落盘会刷掉整屏日志（实测一小时上百条），
+            // 这里只保留每 60 秒一条，仍是「卡住了」的信号但不再淹没其它记录
+            long now = System.currentTimeMillis();
+            if (now - lastStaleSkipLogAt >= 60_000L) {
+                lastStaleSkipLogAt = now;
+                Log.record(getName() + "⏭本实例上一代未退出，本轮跳过");
+            }
             return false;
         }
         // 同步登记：线程池是异步的，若等到线程真正跑起来才登记，
@@ -665,14 +748,17 @@ public abstract class ModelTask extends Model {
 
     /**
      * 精简版：由「打开支付宝」事件触发的一轮执行。
-     * <p>与原 {@link #startAllTask()} 的区别：
+     * <p>规则：
      * <ul>
      *   <li>按配置间隔节流（appOpenIntervalHours，默认 4 小时）：距上次触发不足间隔，整轮跳过；</li>
-     *   <li>5 个活动（森林 / 海洋 / 庄园 / 农场 / 会员）每天只跑一次，跑过即落当日标记，
-     *       当天再打开支付宝只跳过，不再整轮重跑。</li>
+     *   <li>5 个活动按固定顺序（森林 → 海洋 → 庄园 → 农场 → 会员）分摊到每天前 5 次有效打开：
+     *       每次只执行「今日第一个还没完成」的那个活动，跑完并写好今日标记后，下一次打开才轮到下一个；</li>
+     *   <li>某个活动本轮以「⏳仍有待完成/待领取」收尾时不写今日标记，下次打开继续补跑同一个活动，
+     *       最多尝试 3 次（首轮 + 2 次补跑），达上限后标记今日完成进入下一个活动；</li>
+     *   <li>5 个活动今日全部完成后，之后的每次打开只做轻量检查（森林收能量 + 庄园喂鸡）。</li>
      * </ul>
      * 复用原执行链的所有前置动作（轮次序号、能量清零、配置备份、RPC 请求等），
-     * 只是把「逐模型起跑」换成带节流的版本。
+     * 只是把「逐模型起跑」换成带节流的单活动版本。
      */
     public static void startAllTaskOnAppOpen() {
         // 未登录 / 自动切号中不触发，避免跑在错误账号上
@@ -713,55 +799,45 @@ public abstract class ModelTask extends Model {
 
         roundDispatching.incrementAndGet();
         try {
-            for (Model model : getModelArray()) {
-                if (RunGeneration.isStale()) {
-                    Log.record("⏹已停止，本轮不再启动后续任务");
-                    return;
-                }
-                if (model == null || ModelType.TASK != model.getType()) {
+            // 每日五个活动按固定顺序（森林 → 海洋 → 庄园 → 农场 → 会员），
+            // 每次打开支付宝（满触发间隔）只执行其中一个：每次挑今日第一个还没完成的活动，
+            // 直到它「完全跑完」写好今日标记，下一次打开才轮到下一个活动。
+            ModelTask nextTask = null;
+            int doneCount = 0;
+            for (ModelGroup g : io.github.daqinshihuang.sesame.hook.AppOpenTrigger.DAILY_ORDER) {
+                ModelTask candidate = findTaskByGroup(g);
+                if (candidate == null || !candidate.isEnable()) {
                     continue;
                 }
-                ModelTask task = (ModelTask) model;
-                ModelGroup group = task.getGroup();
-
-                // 5 个活动统一每日只跑一次（森林也在内）：完成后写每日标记，
-                // 避免满足触发间隔后每次打开支付宝都把森林重复跑一遍
-                boolean dailyOnce = true;
-                if (io.github.daqinshihuang.sesame.hook.AppOpenTrigger.isDailyDone(group)) {
-                    Log.record("打开支付宝：" + task.getName() + "今日已执行，跳过");
+                if (io.github.daqinshihuang.sesame.hook.AppOpenTrigger.isDailyDone(g)) {
+                    doneCount++;
                     continue;
                 }
+                nextTask = candidate;
+                break;
+            }
+            if (nextTask != null) {
+                String name = nextTask.getName();
+                Log.record("打开支付宝：本次只执行【" + name + "】（5 个活动按打开次数依次执行，今日已完成 "
+                        + doneCount + "/5，剩余活动下次打开继续）");
                 try {
-                    // 每日活动的「今日已执行」标记不在起跑时写，而是传给任务线程：
-                    // 只有任务正常跑完后由收尾逻辑落盘。这样中途划掉后台/进程被杀时
-                    // 标记不会写，下次打开支付宝仍会重新执行，不会出现「默认跑过其实没跑」。
-                    boolean started = task.startTask(false, false, dailyOnce);
-                    if (started && !task.isSync()) {
-                        try {
-                            TimeUtil.sleep(DISPATCH_INTERVAL_MS);
-                        } catch (TaskCancelledException e) {
-                            return;
-                        }
+                    // 每日标记不在起跑时写，而是传给任务线程：只有任务正常跑完且没有待领取项由收尾逻辑落盘。
+                    // 中途划掉后台/进程被杀时标记不会写，下次打开支付宝满触发间隔后继续补跑本活动。
+                    boolean started = nextTask.startTask(false, false, true);
+                    if (!started) {
+                        Log.record("打开支付宝：【" + name + "】未能启动（未启用或上一代未退出），本次跳过");
                     }
                 } catch (Throwable t) {
-                    Log.err("ModelTask", "打开支付宝触发失败:" + task.getName(), t);
+                    Log.err("ModelTask", "打开支付宝触发失败:" + name, t);
                 }
-            }
-            // 森林「收能量」轻量检查（不占森林每日一次名额）：
-            // 今日森林整轮已跑过时，每次满足触发间隔的打开支付宝都单独收一次「自己+好友」能量
-            // （只收能量，不跑浇水/任务/道具/乐园等森林其他步骤；一天可多次）。
-            if (io.github.daqinshihuang.sesame.hook.AppOpenTrigger.isDailyDone(ModelGroup.FOREST)) {
+            } else {
+                // 五个活动今日都已完成：之后的每次打开只做轻量检查（森林收能量 + 庄园喂鸡）。
+                Log.record("打开支付宝：5 个活动今日均已完成，本次只做森林收能量/庄园喂鸡检查");
                 try {
                     io.github.daqinshihuang.sesame.model.task.antForest.ForestEnergyCheck.checkAndCollect("打开支付宝");
                 } catch (Throwable t) {
                     Log.err("ModelTask", "打开支付宝触发森林收能量检查失败", t);
                 }
-            }
-            // 庄园「投喂小鸡」轻量检查（不占 5 个活动的每日一次名额）：
-            // 今日庄园整轮已跑过时，每次满足触发间隔的打开支付宝都单独查一次庄园状态，
-            // 检测「有没有饲料」与「小鸡是否需要喂食」，两样都满足才投喂（一天可多次）。
-            // 若本轮庄园整轮会跑（今日标记未写），由庄园任务内部投喂，这里不重复检查。
-            if (io.github.daqinshihuang.sesame.hook.AppOpenTrigger.isDailyDone(ModelGroup.FARM)) {
                 try {
                     io.github.daqinshihuang.sesame.model.task.antFarm.FarmFeedCheck.checkAndFeed("打开支付宝");
                 } catch (Throwable t) {
@@ -776,6 +852,23 @@ public abstract class ModelTask extends Model {
             } catch (Throwable ignored) {
             }
         }
+    }
+
+    /** 按分组查找已注册的任务实例（用于「每次打开只跑一个活动」的顺序调度）。 */
+    private static ModelTask findTaskByGroup(ModelGroup group) {
+        if (group == null) {
+            return null;
+        }
+        for (Model model : getModelArray()) {
+            if (model == null || ModelType.TASK != model.getType()) {
+                continue;
+            }
+            ModelTask task = (ModelTask) model;
+            if (group.equals(task.getGroup())) {
+                return task;
+            }
+        }
+        return null;
     }
 
     /**

@@ -284,6 +284,20 @@ fun TodayReportScreen(activity: MiuixTodayActivity) {
             }
 
             Spacer(Modifier.height(12.dp))
+            // 当日耗时/失败率：宿主已按累计耗时倒序，页面只取前几项，不自己再排序
+            val moduleStats = snapshot?.moduleStats.orEmpty()
+            SmallTitle(text = "耗时·失败率·${moduleStats.size}个")
+            CardColumn {
+                if (moduleStats.isEmpty()) {
+                    CompactRow(title = "暂无统计", value = "跑完一轮后在这里看耗时 TOP")
+                } else {
+                    moduleStats.take(5).forEachIndexed { index, stat ->
+                        ModuleStatRow(index + 1, stat)
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(12.dp))
             val cooldowns = report?.cooldowns.orEmpty()
             SmallTitle(text = "接口冷却·${cooldowns.size}个")
             CardColumn {
@@ -539,8 +553,43 @@ private fun CompactRow(
     }
 }
 
-/** 模块状态的颜色：运行中用主色，异常用 error，跳过/完成用次要色 */
+/** 当日统计的一行：模块名 + 轮数/累计耗时，第二行只列异常项，短到不挤标题。 */
 @Composable
+private fun ModuleStatRow(index: Int, stat: TodayReportClient.ModuleStat) {
+    val failed = stat.failed + stat.cancelled
+    val hasIssue = failed > 0 || stat.restricted > 0 || stat.risk > 0
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = "$index. ${stat.name}",
+                color = MiuixTheme.colorScheme.onBackground,
+                fontSize = 14.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                text = "${stat.runs}轮 · ${costOf(stat.totalMs)}",
+                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                fontSize = 12.sp
+            )
+        }
+        val extras = ArrayList<String>(4)
+        if (stat.avgMs > 0) extras.add("均${costOf(stat.avgMs)}")
+        if (stat.runs > 0) extras.add("失败$failed/${stat.runs}")
+        if (stat.restricted > 0) extras.add("受限${stat.restricted}")
+        if (stat.risk > 0) extras.add("1009×${stat.risk}")
+        if (extras.isNotEmpty()) {
+            Text(
+                text = extras.joinToString("・"),
+                color = if (hasIssue) MiuixTheme.colorScheme.error else MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                fontSize = 11.sp
+            )
+        }
+    }
+}
+
+/** 模块状态的颜色：运行中用主色，异常用 error，跳过/完成用次要色 */@Composable
 private fun moduleColor(module: TodayReportClient.Module): Color = when (module.state) {
     "running" -> MiuixTheme.colorScheme.primary
     "failed", "cancelled" -> MiuixTheme.colorScheme.error

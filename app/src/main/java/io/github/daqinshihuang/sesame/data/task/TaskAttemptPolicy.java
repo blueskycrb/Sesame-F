@@ -42,6 +42,8 @@ public class TaskAttemptPolicy {
 
     /** 当日已尝试标记前缀，实际键为 {@code attempt::<定位键>} */
     private static final String FLAG_PREFIX = "attempt::";
+    /** 「行为已发」（行为伪造/调用点自报，非伪申报）的当日标记前缀：同一天补跑不按兜底未生效拉黑。 */
+    private static final String BEHAVIOR_SENT_PREFIX = "attemptBehaviorSent::";
 
     /** 已交给兜底方案的记录：{定位键: 记录时间戳}，跨天留存，用于下一轮判定兜底是否生效 */
     private static final String KEY_TRIGGERED = "taskAttemptPolicy.triggeredFallback";
@@ -460,8 +462,12 @@ public class TaskAttemptPolicy {
         // 必须限定同一天：日任务次日会重新回到待办，那是新实例，据此拉黑会误伤能做的任务。
         // 可靠性依据：伪申报被服务端接受后任务会很快判定完成，故"同一天内再次出现"才是兜底没写成的可靠证据；
         // 跨天出现一律按新实例处理。
-        // 真实行为类任务不走这条：伪申报不是它的完成路径，判"兜底未生效"是错怪
-        if (isSameDayTriggered(key) && (site == null || !site.realAction) && autoBlackList(site, title)) {
+        // 真实行为类任务不走这条：伪申报不是它的完成路径，判"兜底未生效"是错怪。
+        // 例外：上一次是「行为已发」类（行为伪造/调用点自报，不是伪申报）——行为生效有延迟，
+        // 同一天再次补跑时列表可能还没确认；这类任务不按"兜底未生效"拉黑，交给当日已试标记跳过，
+        // 次日重新尝试（避免外跳/浏览类任务被永久误杀）。
+        boolean behaviorSent = Status.hasFlagToday(BEHAVIOR_SENT_PREFIX + sanitize(key));
+        if (!behaviorSent && isSameDayTriggered(key) && (site == null || !site.realAction) && autoBlackList(site, title)) {
             clearTriggered(key);
             Status.flagToday(flag);
             log.accept("任务尝试🧊兜底未生效[" + title + "]#已交自动黑名单");
@@ -526,6 +532,7 @@ public class TaskAttemptPolicy {
                 && site != null && site.forge != null && site.forge.run()) {
             markTriggered(key);
             Status.flagToday(flag);
+            Status.flagToday(BEHAVIOR_SENT_PREFIX + sanitize(key));
             return Outcome.TRIGGERED;
         }
         if (outcome == Outcome.UNSUPPORTED) {
@@ -551,6 +558,7 @@ public class TaskAttemptPolicy {
         } else if (outcome == Outcome.FORGED) {
             markTriggered(key);
             Status.flagToday(flag);
+            Status.flagToday(BEHAVIOR_SENT_PREFIX + sanitize(key));
             return Outcome.TRIGGERED;
         }
         if (outcome == Outcome.DONE) {

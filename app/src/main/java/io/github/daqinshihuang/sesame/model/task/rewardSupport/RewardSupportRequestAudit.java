@@ -13,7 +13,7 @@ import java.util.List;
  *
  * <p>检查 12 项：7 类奖励任务每日预算、独立预算文件与共享预算接口、请求闸门参数、
  * 门控与结果分级语义、暂停语义、RPC 统一入口与分类映射、主轮重置与熔断退出、固定休眠清零、
- * 循环守卫、既有业务守卫保留、测试资产与分类数 241 同步。未改基线应 0/12。
+ * 循环守卫、既有业务守卫保留、测试资产与分类数 242 同步。未改基线应 0/12。
  */
 public final class RewardSupportRequestAudit {
 
@@ -112,7 +112,7 @@ public final class RewardSupportRequestAudit {
 
         out.add(new Check("门控语义：熔断→同 key 尝试→分类预算；委托共享分级、豁免回放、单点上限不熔断整轮",
                 gate.contains("if (GATE.isStopped()) {\n            return false;\n        }")
-                        && gate.contains("return GATE.tryRequest(key, maxAttemptsFor(category)) && GATE.consumeBudget(category);")
+                        && gate.contains("return GATE.tryRequest(key, maxAttemptsFor(category))\n                && (GATE.isCore(key, category) || GATE.consumeBudget(category));")
                         && gate.contains("if (jo.optBoolean(\"serverGuardReplay\", false)) {\n            return MemberResultPolicy.Outcome.ALREADY_DONE;\n        }")
                         && gate.contains("MemberResultPolicy.Outcome shared = MemberResultPolicy.classify(jo);")
                         && gate.contains("if (jo.optString(\"errorMessage\", \"\").contains(\"访问被拒绝\")) {\n            return MemberResultPolicy.Outcome.RISK_CONTROL;\n        }")
@@ -199,7 +199,7 @@ public final class RewardSupportRequestAudit {
         boolean hasTests = new File(repoRoot, BUDGET_TEST).isFile()
                 && new File(repoRoot, AUDIT_TEST).isFile()
                 && new File(repoRoot, GATE_TEST).isFile();
-        boolean coversCats = budgetTest.contains("assertEquals(241, m.size());");
+        boolean coversCats = budgetTest.contains("assertEquals(242, m.size());");
         for (String c : NEW_CATS) {
             if (!budgetTest.contains("MemberActionBudget." + c)) {
                 coversCats = false;
@@ -210,7 +210,7 @@ public final class RewardSupportRequestAudit {
                 rpcCode.contains("return \"\";")
                         && mainCode.contains("if (strRequestString == null || strRequestString.isEmpty())")
                         && hasTests && coversCats,
-                "闸门拒绝未返回空串 / 调用方未空安全解析，或 MemberActionBudgetTest 未覆盖新分类/分类数(241)，或缺少 RewardSupportRequestAuditTest / RewardSupportGateTest"));
+                "闸门拒绝未返回空串 / 调用方未空安全解析，或 MemberActionBudgetTest 未覆盖新分类/分类数(242)，或缺少 RewardSupportRequestAuditTest / RewardSupportGateTest"));
 
         return out;
     }

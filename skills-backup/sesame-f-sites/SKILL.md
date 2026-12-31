@@ -10,11 +10,17 @@ description: Keeps the three private Sesame-F distribution sites up to date — 
 
 ## 0. 三个固定站点（不要新建站点）
 
+> 对外口径：仓库、提交信息、下载页只写「源码快照站 / 资料与 APK 站 / 测试站」，
+> 不写 site_id、域名或平台名；要指路就说「见维护者本机记录」。下面的表只在本机用。
+
 | 用途 | site_id | 地址 |
 | --- | --- | --- |
-| 源码快照 / 随源码的工具包 | `37rn0dh5jmpikppd6fm` | https://37rn0dh5jmpikppd6fm.traesite.cn |
-| 源码包 / 资料包 / 签名 APK 汇总 | `37rjmojsmme5aq9fy57` | https://37rjmojsmme5aq9fy57.traesite.cn |
-| 测试 APK（液玻实验、共存版） | `37rxc8xx2jv0ggmjtf1` | https://37rxc8xx2jv0ggmjtf1.traesite.cn |
+| 源码快照 / 随源码的工具包 | `37rn0dh5jmpikppd6fm` | https://a071624b42.traesite.cn |
+| 源码包 / 资料包 / 签名 APK 汇总 | `37rjmojsmme5aq9fy57` | https://0d334d2fea.traesite.cn |
+| 测试 APK（液玻实验、共存版） | `37rxc8xx2jv0ggmjtf1` | https://84c74224a7.traesite.cn |
+
+> 2026-12-28 起三个分发站改用随机前缀，与 site_id 同名的旧域名已失效（404）。
+> 站点显示名改为「存档页一/二/三」，平台上不再出现项目名。
 
 预览站 `37q43dluuzxc3nmzgef` 只用于预览，不用于分发。
 

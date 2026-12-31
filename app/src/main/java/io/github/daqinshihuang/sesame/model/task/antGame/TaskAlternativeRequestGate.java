@@ -65,7 +65,11 @@ public final class TaskAlternativeRequestGate {
             new MemberActionPacer(MAX_ROUND_REQUESTS, MIN_INTERVAL_MS, JITTER_MS, MAX_CONSECUTIVE_FAILURES),
             new MemberLoopGuard(MAX_ROUND_REQUESTS, 16, DEFAULT_MAX_ATTEMPTS_PER_KEY,
                     MAX_CONSECUTIVE_FAILURES, 3),
-            TaskAlternativeBudget::consume);
+            TaskAlternativeBudget::consume,
+            // 组件查询是游戏任务唯一入口：查不到组件就无从进入游戏，后续进入/首帧全部跳过
+            new java.util.HashSet<>(java.util.Collections.singletonList(
+                    MemberActionBudget.CAT_TASKALT_COMPONENT)),
+            null);
 
     /** 上一次真正发出请求的时间（毫秒）；用于自动识别新一轮。 */
     private static volatile long lastRequestAt;
@@ -107,7 +111,8 @@ public final class TaskAlternativeRequestGate {
         if (GATE.isStopped()) {
             return false;
         }
-        if (!GATE.tryRequest(key, maxAttemptsFor(category)) || !GATE.consumeBudget(category)) {
+        if (!GATE.tryRequest(key, maxAttemptsFor(category))
+                || (!GATE.isCore(key, category) && !GATE.consumeBudget(category))) {
             return false;
         }
         lastRequestAt = System.currentTimeMillis();

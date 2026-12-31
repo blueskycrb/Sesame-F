@@ -21,6 +21,7 @@ import java.util.concurrent.TimeoutException;
 
 import io.github.daqinshihuang.sesame.hook.ApplicationHook;
 import io.github.daqinshihuang.sesame.hook.AuthCodeHelper;
+import io.github.daqinshihuang.sesame.model.base.TaskRateLimiter;
 import io.github.daqinshihuang.sesame.util.Log;
 import io.github.daqinshihuang.sesame.util.Status;
 import io.github.daqinshihuang.sesame.util.TimeUtil;
@@ -571,10 +572,14 @@ public final class ReadForestTask {
             if (ForestRequestGate.isStopped()) {
                 break;
             }
+            // 失败退避：上次超时后按 2s 起翻倍放慢，成功后复位；首次调用零等待
+            TaskRateLimiter.await("Forest.readEnergy", 1000L);
             try {
                 response = ReadForestRpcCall.checkEnergy(token, VERSION, bookId, chapterId);
+                TaskRateLimiter.reportSuccess("Forest.readEnergy");
                 break;
             } catch (java.net.SocketTimeoutException e) {
+                TaskRateLimiter.reportFailure("Forest.readEnergy", 1000L);
                 ForestRequestGate.pause(1000);
             }
         }

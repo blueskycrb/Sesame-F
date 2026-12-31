@@ -11,6 +11,7 @@ import fi.iki.elonen.NanoHTTPD;
 import io.github.daqinshihuang.sesame.BuildConfig;
 import io.github.daqinshihuang.sesame.data.Model;
 import io.github.daqinshihuang.sesame.data.task.ModelTask;
+import io.github.daqinshihuang.sesame.util.ModuleStats;
 import io.github.daqinshihuang.sesame.util.ServerGuard;
 import io.github.daqinshihuang.sesame.util.Status;
 import io.github.daqinshihuang.sesame.util.TodayLedger;
@@ -156,6 +157,24 @@ public class HostReportHandler extends BaseHandler {
             counters.put("energyToday", 0);
         }
         data.put("counters", counters);
+
+        // 当日耗时/失败率统计：按累计耗时倒序，页面据此展示 TOP 与受限/1009 次数
+        List<Map<String, Object>> moduleStats = new ArrayList<>();
+        for (ModuleStats.Stat stat : ModuleStats.snapshot()) {
+            Map<String, Object> item = new HashMap<>();
+            item.put("name", stat.module);
+            item.put("runs", stat.runs);
+            item.put("done", stat.done);
+            item.put("failed", stat.failed);
+            item.put("cancelled", stat.cancelled);
+            item.put("restricted", stat.restricted);
+            item.put("risk", stat.risk);
+            item.put("totalMs", stat.totalMs);
+            item.put("maxMs", stat.maxMs);
+            item.put("avgMs", stat.avgMs());
+            moduleStats.add(item);
+        }
+        data.put("moduleStats", moduleStats);
 
         return ok(data);
     }

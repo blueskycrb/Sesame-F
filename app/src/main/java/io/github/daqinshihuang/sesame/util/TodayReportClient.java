@@ -56,6 +56,22 @@ public final class TodayReportClient {
         public int energyToday = -1;
         public final List<Module> modules = new ArrayList<>();
         public final List<Cooldown> cooldowns = new ArrayList<>();
+        /** 当日按耗时倒序的模块统计；宿主未上报时为空 */
+        public final List<ModuleStat> moduleStats = new ArrayList<>();
+    }
+
+    /** 单个模块的当日累计：轮数、结果、耗时与受限/风控次数 */
+    public static final class ModuleStat {
+        public String name = "";
+        public int runs;
+        public int done;
+        public int failed;
+        public int cancelled;
+        public int restricted;
+        public int risk;
+        public long totalMs;
+        public long maxMs;
+        public long avgMs;
     }
 
     /** 单个模块最近一次执行 */
@@ -298,6 +314,28 @@ public final class TodayReportClient {
         JSONObject counters = root.optJSONObject("counters");
         report.gameTaskToday = counters == null ? 0 : counters.optInt("gameTaskToday", 0);
         report.energyToday = counters == null ? -1 : counters.optInt("energyToday", -1);
+
+        JSONArray moduleStats = root.optJSONArray("moduleStats");
+        if (moduleStats != null) {
+            for (int i = 0; i < moduleStats.length(); i++) {
+                JSONObject item = moduleStats.optJSONObject(i);
+                if (item == null) {
+                    continue;
+                }
+                ModuleStat stat = new ModuleStat();
+                stat.name = item.optString("name", "");
+                stat.runs = item.optInt("runs", 0);
+                stat.done = item.optInt("done", 0);
+                stat.failed = item.optInt("failed", 0);
+                stat.cancelled = item.optInt("cancelled", 0);
+                stat.restricted = item.optInt("restricted", 0);
+                stat.risk = item.optInt("risk", 0);
+                stat.totalMs = item.optLong("totalMs", 0L);
+                stat.maxMs = item.optLong("maxMs", 0L);
+                stat.avgMs = item.optLong("avgMs", 0L);
+                report.moduleStats.add(stat);
+            }
+        }
         return report;
     }
 }

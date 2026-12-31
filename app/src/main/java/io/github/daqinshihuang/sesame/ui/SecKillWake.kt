@@ -51,7 +51,13 @@ object SecKillWake {
             return
         }
         runCatching {
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S
+            if (useAlarmClock()) {
+                // 闹钟式强唤醒：深睡下也几乎必定准点，代价是状态栏出现闹钟图标（默认关闭）
+                alarmManager.setAlarmClock(
+                    AlarmManager.AlarmClockInfo(at, showIntent(app)),
+                    pending
+                )
+            } else if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S
                 && !alarmManager.canScheduleExactAlarms()
             ) {
                 alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pending)
@@ -59,6 +65,22 @@ object SecKillWake {
                 alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pending)
             }
         }
+    }
+
+    /** 秒杀强唤醒开关；读不到配置时按关闭处理，避免默认弹闹钟图标。 */
+    private fun useAlarmClock(): Boolean = runCatching {
+        io.github.daqinshihuang.sesame.data.AppConfig.load().seckillAlarmClock == true
+    }.getOrDefault(false)
+
+    /** 闹钟图标点击后打开的界面（AlarmClockInfo 必须带一个 showIntent）。 */
+    private fun showIntent(context: Context): PendingIntent {
+        val intent = Intent(context, io.github.daqinshihuang.sesame.ui.miuix.MiuixMainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        var flags = PendingIntent.FLAG_UPDATE_CURRENT
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+            flags = flags or PendingIntent.FLAG_IMMUTABLE
+        }
+        return PendingIntent.getActivity(context, 1002, intent, flags)
     }
 
     /** 唤醒后按上次保存的时间点重排（次日同一时刻），闹钟只设一次也能天天生效。 */

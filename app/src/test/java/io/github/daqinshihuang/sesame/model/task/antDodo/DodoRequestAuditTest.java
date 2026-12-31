@@ -94,7 +94,7 @@ public class DodoRequestAuditTest {
                 + "    public static boolean allow(String key, String category) {\n"
                 + "        return !GATE.isStopped()\n"
                 + "                && GATE.tryRequest(key, maxAttemptsFor(category))\n"
-                + "                && GATE.consumeBudget(category);\n"
+                + "                && (GATE.isCore(key, category) || GATE.consumeBudget(category));\n"
                 + "    }\n"
                 + "    static int maxAttemptsFor(String category) {\n"
                 + "        if (MemberActionBudget.CAT_DODO_TASK.equals(category)) {\n"
@@ -278,7 +278,7 @@ public class DodoRequestAuditTest {
         write(T + "MemberActionBudgetTest.java",
                 "class MemberActionBudgetTest {\n"
                         + "    void t() {\n"
-                        + "        assertEquals(241, m.size());\n"
+                        + "        assertEquals(242, m.size());\n"
                         + "        MemberActionBudget.CAT_DODO_HOME.getClass();\n"
                         + "        MemberActionBudget.CAT_DODO_TASK.getClass();\n"
                         + "        MemberActionBudget.CAT_DODO_COLLECT.getClass();\n"

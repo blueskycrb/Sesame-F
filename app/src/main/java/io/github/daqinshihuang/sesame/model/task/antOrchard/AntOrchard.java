@@ -92,6 +92,7 @@ public class AntOrchard extends ModelTask {
     private BooleanModelField assistFriend;
     private SelectModelField assistFriendList;
     private BooleanModelField orchardChouChouLe;
+    // 助农刮刮卡功能暂时下线，保留实现供后续复用
     private BooleanModelField supportAgriScratch;
     private BooleanModelField AutoOrchardChouChouLeTaskList;
     private BooleanModelField orchardAutoHarvest;
@@ -325,7 +326,8 @@ public class AntOrchard extends ModelTask {
                 new LinkedHashSet<>(Collections.singletonList("glpg")), AlipayOrchardSeed::getList)
                 .setDependsOn("orchardAutoPlantSeedSource")
                 .setDescription("仅在种子来源选择「支付宝种子」时生效：按列表顺序找第一个勾选且有库存的种子种下"));
-        modelFields.addField(supportAgriScratch = new BooleanModelField("supportAgriScratch", "助农刮刮卡 | 自动刮卡与领奖", false));        return modelFields;
+        modelFields.addField(supportAgriScratch = new BooleanModelField("supportAgriScratch", "助农刮刮卡 | 自动刮卡与领奖", false));
+        return modelFields;
     }
 
     @Override

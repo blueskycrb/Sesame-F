@@ -261,6 +261,20 @@ public final class MiniProgramCaptureHook {
         }
     }
 
+    /**
+     * 是否处于「小程序抓包会话」：注入 H5 抓包脚本会劫持页面里的 fetch/XHR/WebSocket，
+     * 只在会话内注入；PC「抓包记录」不注入，普通 H5 页面（如蚂蚁森林）才不会每次打开都被挂一层脚本。
+     */
+    private static boolean isCaptureSessionOn() {
+        try {
+            return CapturePolicy.session(
+                    Boolean.TRUE.equals(io.github.daqinshihuang.sesame.data.AppConfig.INSTANCE.getGameAutoCapture()),
+                    Boolean.TRUE.equals(io.github.daqinshihuang.sesame.data.AppConfig.INSTANCE.getGameCaptureActive()));
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     private static boolean isMainProcess() {
         return ClassUtil.PACKAGE_NAME.equals(hostProcessName);
     }
@@ -1609,7 +1623,7 @@ public final class MiniProgramCaptureHook {
             XC_MethodHook injectHook = new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam p) {
-                    if (!isDebugOn() || p.args == null || p.args.length == 0 || p.args[0] == null) {
+                    if (!isCaptureSessionOn() || p.args == null || p.args.length == 0 || p.args[0] == null) {
                         return;
                     }
                     try {

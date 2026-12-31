@@ -11,7 +11,9 @@ import java.util.regex.Pattern;
 
 import io.github.daqinshihuang.sesame.model.normal.base.BaseModel;
 import io.github.daqinshihuang.sesame.util.Log;
+import io.github.daqinshihuang.sesame.util.ModuleStats;
 import io.github.daqinshihuang.sesame.util.TimeUtil;
+import io.github.daqinshihuang.sesame.util.TodayLedger;
 
 public class TaskCommon {
 
@@ -110,6 +112,7 @@ public class TaskCommon {
         if (moduleRestrictTips.putIfAbsent(module, text) != null) {
             return;
         }
+        ModuleStats.noteRestricted(statModuleKey(module));
         Log.record(moduleLabel(module) + "已被限制🚫（服务器提示：" + text
                 + "）；本轮跳过该模块任务，下一轮重新检测");
     }
@@ -118,6 +121,18 @@ public class TaskCommon {
     public static String moduleLabel(String module) {
         String label = MODULE_LABELS.get(module);
         return label == null ? module : label;
+    }
+
+    /**
+     * 统计口径下的模块名：优先用线程绑定的台账模块名，与耗时统计键保持一致；
+     * 没有绑定（如 RPC 线程）才退回中文标签，避免同一模块被拆成两条统计。
+     */
+    private static String statModuleKey(String module) {
+        TodayLedger.Entry entry = TodayLedger.current();
+        if (entry != null && entry.module != null && !entry.module.isEmpty()) {
+            return entry.module;
+        }
+        return moduleLabel(module);
     }
 
     /** 该模块本轮是否已受限。 */
@@ -141,6 +156,9 @@ public class TaskCommon {
         if (module == null || module.isEmpty()) {
             return;
         }
+        ModuleStats.noteRiskControl(statModuleKey(module));
+        // 命中风控即给该模块整体降速：节流键以「模块Tag.」开头，重复命中继续翻倍，5 分钟后自动恢复
+        TaskRateLimiter.reportModuleRisk(module, 1000L);
         long now = System.currentTimeMillis();
         Deque<Long> hits = riskControlHits.computeIfAbsent(module, key -> new ArrayDeque<>());
         synchronized (hits) {

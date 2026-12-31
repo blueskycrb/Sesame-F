@@ -53,7 +53,10 @@ public final class FarmRequestGate {
             new MemberActionPacer(MAX_ROUND_REQUESTS, MIN_INTERVAL_MS, JITTER_MS, MAX_CONSECUTIVE_FAILURES),
             new MemberLoopGuard(MAX_ROUND_REQUESTS, 20, DEFAULT_MAX_ATTEMPTS_PER_KEY,
                     MAX_CONSECUTIVE_FAILURES, 3),
-            FarmBudget::consume);
+            FarmBudget::consume,
+            null,
+            // 进园是庄园唯一入口：被预算拦下时 run() 直接返回，整轮 0 秒结束、当天不再进园
+            new java.util.HashSet<>(java.util.Collections.singletonList("com.alipay.antfarm.enterFarm")));
 
     private FarmRequestGate() {
     }
@@ -78,7 +81,7 @@ public final class FarmRequestGate {
     public static boolean allow(String key, String category) {
         return !GATE.isStopped()
                 && GATE.tryRequest(key, maxAttemptsFor(category))
-                && GATE.consumeBudget(category);
+                && (GATE.isCore(key, category) || GATE.consumeBudget(category));
     }
 
     /**

@@ -513,6 +513,24 @@ public final class MiniGameTaskTable {
         return appId == null ? null : TABLE.get(appId);
     }
 
+    /** 按任务标题反查已收录游戏：取标题中出现的最长游戏名，避免短名误配；未命中返回 null。 */
+    public static Game byTitle(String title) {
+        if (title == null || title.isEmpty()) {
+            return null;
+        }
+        Game best = null;
+        int bestLen = 0;
+        for (Game game : TABLE.values()) {
+            if (game.name == null || game.name.isEmpty() || game.name.length() <= bestLen
+                    || !title.contains(game.name)) {
+                continue;
+            }
+            best = game;
+            bestLen = game.name.length();
+        }
+        return best;
+    }
+
     /** 游戏版本号；未收录返回空串。 */
     public static String version(String appId) {
         Game game = get(appId);

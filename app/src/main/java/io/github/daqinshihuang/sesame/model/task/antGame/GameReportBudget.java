@@ -137,6 +137,23 @@ public final class GameReportBudget {
         return perGameDaily <= 0 || used < perGameDaily;
     }
 
+    /** 额度被拒的原因；可用时返回空串。日志里区分「单游戏」与「全局」，便于判断是谁把额度吃光。 */
+    public synchronized String denyReason(String appId, long nowMillis) {
+        if (PerformanceMode.isUnlimitedBudget()) {
+            return "";
+        }
+        roll(nowMillis);
+        String id = norm(appId);
+        if (globalDaily > 0 && total >= globalDaily) {
+            return "全局限额 " + total + "/" + globalDaily;
+        }
+        int used = used(id);
+        if (perGameDaily > 0 && used >= perGameDaily) {
+            return "单游戏限额 " + used + "/" + perGameDaily;
+        }
+        return "";
+    }
+
     /** 消耗一次配额并落盘；额度已满返回 false。 */
     public synchronized boolean tryConsume(String appId, long nowMillis) {
         if (PerformanceMode.isUnlimitedBudget()) {

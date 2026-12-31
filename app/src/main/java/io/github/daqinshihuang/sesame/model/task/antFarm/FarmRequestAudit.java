@@ -113,11 +113,11 @@ public final class FarmRequestAudit {
                 "闸门节拍/预算/尝试上限参数缺失、未按分类给同 key 上限（乐园与投喂/好友循环会被误熔断）"));
 
         out.add(new Check("门控语义：熔断→同 key 尝试→分类预算；memo=SUCCESS 判成功，上限类按收尾不熔断整轮",
-                gate.contains("return !GATE.isStopped()\n                && GATE.tryRequest(key, maxAttemptsFor(category))\n                && GATE.consumeBudget(category);")
+                gate.contains("return !GATE.isStopped()\n                && GATE.tryRequest(key, maxAttemptsFor(category))\n                && (GATE.isCore(key, category) || GATE.consumeBudget(category));")
                         && gate.contains("if (\"SUCCESS\".equalsIgnoreCase(jo.optString(\"memo\", \"\").trim())) {\n            return true;\n        }")
                         && gate.contains("if (jo.optBoolean(\"serverGuardReplay\", false)) {\n            return MemberResultPolicy.Outcome.ALREADY_DONE;\n        }")
                         && gate.contains("if (all.contains(\"1009\")")
-                        && gate.contains("if (all.contains(\"102\")")
+                        && gate.contains("if (MemberResultPolicy.codeEquals(jo, \"102\")")
                         && gate.contains("if (all.contains(\"400000040\")")
                         && gate.contains("if (all.contains(\"1004\")")
                         && gate.contains("all.contains(\"已领取\") || all.contains(\"已领完\")")
@@ -215,7 +215,7 @@ public final class FarmRequestAudit {
         boolean hasTests = new File(repoRoot, BUDGET_TEST).isFile()
                 && new File(repoRoot, AUDIT_TEST).isFile()
                 && new File(repoRoot, GATE_TEST).isFile();
-        boolean coversCats = budgetTest.contains("assertEquals(241, m.size());");
+        boolean coversCats = budgetTest.contains("assertEquals(242, m.size());");
         for (String c : NEW_CATS) {
             if (!budgetTest.contains("MemberActionBudget." + c)) {
                 coversCats = false;
@@ -224,7 +224,7 @@ public final class FarmRequestAudit {
         }
         out.add(new Check("预算测试覆盖 10 类新分类并具备庄园审计与闸门测试资产（可进 CI）",
                 hasTests && coversCats,
-                "MemberActionBudgetTest 未覆盖新分类/分类数(241)，或缺少 FarmRequestAuditTest / FarmRequestGateTest"));
+                "MemberActionBudgetTest 未覆盖新分类/分类数(242)，或缺少 FarmRequestAuditTest / FarmRequestGateTest"));
 
         return out;
     }

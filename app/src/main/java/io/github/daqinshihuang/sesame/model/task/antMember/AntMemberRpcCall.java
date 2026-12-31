@@ -6,6 +6,7 @@ import org.json.JSONObject;
 import io.github.daqinshihuang.sesame.entity.RpcEntity;
 import io.github.daqinshihuang.sesame.hook.ApplicationHook;
 import io.github.daqinshihuang.sesame.model.base.TaskAlternative;
+import io.github.daqinshihuang.sesame.model.task.sesameTree.SesameTreeRequestGate;
 import io.github.daqinshihuang.sesame.util.Log;
 import io.github.daqinshihuang.sesame.util.MessageUtil;
 import io.github.daqinshihuang.sesame.util.RandomUtil;
@@ -850,7 +851,33 @@ public class AntMemberRpcCall {
         String refer = "https://render.alipay.com/p/yuyan/180020010001269849/zmTree.html?caprMode=sync&chInfo=chInfo=ch_zmzltf__chsub_xinyongsyyingxiaowei";
         String requestData = String.format("[{\"operation\":\"%s\",\"playInfo\":\"%s\",\"refer\":\"%s\",\"extInfo\":%s}]",
                 operation, playInfo, refer, extInfoJson);
-        return ApplicationHook.requestString("alipay.promoprod.play.trigger", requestData);
+        String api = "alipay.promoprod.play.trigger";
+        String category = sesameTreeCategory(operation);
+        if (!SesameTreeRequestGate.allow(api + "|" + operation, category)) {
+            return "{}";
+        }
+        String resp;
+        try {
+            resp = ApplicationHook.requestString(api, requestData);
+        } catch (Throwable t) {
+            SesameTreeRequestGate.recordFailure();
+            SesameTreeRequestGate.sleep();
+            return "{}";
+        }
+        SesameTreeRequestGate.record(resp);
+        SesameTreeRequestGate.sleep();
+        return resp;
+    }
+
+    /** 芝麻树操作 → 预算分类：任务归 sesame.task，领奖归 sesame.claim，净化点击单独计 sesame.tree。 */
+    private static String sesameTreeCategory(String operation) {
+        if ("ZHIMA_TREE_CLEAN_AND_PUSH".equals(operation)) {
+            return MemberActionBudget.CAT_SESAME_TREE;
+        }
+        if ("RENT_GREEN_TASK_FINISH".equals(operation)) {
+            return MemberActionBudget.CAT_SESAME_CLAIM;
+        }
+        return MemberActionBudget.CAT_SESAME_TASK;
     }
 
     /**
@@ -875,7 +902,15 @@ public class AntMemberRpcCall {
      * @return RPC响应
      */
     public static String cleanSesameTreeByClick() {
-        String extInfo = "{\"clickNum\":\"1\",\"treeCode\":\"ZHIMA_TREE\"}";
+        return cleanSesameTreeByClick("ZHIMA_TREE");
+    }
+
+    /**
+     * 净化芝麻树，指定树编码
+     */
+    public static String cleanSesameTreeByClick(String treeCode) {
+        String code = StringUtil.isEmpty(treeCode) ? "ZHIMA_TREE" : StringUtil.escapeJson(treeCode);
+        String extInfo = "{\"clickNum\":\"1\",\"treeCode\":\"" + code + "\"}";
         return sesameTreeTrigger("ZHIMA_TREE_CLEAN_AND_PUSH", extInfo);
     }
 
@@ -888,7 +923,7 @@ public class AntMemberRpcCall {
         String chInfo = "ch_zmzltf__chsub_xinyongsyyingxiaowei";
         String extInfo = String.format(
                 "{\"chInfo\":\"%s\",\"stageCode\":\"send\",\"taskId\":\"%s\"}",
-                chInfo, taskId);
+                chInfo, StringUtil.escapeJson(taskId));
         return sesameTreeTrigger("RENT_GREEN_TASK_FINISH", extInfo);
     }
 
@@ -901,7 +936,7 @@ public class AntMemberRpcCall {
         String chInfo = "ch_zmzltf__chsub_xinyongsyyingxiaowei";
         String extInfo = String.format(
                 "{\"chInfo\":\"%s\",\"stageCode\":\"receive\",\"taskId\":\"%s\"}",
-                chInfo, taskId);
+                chInfo, StringUtil.escapeJson(taskId));
         return sesameTreeTrigger("RENT_GREEN_TASK_FINISH", extInfo);
     }
 

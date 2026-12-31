@@ -40,6 +40,10 @@ public class SesameApplication extends Application implements XposedServiceHelpe
         HostLogSync.init(this);
         // 云备份：闹钟不随进程存活，进程每次启动都按当前配置补排一次（开机由接收器补）
         CloudBackupScheduler.reschedule(this);
+        // 存活巡检：同样每次启动重排，覆盖首次安装与开机两条路径
+        io.github.daqinshihuang.sesame.util.LivenessCheck.schedule(this);
+        // 前台服务常驻（默认关闭）：开关打开时拉起，关闭时顺手停掉
+        io.github.daqinshihuang.sesame.ui.KeepAliveService.apply(this);
     }
 
     /**

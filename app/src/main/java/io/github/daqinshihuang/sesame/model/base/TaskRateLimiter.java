@@ -17,6 +17,8 @@ import io.github.daqinshihuang.sesame.util.TimeUtil;
  *       避免对失败/风控接口保持原节奏空撞；下一次 {@code await} 生效。</li>
  *   <li>{@link #reportSuccess(String)}：成功后复位退避，恢复基础最小间隔。</li>
  *   <li>{@link #awaitIfBackoff(String)}：只在失败退避态下补足间隔（上限 15s），正常态零等待。</li>
+ *   <li>{@link #reportModuleRisk(String, long)}：命中风控(1009)后给**整个模块**降速，
+ *       该模块所有 {@code "模块.*"} 键的 await 自动按模块间隔生效，5 分钟后自然过期。</li>
  * </ul>
  *
  * <p>key 约定：{@code "模块.接口"}，如 {@code "AntOrchard.spreadManure"}。状态为进程内内存态，
@@ -39,6 +41,27 @@ public class TaskRateLimiter {
     /** key -> 当前生效的最小间隔（失败退避后增大；无退避时为 null，取调用方传入的 base） */
     private static final ConcurrentHashMap<String, Long> BACKOFF_INTERVAL = new ConcurrentHashMap<>();
 
+    /**
+     * 模块级降速：模块 TAG -> 生效间隔与截止时刻。
+     * <p>命中风控(1009)时用，作用范围是该模块所有 {@code "模块.接口"} 键；
+     * 与键级退避取最大值，不覆盖更保守的那一个。
+     */
+    private static final ConcurrentHashMap<String, ModuleBackoff> MODULE_BACKOFF =
+            new ConcurrentHashMap<>();
+
+    /** 模块级降速的默认有效期：与 TaskCommon 的风控冷却同一量级，过期后自动恢复原节奏 */
+    private static final long MODULE_BACKOFF_WINDOW_MS = 5 * 60_000L;
+
+    private static final class ModuleBackoff {
+        final long intervalMs;
+        final long untilMs;
+
+        ModuleBackoff(long intervalMs, long untilMs) {
+            this.intervalMs = intervalMs;
+            this.untilMs = untilMs;
+        }
+    }
+
     private TaskRateLimiter() {
     }
 
@@ -53,8 +76,8 @@ public class TaskRateLimiter {
             return;
         }
         long base = minIntervalMs > 0 ? minIntervalMs : DEFAULT_MIN_INTERVAL_MS;
-        long effective = Math.min(BACKOFF_INTERVAL.getOrDefault(key, base), MAX_INTERVAL_MS);
         long now = System.currentTimeMillis();
+        long effective = effectiveInterval(key, base, now);
         Long last = LAST_CALL.get(key);
         if (last != null) {
             long wait = last + effective - now;
@@ -78,11 +101,13 @@ public class TaskRateLimiter {
         if (PerformanceMode.isCooldownOff() || key == null || key.isEmpty()) {
             return;
         }
-        Long effective = BACKOFF_INTERVAL.get(key);
-        if (effective == null) {
+        long now = System.currentTimeMillis();
+        Long backoff = BACKOFF_INTERVAL.get(key);
+        long module = moduleInterval(key, now);
+        long effective = Math.max(backoff == null ? 0L : backoff, module);
+        if (effective <= 0L) {
             return;
         }
-        long now = System.currentTimeMillis();
         Long last = LAST_CALL.get(key);
         if (last != null) {
             long wait = last + Math.min(effective, MAX_RPC_BACKOFF_MS) - now;
@@ -122,5 +147,64 @@ public class TaskRateLimiter {
         }
         LAST_CALL.remove(key);
         BACKOFF_INTERVAL.remove(key);
+    }
+
+    /**
+     * 模块命中风控(1009)后的整体降速：该模块所有 {@code "模块.接口"} 键的 await
+     * 至少等待 {@code baseIntervalMs} 的 2 倍，重复命中继续翻倍（上限 60s），5 分钟后过期。
+     *
+     * @param moduleTag     模块 TAG（与节流键的 {@code "模块."} 前缀一致），如 {@code AntFarm}
+     * @param baseIntervalMs 该模块的基础最小间隔；非正数按默认 1000ms 处理
+     */
+    public static void reportModuleRisk(String moduleTag, long baseIntervalMs) {
+        if (moduleTag == null || moduleTag.isEmpty()) {
+            return;
+        }
+        long base = baseIntervalMs > 0 ? baseIntervalMs : DEFAULT_MIN_INTERVAL_MS;
+        long now = System.currentTimeMillis();
+        MODULE_BACKOFF.compute(moduleTag, (tag, old) -> {
+            long next = old == null || old.untilMs <= now
+                    ? Math.min(base * 2, MAX_INTERVAL_MS)
+                    : Math.min(Math.max(old.intervalMs, 1L) * 2, MAX_INTERVAL_MS);
+            return new ModuleBackoff(next, now + MODULE_BACKOFF_WINDOW_MS);
+        });
+    }
+
+    /** 该模块当前是否处于风控降速期（供日志/界面观察）。 */
+    public static boolean hasModuleBackoff(String moduleTag) {
+        if (moduleTag == null || moduleTag.isEmpty()) {
+            return false;
+        }
+        ModuleBackoff backoff = MODULE_BACKOFF.get(moduleTag);
+        return backoff != null && backoff.untilMs > System.currentTimeMillis();
+    }
+
+    /** 键级退避与模块级降速取最大值；模块级已过期的不参与。 */
+    private static long effectiveInterval(String key, long base, long now) {
+        long keyInterval = BACKOFF_INTERVAL.getOrDefault(key, base);
+        long module = moduleInterval(key, now);
+        return Math.min(Math.max(keyInterval, module), MAX_INTERVAL_MS);
+    }
+
+    /** 找出作用在当前键上的模块级间隔（{@code key} 以 {@code "模块Tag."} 开头）。 */
+    static long moduleInterval(String key, long now) {
+        long interval = 0L;
+        for (java.util.Map.Entry<String, ModuleBackoff> entry : MODULE_BACKOFF.entrySet()) {
+            ModuleBackoff backoff = entry.getValue();
+            if (backoff.untilMs <= now) {
+                continue;
+            }
+            if (key.startsWith(entry.getKey() + ".") && backoff.intervalMs > interval) {
+                interval = backoff.intervalMs;
+            }
+        }
+        return interval;
+    }
+
+    /** 单测清场：清掉键级、模块级与上次放行时刻，避免用例互相影响。 */
+    static void resetStateForTest() {
+        LAST_CALL.clear();
+        BACKOFF_INTERVAL.clear();
+        MODULE_BACKOFF.clear();
     }
 }

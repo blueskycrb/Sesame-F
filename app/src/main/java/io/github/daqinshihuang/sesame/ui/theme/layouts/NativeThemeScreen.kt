@@ -1024,20 +1024,36 @@ fun SettingsTab(activity: MiuixMainActivity, openThemes: () -> Unit, themeName: 
             if (PermissionRefreshPolicy.shouldShowBatteryRequest(batteryPerm, hasPerm)) {
                 ArrowPreference(
                     title = "立即申请权限",
+                    summary = "有 root 时直接加入白名单，否则打开系统授权页",
                     onClick = {
                         val targetPackage = "com.eg.android.AlipayGphone"
                         if (!SystemSettingsPolicy.isValidPackage(targetPackage)) {
                             ToastUtil.show(context, SystemSettingsPolicy.batteryRequestFailedText())
                         } else {
-                            try {
-                                val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                                    data = Uri.parse("package:" + targetPackage)
+                            // root 通道要等 su 授权与命令结束，不能压在 UI 线程；
+                            // 拿到白名单就不再弹系统页，拿不到才退回原来的授权页
+                            Thread({
+                                val granted = io.github.daqinshihuang.sesame.util.DozeWhitelist
+                                    .grantWithRoot(context, targetPackage)
+                                Handler(Looper.getMainLooper()).post {
+                                    if (granted) {
+                                        activity.permissionRefreshKey++
+                                        ToastUtil.show(context,
+                                            io.github.daqinshihuang.sesame.ui.settings.DozeWhitelistPolicy
+                                                .rootSuccessText())
+                                    } else {
+                                        try {
+                                            val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                                                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                                                data = Uri.parse("package:" + targetPackage)
+                                            }
+                                            context.startActivity(intent)
+                                        } catch (e: Exception) {
+                                            ToastUtil.show(context, SystemSettingsPolicy.batteryRequestFailedText())
+                                        }
+                                    }
                                 }
-                                context.startActivity(intent)
-                            } catch (e: Exception) {
-                                ToastUtil.show(context, SystemSettingsPolicy.batteryRequestFailedText())
-                            }
+                            }, "Sesame-DozeWhitelist").start()
                         }
                     }
                 )
@@ -1050,6 +1066,27 @@ fun SettingsTab(activity: MiuixMainActivity, openThemes: () -> Unit, themeName: 
                 wakeScreenOnNetworkFail = it
             } else {
                 AppConfig.INSTANCE.wakeScreenOnNetworkFail = !it
+            }
+        }
+        var keepAliveForeground by remember { mutableStateOf(AppConfig.INSTANCE.keepAliveForeground ?: false) }
+        BooleanSwitch("App 进程常驻", keepAliveForeground, "留一条常驻通知；模块 App 活着时存活巡检与秒杀唤醒更可靠（默认关闭）") {
+            AppConfig.INSTANCE.keepAliveForeground = it
+            if (saveAppConfigOrToast(context)) {
+                keepAliveForeground = it
+                io.github.daqinshihuang.sesame.ui.KeepAliveService.apply(context)
+            } else {
+                AppConfig.INSTANCE.keepAliveForeground = !it
+            }
+        }
+        var seckillAlarmClock by remember { mutableStateOf(AppConfig.INSTANCE.seckillAlarmClock ?: false) }
+        BooleanSwitch("秒杀强唤醒", seckillAlarmClock, "用系统闹钟强唤醒，深度休眠下更准；开启后状态栏会显示闹钟图标（默认关闭）") {
+            AppConfig.INSTANCE.seckillAlarmClock = it
+            if (saveAppConfigOrToast(context)) {
+                seckillAlarmClock = it
+                // 立即重排：开关改了不该等到下次进页面才生效
+                io.github.daqinshihuang.sesame.ui.SecKillWake.rescheduleFromConfig(context)
+            } else {
+                AppConfig.INSTANCE.seckillAlarmClock = !it
             }
         }
     }

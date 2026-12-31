@@ -62,4 +62,28 @@ public class TodayReportClientTest {
 
         assertFalse(report.modules.get(0).enabled);
     }
+
+    @Test
+    public void moduleStatsAreParsed() throws Exception {
+        TodayReportClient.Report report = TodayReportClient.parse("{\"moduleStats\":[{"
+                + "\"name\":\"蚂蚁庄园\",\"runs\":2,\"done\":1,\"failed\":1,\"cancelled\":0,"
+                + "\"restricted\":1,\"risk\":3,\"totalMs\":1200,\"maxMs\":1000,\"avgMs\":600}]}");
+
+        assertEquals(1, report.moduleStats.size());
+        TodayReportClient.ModuleStat stat = report.moduleStats.get(0);
+        assertEquals("蚂蚁庄园", stat.name);
+        assertEquals(2, stat.runs);
+        assertEquals(1, stat.failed);
+        assertEquals(1, stat.restricted);
+        assertEquals(3, stat.risk);
+        assertEquals(1200L, stat.totalMs);
+        assertEquals(600L, stat.avgMs);
+    }
+
+    @Test
+    public void legacySnapshotHasEmptyModuleStats() throws Exception {
+        TodayReportClient.Report report = TodayReportClient.parse("{\"modules\":[]}");
+
+        assertTrue(report.moduleStats.isEmpty());
+    }
 }

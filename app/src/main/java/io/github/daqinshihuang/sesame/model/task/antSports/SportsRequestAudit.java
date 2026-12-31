@@ -101,7 +101,7 @@ public final class SportsRequestAudit {
                 "闸门节拍/预算/尝试上限参数缺失、未按分类给同 key 上限（任务复核、俱乐部成员循环、健康岛建岛会被误熔断）"));
 
         out.add(new Check("门控语义：熔断优先、同 key 尝试上限、分类预算，结果按运动分级登记",
-                gate.contains("return !GATE.isStopped()\n                && GATE.tryRequest(key, maxAttemptsFor(category))\n                && GATE.consumeBudget(category);")
+                gate.contains("return !GATE.isStopped()\n                && GATE.tryRequest(key, maxAttemptsFor(category))\n                && (GATE.isCore(key, category) || GATE.consumeBudget(category));")
                         && gate.contains("GATE.record(toMemberOutcome(SportsResultPolicy.classify(new JSONObject(raw))));")
                         && gate.contains("case ALREADY_DONE:\n                return MemberResultPolicy.Outcome.ALREADY_DONE;")
                         && gate.contains("case QUOTA_LIMIT:\n                return MemberResultPolicy.Outcome.QUOTA_LIMIT;")
@@ -186,7 +186,7 @@ public final class SportsRequestAudit {
         boolean hasTests = new File(repoRoot, BUDGET_TEST).isFile()
                 && new File(repoRoot, AUDIT_TEST).isFile()
                 && new File(repoRoot, GATE_TEST).isFile();
-        boolean coversCats = budgetTest.contains("assertEquals(241, m.size());");
+        boolean coversCats = budgetTest.contains("assertEquals(242, m.size());");
         for (String c : NEW_CATS) {
             if (!budgetTest.contains("MemberActionBudget." + c)) {
                 coversCats = false;
@@ -195,7 +195,7 @@ public final class SportsRequestAudit {
         }
         out.add(new Check("预算测试覆盖 9 类新分类并具备运动审计与闸门测试资产（可进 CI）",
                 hasTests && coversCats,
-                "MemberActionBudgetTest 未覆盖新分类/分类数(241)，或缺少 SportsRequestAuditTest / SportsRequestGateTest"));
+                "MemberActionBudgetTest 未覆盖新分类/分类数(242)，或缺少 SportsRequestAuditTest / SportsRequestGateTest"));
 
         return out;
     }

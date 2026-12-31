@@ -109,6 +109,7 @@ public class AntForestV2 extends ModelTask {
     private final Object usePropLockObj = new Object();
 
     BooleanModelField collectEnergy;
+    private BooleanModelField findEnergy;
     private BooleanModelField expiredEnergy;
     private IntegerModelField advanceTime;
     private IntegerModelField tryCount;
@@ -244,12 +245,20 @@ public class AntForestV2 extends ModelTask {
     private BooleanModelField ACTIVITYForestHuntHelp;
 
     private BooleanModelField energyPvp;
-    private BooleanModelField pvpQuiz;
+    private ChoiceModelField pvpQuizMode;
+    private IntegerModelField pvpChangeDefenderTime;
+
+    /** 找能量接口异常后的冷却 key 与时长：接口异常时本轮不再反复重试 */
+    private static final String TAKE_LOOK_NEXT_TIME_KEY = "Forest::nextTakeLookTime";
+    private static final long TAKE_LOOK_COOLDOWN_MS = TimeUnit.MINUTES.toMillis(15);
+    private static final int TAKE_LOOK_MAX_ATTEMPTS = 10;
 
     @Override
     public ModelFields getFields() {
         ModelFields modelFields = new ModelFields();
         modelFields.addField(collectEnergy = new BooleanModelField("collectEnergy", "收集能量", false));
+        modelFields.addField(findEnergy = new BooleanModelField("findEnergy", "找能量", false)
+                .setDescription("正常收完能量后，从森林主页的找能量入口再次探查好友能量，减少漏收"));
         // 风控降速按账号落盘：命中自动升档、无命中自然衰减，这是默认的自动状态。
         // 只有打开「手动结束风控」后，下面才会展开降档面板，避免误点把保护机制关掉。
         modelFields.addField(forestThrottleManual = new BooleanModelField("forestThrottleManual",
@@ -270,9 +279,12 @@ public class AntForestV2 extends ModelTask {
         modelFields.addField(CollectSelfEnergyThreshold = new IntegerModelField("CollectSelfEnergyThreshold", "收能量球 | 阈值(0不限)", 0, 0, 10000));
         modelFields.addField(pkEnergy = new BooleanModelField("pkEnergy", "Pk榜收取", false));
         modelFields.addField(energyPvp = new BooleanModelField("energyPvp", "1V1能量挑战", false));
-        modelFields.addField(pvpQuiz = new BooleanModelField("pvpQuiz", "1V1能量补给站 | 每日竞猜", true)
+        modelFields.addField(pvpQuizMode = new ChoiceModelField("pvpQuizMode", "1V1能量补给站 | 竞猜", AntForestPvp.PVP_QUIZ_BOTH,
+                new String[]{"都启动", "仅回收竞猜", "仅黄金竞猜"})
                 .setDependsOn("energyPvp")
-                .setDescription("在1V1能量补给站浇水若干克能量答一题换奖品；题目优先由「AI答」自定义AI作答，未配置接口地址/令牌等时自动改用百度搜索答案"));
+                .setDescription("点开选择同时启动回收竞猜和黄金竞猜，或只启动其中一个；两者规则相同：在1V1能量补给站浇水答一题换奖品，题目优先由「AI答」自定义AI作答，未配置接口地址/令牌等时自动改用百度搜索答案"));
+        modelFields.addField(pvpChangeDefenderTime = new IntegerModelField("pvpChangeDefenderTime", "换对手|最晚不敌时间(24H制)", 20, 10, 23)
+                .setDependsOn("energyPvp"));
         modelFields.addField(collectWateringBubble = new BooleanModelField("collectWateringBubble", "收取金球", false));
         modelFields.addField(wateredFriendList = new SelectAndCountModelField("wateredFriendList", "统计 | 应被好友浇水", new LinkedHashMap<>(), AlipayUser::getList, "请填写被浇水次数(用于核对金球)", 1, 3));
         modelFields.addField(collectRobExpandEnergyEnable = new BooleanModelField("collectRobExpandEnergyEnable", "倍卡额外能量", true));
@@ -587,6 +599,14 @@ public class AntForestV2 extends ModelTask {
             }
             if (checkStopped("收取好友能量")) {
                 return;
+            }
+
+            // 找能量：模拟森林主页「找能量」入口，再次探查好友能量，减少榜单状态滞后造成的漏收
+            if (findEnergy.getValue() && collectEnergy.getValue()) {
+                collectEnergyByTakeLook();
+                if (checkStopped("找能量")) {
+                    return;
+                }
             }
 
             // 能量雨卡（前置额度，开关在模块内部判断；兑换能力由本类提供）
@@ -935,12 +955,16 @@ public class AntForestV2 extends ModelTask {
                 //1V1能量挑战
                 if (energyPvp.getValue()) {
                     if (AntForestPvp.updateUserConfigEnergyPvp()) {
+                        int quizMode = pvpQuizMode.getValue() == null
+                                ? AntForestPvp.PVP_QUIZ_BOTH : pvpQuizMode.getValue();
                         AntForestPvp.queryPvpHomeInfo();
+                        Integer latestChangeHour = pvpChangeDefenderTime.getValue();
+                        if (latestChangeHour != null) {
+                            AntForestPvp.changeDefenderIfNeeded(latestChangeHour);
+                        }
                         AntForestPvp.receivePvpRewards();
                         AntForestPvp.matchPvpIfIdle();
-                        if (Boolean.TRUE.equals(pvpQuiz.getValue())) {
-                            AntForestPvp.pvpQuiz();
-                        }
+                        AntForestPvp.pvpQuiz(quizMode);
                     }
 
                 }
@@ -1101,6 +1125,110 @@ public class AntForestV2 extends ModelTask {
                     Status.clearFlag(AntForestTeam.FLAG_TEAM_MODE_SWITCHED);
                 }
             }
+        }
+    }
+
+    /**
+     * 从森林主页的「找能量」入口对应接口（takeLook）再次探查好友能量。
+     * <p>正常收完榜单好友后再走这里，服务端按轮询返回可能漏收的好友 id，
+     * 逐个复用正常好友收取流程；无目标/重复即结束，接口异常时冷却 15 分钟。
+     */
+    private void collectEnergyByTakeLook() {
+        if (hasErrorWait || TaskCommon.isForestRestricted()) {
+            return;
+        }
+        try {
+            long now = System.currentTimeMillis();
+            long nextTakeLookTime = RuntimeInfo.getInstance().getLong(TAKE_LOOK_NEXT_TIME_KEY, 0L);
+            if (now < nextTakeLookTime) {
+                long remaining = (nextTakeLookTime - now) / 1000;
+                Log.record("找能量冷却中，等待 " + (remaining / 60) + "分" + (remaining % 60) + "秒");
+                return;
+            }
+            Log.record("开始找能量：从森林找能量入口再次探查好友能量");
+            int foundCount = 0;
+            int consecutiveEmpty = 0;
+            boolean shouldCooldown = false;
+            Set<String> visited = new HashSet<>();
+            JSONObject emptyParam = new JSONObject();
+            for (int attempt = 1; attempt <= TAKE_LOOK_MAX_ATTEMPTS; attempt++) {
+                if (hasErrorWait || ForestRequestGate.isStopped()) {
+                    break;
+                }
+                String resultStr;
+                try {
+                    resultStr = AntForestRpcCall.takeLook(emptyParam);
+                } catch (Throwable t) {
+                    shouldCooldown = true;
+                    Log.err(TAG, "找能量接口异常:", t);
+                    break;
+                }
+                if (resultStr == null || resultStr.trim().isEmpty() || "{}".equals(resultStr.trim())) {
+                    shouldCooldown = true;
+                    Log.record("找能量接口返回为空，本次结束");
+                    break;
+                }
+                JSONObject result = new JSONObject(resultStr);
+                if ((result.has("resultCode") || result.has("success"))
+                        && !MessageUtil.checkResultCode(TAG, result)) {
+                    shouldCooldown = true;
+                    break;
+                }
+                String friendId = result.optString("friendId");
+                if (StringUtil.isEmpty(friendId)) {
+                    consecutiveEmpty++;
+                    Log.record("找能量第" + attempt + "次未发现可探查好友");
+                    if (consecutiveEmpty >= 2) {
+                        Log.record("找能量结束：无可探查好友");
+                        break;
+                    }
+                    ForestRequestGate.pause(500L);
+                    continue;
+                }
+                if (Objects.equals(friendId, selfId)) {
+                    consecutiveEmpty++;
+                    if (consecutiveEmpty >= 3) {
+                        Log.record("找能量连续返回无效结果，结束");
+                        break;
+                    }
+                    continue;
+                }
+                if (!visited.add(friendId)) {
+                    consecutiveEmpty++;
+                    Log.record("找能量第" + attempt + "次返回已探查好友，跳过");
+                    if (consecutiveEmpty >= 3) {
+                        Log.record("找能量连续返回已探查好友，结束");
+                        break;
+                    }
+                    continue;
+                }
+                if (Status.hasFlagToday("forest::notFriend::" + friendId)) {
+                    consecutiveEmpty++;
+                    if (consecutiveEmpty >= 3) {
+                        break;
+                    }
+                    continue;
+                }
+                JSONObject userHomeObject = energy.collectFriendEnergy(friendId, "takeLook");
+                if (userHomeObject != null) {
+                    foundCount++;
+                    consecutiveEmpty = 0;
+                    ForestRequestGate.pause(1200L);
+                } else {
+                    consecutiveEmpty++;
+                    if (consecutiveEmpty >= 3) {
+                        Log.record("找能量连续无可收取好友，结束");
+                        break;
+                    }
+                }
+            }
+            if (shouldCooldown) {
+                RuntimeInfo.getInstance().put(TAKE_LOOK_NEXT_TIME_KEY,
+                        System.currentTimeMillis() + TAKE_LOOK_COOLDOWN_MS);
+            }
+            Log.record("找能量结束：本次探查 " + foundCount + " 位好友");
+        } catch (Throwable t) {
+            Log.err(TAG, "找能量流程异常:", t);
         }
     }
 

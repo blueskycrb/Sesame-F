@@ -51,7 +51,13 @@ public final class OtherTaskRequestGate {
             new MemberActionPacer(MAX_ROUND_REQUESTS, MIN_INTERVAL_MS, JITTER_MS, MAX_CONSECUTIVE_FAILURES),
             new MemberLoopGuard(MAX_ROUND_REQUESTS, 12, DEFAULT_MAX_ATTEMPTS_PER_KEY,
                     MAX_CONSECUTIVE_FAILURES, 3),
-            OtherTaskBudget::consume);
+            OtherTaskBudget::consume,
+            // 签到查询与赚工分查询是模块入口：4 个接口共用同一个 programInvoke 路径，
+            // 无法按接口路径区分，只能按这两个只读查询分类豁免每日预算。
+            new java.util.HashSet<>(java.util.Arrays.asList(
+                    MemberActionBudget.CAT_OTHER_HAOJIA_SIGN_QUERY,
+                    MemberActionBudget.CAT_OTHER_JOB_QUERY)),
+            null);
 
     private OtherTaskRequestGate() {
     }
@@ -77,7 +83,8 @@ public final class OtherTaskRequestGate {
         if (GATE.isStopped()) {
             return false;
         }
-        return GATE.tryRequest(key, maxAttemptsFor(category)) && GATE.consumeBudget(category);
+        return GATE.tryRequest(key, maxAttemptsFor(category))
+                && (GATE.isCore(key, category) || GATE.consumeBudget(category));
     }
 
     /** 同 key 单轮尝试上限：任务提交次之，签到类收紧，其余默认。 */

@@ -49,7 +49,10 @@ public final class DodoRequestGate {
             new MemberActionPacer(MAX_ROUND_REQUESTS, MIN_INTERVAL_MS, JITTER_MS, MAX_CONSECUTIVE_FAILURES),
             new MemberLoopGuard(MAX_ROUND_REQUESTS, 20, DEFAULT_MAX_ATTEMPTS_PER_KEY,
                     MAX_CONSECUTIVE_FAILURES, 3),
-            DodoBudget::consume);
+            DodoBudget::consume,
+            null,
+            // 首页是物种唯一入口：读不到时 dodoInfo() 返回 false，整轮 0 秒结束
+            new java.util.HashSet<>(java.util.Collections.singletonList("alipay.antdodo.rpc.h5.homePage")));
 
     private DodoRequestGate() {
     }
@@ -74,7 +77,7 @@ public final class DodoRequestGate {
     public static boolean allow(String key, String category) {
         return !GATE.isStopped()
                 && GATE.tryRequest(key, maxAttemptsFor(category))
-                && GATE.consumeBudget(category);
+                && (GATE.isCore(key, category) || GATE.consumeBudget(category));
     }
 
     /**

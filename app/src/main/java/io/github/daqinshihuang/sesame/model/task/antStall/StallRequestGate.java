@@ -49,7 +49,10 @@ public final class StallRequestGate {
             new MemberActionPacer(MAX_ROUND_REQUESTS, MIN_INTERVAL_MS, JITTER_MS, MAX_CONSECUTIVE_FAILURES),
             new MemberLoopGuard(MAX_ROUND_REQUESTS, 20, DEFAULT_MAX_ATTEMPTS_PER_KEY,
                     MAX_CONSECUTIVE_FAILURES, 3),
-            StallBudget::consume);
+            StallBudget::consume,
+            null,
+            // 自家主页是新村唯一入口：读不到时 run() 直接返回，整轮 0 秒结束
+            new java.util.HashSet<>(java.util.Collections.singletonList("com.alipay.antstall.self.home")));
 
     private StallRequestGate() {
     }
@@ -74,7 +77,7 @@ public final class StallRequestGate {
     public static boolean allow(String key, String category) {
         return !GATE.isStopped()
                 && GATE.tryRequest(key, maxAttemptsFor(category))
-                && GATE.consumeBudget(category);
+                && (GATE.isCore(key, category) || GATE.consumeBudget(category));
     }
 
     /**

@@ -14,7 +14,7 @@ import java.util.List;
  * <p>检查 12 项：10 类游戏任务每日预算、独立预算文件与共享预算接口、请求闸门参数、
  * 门控与结果分级语义（MTOP ret 分级 + 共享兜底 + ServerGuard 回放豁免）、暂停语义、
  * RPC 统一入口与分类映射、主轮自动开轮与步骤熔断退出、固定休眠清零、循环守卫、
- * 既有业务守卫保留、测试资产与分类数 241 同步。
+ * 既有业务守卫保留、测试资产与分类数 242 同步。
  * 未改基线应 0/12。
  */
 public final class TaskAlternativeRequestAudit {
@@ -119,7 +119,7 @@ public final class TaskAlternativeRequestAudit {
 
         out.add(new Check("门控语义：熔断→同 key 尝试→分类预算；MTOP ret 分级并兜底共享分级、豁免 ServerGuard 回放",
                 gate.contains("if (GATE.isStopped()) {\n            return false;\n        }")
-                        && gate.contains("if (!GATE.tryRequest(key, maxAttemptsFor(category)) || !GATE.consumeBudget(category)) {\n            return false;\n        }")
+                        && gate.contains("if (!GATE.tryRequest(key, maxAttemptsFor(category))\n                || (!GATE.isCore(key, category) && !GATE.consumeBudget(category))) {\n            return false;\n        }")
                         && gate.contains("if (jo.optBoolean(\"serverGuardReplay\", false)) {\n            return MemberResultPolicy.Outcome.ALREADY_DONE;\n        }")
                         && gate.contains("MemberResultPolicy.Outcome byRet = classifyRet(jo);")
                         && gate.contains("MemberResultPolicy.Outcome shared = MemberResultPolicy.classify(jo);")
@@ -228,7 +228,7 @@ public final class TaskAlternativeRequestAudit {
         boolean hasTests = new File(repoRoot, BUDGET_TEST).isFile()
                 && new File(repoRoot, AUDIT_TEST).isFile()
                 && new File(repoRoot, GATE_TEST).isFile();
-        boolean coversCats = budgetTest.contains("assertEquals(241, m.size());");
+        boolean coversCats = budgetTest.contains("assertEquals(242, m.size());");
         for (String c : NEW_CATS) {
             if (!budgetTest.contains("MemberActionBudget." + c)) {
                 coversCats = false;
@@ -239,7 +239,7 @@ public final class TaskAlternativeRequestAudit {
                 rpcCode.contains("return \"{}\";")
                         && mainCode.contains("return TaskAlternativeRpcCall.call(method, data);")
                         && hasTests && coversCats,
-                "闸门拒绝未返回空对象 / 调用方未空安全解析，或 MemberActionBudgetTest 未覆盖新分类/分类数(241)，或缺少 TaskAlternativeRequestAuditTest / TaskAlternativeGateTest"));
+                "闸门拒绝未返回空对象 / 调用方未空安全解析，或 MemberActionBudgetTest 未覆盖新分类/分类数(242)，或缺少 TaskAlternativeRequestAuditTest / TaskAlternativeGateTest"));
 
         return out;
     }

@@ -32,6 +32,8 @@ public final class CloudBackupReceiver extends BroadcastReceiver {
             case Intent.ACTION_BOOT_COMPLETED:
                 // 重启后闹钟会被系统清掉，这里按当前配置补排
                 CloudBackupScheduler.reschedule(app);
+                // 秒杀唤醒同样随重启丢失：按上次保存的时间点补排，否则整点没有任何人拉起宿主
+                SecKillWake.INSTANCE.rescheduleSaved(app);
                 return;
             case CloudBackupManager.ACTION_DAILY:
                 if (!verify(app, intent, true)) {

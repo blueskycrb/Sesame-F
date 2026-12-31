@@ -8,6 +8,17 @@ description: Builds, signs, tags and releases the Sesame-F Android APK via GitHu
 End-to-end recipe for cutting a signed Sesame-F release and verifying the produced APK.
 Project root: `/workspace/Sesame-F`. Package: `io.github.daqinshihuang.sesame`. App label: `芝麻粒-F`.
 
+## 0. Read the local records first
+
+Every new session starts by reading these two local files instead of trusting memory:
+
+- `/workspace/.local-guard/发版台账.md` — what was released, hashes, site/backup results;
+- `/workspace/.local-guard/对话记录/<latest date>.md` — last Q&A and the user's decisions.
+
+After a successful release, append one row to the ledger. After each Q&A round, append to that day's transcript.
+Both files stay local and never enter the repo.
+
+
 ## 1. Sandbox build environment (persisted paths)
 
 The sandbox periodically resets `/opt` and `/root`, so keep caches under `/workspace`:

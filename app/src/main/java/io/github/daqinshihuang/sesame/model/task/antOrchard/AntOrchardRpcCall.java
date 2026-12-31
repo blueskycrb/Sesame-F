@@ -637,8 +637,9 @@ public class AntOrchardRpcCall {
                 || name.endsWith(".antorchard.switchPlantScene")) {
             return MemberActionBudget.CAT_ORCHARD_CARE;
         }
-        // 收获 / 种植 / 换种
+        // 收获 / 种植 / 换种 / 肥料厂逐个收锅（一轮按锅数连发，不能落兜底小额分类）
         if (name.endsWith(".antfarm.orchardSelectSeed")
+                || name.endsWith(".antfarm.collectManurePot")
                 || name.startsWith("mtop.tmall.farm.commonapi.")) {
             return MemberActionBudget.CAT_ORCHARD_HARVEST;
         }

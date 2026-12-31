@@ -71,6 +71,16 @@ public final class CapturePolicy {
         return enableDebugLog || (gameAutoCapture && gameCaptureActive);
     }
 
+    /**
+     * 是否为「小程序抓包会话」：小程序抓包总开关与手动会话同时开启才算。
+     * <p>注入 H5 脚本、监听全进程类加载这两类侵入性动作只允许在会话内做：
+     * PC「抓包记录」只需要记录 MTOP/RPC，不该让宿主每打开一个 H5 页面
+     * （蚂蚁森林、各类活动页）都背上脚本劫持和 loadClass hook 的开销。
+     */
+    public static boolean session(boolean gameAutoCapture, boolean gameCaptureActive) {
+        return gameAutoCapture && gameCaptureActive;
+    }
+
     /** 待配对请求是否已过期 */
     public static boolean isPendingExpired(long enqueuedAtMs, long nowMs) {
         return enqueuedAtMs <= 0L || nowMs - enqueuedAtMs > PENDING_TTL_MS;

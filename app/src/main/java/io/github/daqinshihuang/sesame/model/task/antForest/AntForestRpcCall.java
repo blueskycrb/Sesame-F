@@ -249,6 +249,23 @@ public class AntForestRpcCall {
         return call("alipay.antmember.forest.h5.queryEnergyRanking", "[{\"periodType" + "\":\"total\",\"rankType\":\"energyRank\",\"source\":\"chInfo_ch_appcenter__chsub_9patch\"," + "\"version\":\"" + VERSION + "\"}]", "{\"pathList\":[\"friendRanking\",\"myself\"," +
                                                                                                                                                                                                                                                      "\"totalDatas\"]}");
     }
+
+    /** 森林主页「找能量」入口对应的接口：服务端轮询返回可探查的好友 id */
+    public static String takeLook(JSONObject skipUsers) {
+        try {
+            JSONObject requestData = new JSONObject();
+            requestData.put("contactsStatus", "N");
+            requestData.put("exposedUserId", "");
+            requestData.put("skipUsers", skipUsers == null ? new JSONObject() : skipUsers);
+            requestData.put("source", "chInfo_ch_appcenter__chsub_9patch");
+            requestData.put("takeLookEnd", false);
+            requestData.put("takeLookStart", true);
+            requestData.put("version", VERSION);
+            return call("alipay.antforest.forest.h5.takeLook", "[" + requestData + "]");
+        } catch (Exception e) {
+            return "";
+        }
+    }
     
     public static String fillUserRobFlag(String userIdList) {
         return call("alipay.antforest.forest.h5.fillUserRobFlag", "[{\"userIdList\":" + userIdList + "}]", "{\"pathList\":[\"friendRanking\"]}");
@@ -1123,6 +1140,39 @@ public class AntForestRpcCall {
         }
     }
 
+    /** 黄金竞猜提交：userAnswer 为 UP(看涨)/DOWN(看跌)，与回收竞猜共用 submitQuizAnswer */
+    public static String submitPvpGoldQuizAnswer(String adId, String adSlotId, String direction) {
+        try {
+            JSONObject jo = new JSONObject();
+            jo.put("adId", adId);
+            jo.put("adSlotId", adSlotId);
+            jo.put("fromAct", "pvp_home_energy_supply_station");
+            jo.put("source", "pvpHome");
+            jo.put("userAnswer", direction);
+            return call("alipay.antforest.forest.h5.ad.submitQuizAnswer", "[" + jo + "]");
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    /** 黄金竞猜领奖：结果公布后领取奖励 */
+    public static String claimPvpGoldQuizReward(String adId, String adSlotId, String predictDirection) {
+        try {
+            JSONObject jo = new JSONObject();
+            jo.put("adId", adId);
+            jo.put("adSlotId", adSlotId);
+            jo.put("fromAct", "pvp_home_energy_supply_station");
+            jo.put("source", "pvpHome");
+            if (predictDirection != null && !predictDirection.isEmpty()) {
+                jo.put("userAnswer", predictDirection);
+                jo.put("predictDirection", predictDirection);
+            }
+            return call("alipay.antforest.forest.h5.ad.claimQuizReward", "[" + jo + "]");
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
     /** 竞猜奖品回查：按业务号查抽奖结果 */
     public static String queryPvpQuizReward(String outBizNo) {
         try {
@@ -1140,6 +1190,28 @@ public class AntForestRpcCall {
         } catch (Throwable t) {
             return "";
         }
+    }
+
+    public static String queryPvpQuizLotteryResult(String bizId) {
+        String extInfo = "{\"welfareLotteryBizIdList\":[\"" + StringUtil.escapeJson(bizId)
+                + "\"],\"welfareLotterySceneCode\":\"ANTFOREST_1v1BATTLE_DRAW\"}";
+        String args = "[{\"configVersionMap\":{},\"extInfo\":\"" + StringUtil.escapeJson(extInfo)
+                + "\",\"queryBizType\":\"queryWelfareLotteryResult\",\"source\":\"chInfo_ch_appcenter__chsub_9patch\","
+                + "\"version\":\"20270201\"}]";
+        return call("alipay.antforest.forest.h5.queryMiscInfo", args);
+    }
+
+    public static String queryPvpChangeDefenderPropList() {
+        String args = "[{\"propGroup\":\"pvpChangeDefenderCard\",\"propType\":\"pvpChangeDefenderCard\",\"source\":\"ANT_FOREST_H5\",\"version\":\"20250108\"}]";
+        return call("alipay.antforest.forest.h5.queryPropList", args);
+    }
+
+    public static String consumePvpChangeDefenderProp(String propId) {
+        String sToken = System.currentTimeMillis() + "_" + RandomUtil.getRandomString(8);
+        String args = "[{\"propGroup\":\"pvpChangeDefenderCard\",\"propId\":\"" + StringUtil.escapeJson(propId)
+                + "\",\"propType\":\"pvpChangeDefenderCard\",\"sToken\":\"" + sToken
+                + "\",\"source\":\"chInfo_ch_appcenter__chsub_9patch\",\"version\":\"20250108\"}]";
+        return call("alipay.antforest.forest.h5.consumeProp", args);
     }
 
     public static String queryOptionalPlay() {

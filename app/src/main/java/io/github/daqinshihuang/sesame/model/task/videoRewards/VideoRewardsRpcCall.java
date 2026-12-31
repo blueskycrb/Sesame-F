@@ -29,7 +29,12 @@ public final class VideoRewardsRpcCall {
     }
 
     public static String queryWallet() {
-        return call(API_WALLET, "[{\"pageIndex\":1,\"pageSize\":10,\"walletTab\":\"available\"}]");
+        return queryWalletPage(1, 10);
+    }
+
+    /** 分页查询钱包：仍是同一个 wallet.v2 接口，仅改变分页参数，统一走门控与节拍。 */
+    public static String queryWalletPage(int pageIndex, int pageSize) {
+        return call(API_WALLET, "[{\"pageIndex\":" + pageIndex + ",\"pageSize\":" + pageSize + ",\"walletTab\":\"available\"}]");
     }
 
     public static String reserve() {
@@ -104,5 +109,21 @@ public final class VideoRewardsRpcCall {
         } catch (Throwable ignored) {
         }
         return "";
+    }
+
+    /**
+     * 领取视频红包钱包中可领取的红包（taskType=wallet）。
+     */
+    public static String claimReward(String rewardParams, String taskActivityId, String taskType) {
+        try {
+            org.json.JSONObject body = new org.json.JSONObject();
+            body.put("rewardParams", rewardParams);
+            body.put("taskActivityId", taskActivityId);
+            body.put("taskSource", "wallet");
+            body.put("taskType", taskType);
+            return call("alipay.content.interact.task.reward", "[" + body + "]");
+        } catch (Throwable t) {
+            return null;
+        }
     }
 }

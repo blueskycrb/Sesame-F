@@ -54,7 +54,13 @@ public final class RewardSupportRequestGate {
             new MemberActionPacer(MAX_ROUND_REQUESTS, MIN_INTERVAL_MS, JITTER_MS, MAX_CONSECUTIVE_FAILURES),
             new MemberLoopGuard(MAX_ROUND_REQUESTS, 12, DEFAULT_MAX_ATTEMPTS_PER_KEY,
                     MAX_CONSECUTIVE_FAILURES, 3),
-            RewardSupportBudget::consume);
+            RewardSupportBudget::consume,
+            null,
+            // 好运卡的状态查询与任务列表是模块唯一入口：被预算拦下时 execute() 读不到任何数据，
+            // 整轮 0 秒结束（与「包裹游历」「天天赚现金」共用 reward.query 分类，不能整类豁免）。
+            new java.util.HashSet<>(java.util.Arrays.asList(
+                    "com.alipay.pcreditcardweb.activity.LuckCard.consult",
+                    "com.alipay.pcreditcardweb.activity.LuckCard.queryTaskList")));
 
     private RewardSupportRequestGate() {
     }
@@ -80,7 +86,8 @@ public final class RewardSupportRequestGate {
         if (GATE.isStopped()) {
             return false;
         }
-        return GATE.tryRequest(key, maxAttemptsFor(category)) && GATE.consumeBudget(category);
+        return GATE.tryRequest(key, maxAttemptsFor(category))
+                && (GATE.isCore(key, category) || GATE.consumeBudget(category));
     }
 
     /**

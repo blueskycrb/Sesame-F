@@ -88,36 +88,108 @@ public final class VideoRewards extends ModelTask {
                             // 只有真正拿到钱包数据才记节流间隔：原先查询之前就写入，
                             // 一次失败或无响应也要空等整个间隔，表现为该模块长期不执行
                             runtimeInfo.put(NEXT_QUERY, Long.valueOf(System.currentTimeMillis() + (((long) this.intervalHours.getValue().intValue()) * 3600000)));
-                            JSONArray jSONArrayOptJSONArray = jSONObject.optJSONArray("envelopeDetailList");
-                            if (jSONArrayOptJSONArray == null) {
-                                Log.record("视频红包钱包查询：响应缺少红包列表，停止解析");
-                                return;
-                            }
-                            boolean zOptBoolean = false;
-                            int i = 0;
-                            int i2 = 0;
-                            int i3 = 0;
-                            for (int i4 = 0; i4 < jSONArrayOptJSONArray.length(); i4++) {
-                                JSONObject jSONObjectOptJSONObject = jSONArrayOptJSONArray.optJSONObject(i4);
-                                if (jSONObjectOptJSONObject == null) {
-                                    i++;
-                                } else {
-                                    zOptBoolean |= jSONObjectOptJSONObject.optBoolean("hasMore", false);
-                                    JSONArray jSONArrayOptJSONArray2 = jSONObjectOptJSONObject.optJSONArray("envelopeVOList");
-                                    if (jSONArrayOptJSONArray2 != null) {
-                                        for (int i5 = 0; i5 < jSONArrayOptJSONArray2.length(); i5++) {
-                                            i2++;
-                                            JSONObject jSONObjectOptJSONObject2 = jSONArrayOptJSONArray2.optJSONObject(i5);
-                                            if (jSONObjectOptJSONObject2 == null || !"progressing".equals(jSONObjectOptJSONObject2.optString(NotificationCompat.CATEGORY_STATUS))) {
-                                                i++;
-                                            } else {
-                                                i3++;
-                                            }
+                            int envelopes = 0;
+                            int progressing = 0;
+                            int other = 0;
+                            int claimed = 0;
+                            int pages = 0;
+                            boolean hasMore = false;
+                            String totalAvailable = jSONObject.optString("totalAvailableAmount", "");
+                            String totalAmount = jSONObject.optString("totalAmount", "");
+                            String accumulate = jSONObject.optString("totalAccumulateAmount", "");
+                            JSONObject pageResp = jSONObject;
+                            // 钱包分页：首页沿用 queryWallet，其余页显式带 pageIndex，最多翻 5 页
+                            for (int pageIndex = 1; ; pageIndex++) {
+                                if (VideoRewardsRequestGate.isStopped()
+                                        || !currentUid.equals(UserIdMap.getCurrentUid())
+                                        || Thread.currentThread().isInterrupted()) {
+                                    return;
+                                }
+                                JSONArray jSONArrayOptJSONArray = pageResp.optJSONArray("envelopeDetailList");
+                                if (jSONArrayOptJSONArray == null) {
+                                    Log.record("视频红包钱包查询：响应缺少红包列表，停止解析");
+                                    return;
+                                }
+                                pages++;
+                                boolean pageMore = false;
+                                for (int i = 0; i < jSONArrayOptJSONArray.length(); i++) {
+                                    if (VideoRewardsRequestGate.isStopped()) {
+                                        return;
+                                    }
+                                    JSONObject item = jSONArrayOptJSONArray.optJSONObject(i);
+                                    if (item == null) {
+                                        continue;
+                                    }
+                                    pageMore |= item.optBoolean("hasMore", false);
+                                    String type = item.optString("type");
+                                    JSONArray envList = item.optJSONArray("envelopeVOList");
+                                    if (envList == null || envList.length() == 0) {
+                                        continue;
+                                    }
+                                    for (int j = 0; j < envList.length(); j++) {
+                                        JSONObject env = envList.optJSONObject(j);
+                                        if (env == null) {
+                                            other++;
+                                            continue;
+                                        }
+                                        envelopes++;
+                                        String status = env.optString(NotificationCompat.CATEGORY_STATUS);
+                                        if ("progressing".equals(status)) {
+                                            progressing++;
+                                            continue;
+                                        }
+                                        other++;
+                                        if (!"radicalRed".equals(type)) {
+                                            continue;
+                                        }
+                                        String rewardParams = env.optString("rewardParams", "");
+                                        String activityId = env.optString("activityId", "");
+                                        if (rewardParams.isEmpty() || activityId.isEmpty()) {
+                                            Log.i("视频红包钱包", "非进行中红包缺少领取参数 type=" + type + " status=" + status
+                                                    + " amount=" + env.optString("amount", "") + " progress=" + env.optString("progress", ""));
+                                            continue;
+                                        }
+                                        if (VideoRewardsRequestGate.isStopped()) {
+                                            return;
+                                        }
+                                        String claimRaw = VideoRewardsRpcCall.claimReward(rewardParams, activityId, env.optString("taskType"));
+                                        if (claimRaw == null || claimRaw.isEmpty()) {
+                                            continue;
+                                        }
+                                        JSONObject claim = new JSONObject(claimRaw);
+                                        if (claim.optInt("error", 0) == 1009 || "访问被拒绝".equals(claim.optString("errorMessage"))) {
+                                            runtimeInfo.put(NEXT_QUERY, Long.valueOf(System.currentTimeMillis() + 86400000));
+                                            Log.record("视频红包：领取被拒绝，暂停该功能24小时");
+                                            return;
+                                        }
+                                        if (claim.optInt("error", 0) == 0 && claim.optBoolean("success", false)) {
+                                            claimed++;
+                                            Log.record("视频红包：领取成功[" + claim.optString("amount", "?") + "元]，可用金额["
+                                                    + claim.optString("availableAmount", "?") + "元]");
+                                        } else {
+                                            Log.record("视频红包：领取未成功[" + claim.optString("resultMsg",
+                                                    claim.optString("errorMessage", "")) + "]");
                                         }
                                     }
                                 }
+                                hasMore |= pageMore;
+                                if (!pageMore || pageIndex >= 5) {
+                                    break;
+                                }
+                                String nextRaw = VideoRewardsRpcCall.queryWalletPage(pageIndex + 1, 10);
+                                if (nextRaw == null || nextRaw.isEmpty()) {
+                                    break;
+                                }
+                                pageResp = new JSONObject(nextRaw);
+                                if (pageResp.optInt("error", 0) != 0 || !pageResp.optBoolean("success", false)) {
+                                    break;
+                                }
                             }
-                            Log.record("视频红包钱包查询：首屏红包=" + i2 + "，进行中=" + i3 + "，其他或未知状态=" + i + "，还有分页=" + zOptBoolean);
+                            Log.record("视频红包钱包查询：红包=" + envelopes + "，进行中=" + progressing + "，其他/可领取=" + other
+                                    + "，领取成功=" + claimed + "，页数=" + pages + "，还有分页=" + hasMore
+                                    + (totalAvailable.isEmpty() ? "" : "，可用金额=" + totalAvailable + "元")
+                                    + (totalAmount.isEmpty() ? "" : "，钱包金额=" + totalAmount + "元")
+                                    + (accumulate.isEmpty() ? "" : "，累计=" + accumulate + "元"));
                             if (this.reserve.getValue().booleanValue()) {
                                 if (VideoRewardsRequestGate.isStopped()) {
                                     Log.record("视频红包：本轮已熔断，跳过预约");

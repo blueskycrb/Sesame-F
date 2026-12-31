@@ -24,6 +24,8 @@ public final class HostBridge {
     private static final String HOST_PACKAGE = "com.eg.android.AlipayGphone";
     private static final String ACTION_PAIR_REQUEST = HOST_PACKAGE + ".sesame_f.pair.request";
     private static final String ACTION_PAIR_RESULT = BuildConfig.APPLICATION_ID + ".pair.result";
+    /** 宿主状态回包：宿主进程活着且令牌已解析时才会发出，可作为探活信号 */
+    private static final String ACTION_STATUS_REPLY = BuildConfig.APPLICATION_ID + ".status";
     private static final String ACTION_CONTROL = HOST_PACKAGE + ".sesame_f.control";
     private static final String SP_NAME = "sesame_f_host_bridge";
     private static final String KEY_TOKEN = "token";
@@ -142,6 +144,52 @@ public final class HostBridge {
             android.util.Log.w(TAG, "send pair request failed", t);
         }
         new Handler(Looper.getMainLooper()).postDelayed(() -> unregisterQuietly(app, receiver), PAIR_TIMEOUT_MS);
+    }
+
+    /**
+     * 探活：向宿主发一次 {@code status}，等它的定向回包。
+     *
+     * <p>比读进程列表可靠：Android 5.1 起 {@code getRunningAppProcesses} 只返回自己的进程，
+     * 而回环端口又可能被别的应用占用；状态回包只可能由活着的宿主进程发出。
+     * 未配对也能探活（宿主对 {@code status} 不校验令牌，只回送状态）。
+     *
+     * <p><b>会阻塞到超时，必须在子线程调用。</b>
+     *
+     * @return true 表示宿主在线
+     */
+    public static boolean ping(Context context, long timeoutMs) {
+        if (context == null) {
+            return false;
+        }
+        final Context app = context.getApplicationContext();
+        final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+        BroadcastReceiver receiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context c, Intent intent) {
+                latch.countDown();
+            }
+        };
+        try {
+            ContextCompat.registerReceiver(app, receiver,
+                    new IntentFilter(ACTION_STATUS_REPLY), ContextCompat.RECEIVER_EXPORTED);
+        } catch (Throwable t) {
+            return false;
+        }
+        try {
+            Intent probe = new Intent(ACTION_CONTROL).setPackage(HOST_PACKAGE).putExtra("op", "status");
+            String token = getToken(app);
+            if (token != null) {
+                probe.putExtra("token", token);
+            }
+            // 宿主被系统冻结/停止时也要能收到，否则会把「能救活」误判成离线
+            probe.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
+            app.sendBroadcast(probe);
+            return latch.await(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (Throwable t) {
+            return false;
+        } finally {
+            unregisterQuietly(app, receiver);
+        }
     }
 
     /**

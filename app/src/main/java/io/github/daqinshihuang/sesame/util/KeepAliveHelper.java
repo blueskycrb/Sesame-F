@@ -14,6 +14,9 @@ import java.util.List;
  */
 public final class KeepAliveHelper {
 
+    /** 宿主包名：闹钟恢复与巡检都要拉起它，集中在这里避免两处各写一份。 */
+    public static final String HOST_PACKAGE = "com.eg.android.AlipayGphone";
+
     /** 日志输出，由调用方决定写入位置。 */
     public interface Sink {
         void log(String message);
@@ -31,6 +34,21 @@ public final class KeepAliveHelper {
     }
 
     private KeepAliveHelper() {
+    }
+
+    /**
+     * 宿主上可用于静默拉起的已导出接收器。
+     * <p>闹钟恢复与低频巡检共用这一份，避免两处各维护一套目标后逐渐失配。
+     */
+    public static List<WakeTarget> hostWakeTargets() {
+        List<WakeTarget> targets = new java.util.ArrayList<>();
+        targets.add(new WakeTarget(HOST_PACKAGE,
+                "com.alipay.mobile.security.widget.receiver.WidgetJSAddReceiver",
+                "com.alipay.widget.js.add"));
+        targets.add(new WakeTarget(HOST_PACKAGE,
+                "com.alipay.android.msp.core.component.CertPayReceiver",
+                "com.alipay.android.app.pay.certpay"));
+        return targets;
     }
 
     /** 直接尝试拉起目标应用；供静态闹钟恢复入口复用。 */

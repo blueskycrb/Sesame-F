@@ -17,6 +17,18 @@ public class CapturePolicyTest {
         assertTrue(CapturePolicy.enabled(true, true, true));
     }
 
+    /** 侵入性动作（注入 H5 脚本、挂 loadClass）只在「总开关 + 手动会话」同时开启时执行 */
+    @Test
+    public void sessionOnlyWhenAutoCaptureAndActive() {
+        assertFalse(CapturePolicy.session(false, false));
+        assertFalse(CapturePolicy.session(true, false));
+        assertFalse(CapturePolicy.session(false, true));
+        assertTrue(CapturePolicy.session(true, true));
+        // PC 抓包记录（enabled 为 true）不代表会话已开
+        assertTrue(CapturePolicy.enabled(true, false, false));
+        assertFalse(CapturePolicy.session(false, false));
+    }
+
     @Test
     public void urlFiltering() {
         assertTrue(CapturePolicy.isHttpUrl("https://m.3hours.taobao.com/donateStep/v2/donate?a=1"));

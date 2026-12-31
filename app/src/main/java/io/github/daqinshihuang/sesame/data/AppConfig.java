@@ -170,6 +170,19 @@ public class AppConfig {
      */
     private Boolean keepWifiOnWake = true;
 
+    /**
+     * 秒杀日用闹钟式强唤醒。
+     * <p>普通精确闹钟在深度睡眠下可能被推迟；{@code setAlarmClock} 属于系统级闹钟，几乎必定准点，
+     * 代价是状态栏会出现闹钟图标，所以默认关闭、由用户按需打开。
+     */
+    private Boolean seckillAlarmClock = false;
+
+    /**
+     * 模块 App 自身进程前台服务常驻。
+     * <p>常驻后存活巡检和秒杀唤醒闹钟才有稳定落点，但会留一条常驻通知，故默认关闭。
+     */
+    private Boolean keepAliveForeground = false;
+
     // 模块级开关：原先是按账号存在 BaseModel 里，现改为全局（注入进程与模块 App 共用同一份）
     private Boolean newRpc = true;
     /** 数值设置输入方式：true 使用滑块，false 使用旧版展开输入窗口。 */
@@ -181,8 +194,55 @@ public class AppConfig {
     /** 需要隐藏的支付宝底栏按钮 code（finance / video / message），全局配置，与账号无关 */
     private java.util.List<String> hideAlipayTabs = new java.util.ArrayList<>();
 
+    // 全局 AI 配置：扩展功能 → AI 对话右上角设置，所有账号的答题/对话统一使用，不再按账号保存
+    private Boolean aiEnabled = true;
+    private String aiUrl = "";
+    private String aiModel = "";
+    private String aiKey = "";
+    private Integer aiMaxTokens = 1024;
+
     public java.util.List<String> getHideAlipayTabs() {
         return hideAlipayTabs;
+    }
+
+    public Boolean getAiEnabled() {
+        return aiEnabled == null || aiEnabled;
+    }
+
+    public void setAiEnabled(Boolean value) {
+        aiEnabled = value;
+    }
+
+    public String getAiUrl() {
+        return aiUrl == null ? "" : aiUrl;
+    }
+
+    public void setAiUrl(String value) {
+        aiUrl = value == null ? "" : value;
+    }
+
+    public String getAiModel() {
+        return aiModel == null ? "" : aiModel;
+    }
+
+    public void setAiModel(String value) {
+        aiModel = value == null ? "" : value;
+    }
+
+    public String getAiKey() {
+        return aiKey == null ? "" : aiKey;
+    }
+
+    public void setAiKey(String value) {
+        aiKey = value == null ? "" : value;
+    }
+
+    public Integer getAiMaxTokens() {
+        return aiMaxTokens == null ? 1024 : aiMaxTokens;
+    }
+
+    public void setAiMaxTokens(Integer value) {
+        aiMaxTokens = value == null ? 1024 : value;
     }
 
     public void setHideAlipayTabs(java.util.List<String> value) {
@@ -237,6 +297,22 @@ public class AppConfig {
 
     public void setKeepWifiOnWake(Boolean value) {
         keepWifiOnWake = value;
+    }
+
+    public Boolean getSeckillAlarmClock() {
+        return seckillAlarmClock;
+    }
+
+    public void setSeckillAlarmClock(Boolean value) {
+        seckillAlarmClock = value;
+    }
+
+    public Boolean getKeepAliveForeground() {
+        return keepAliveForeground;
+    }
+
+    public void setKeepAliveForeground(Boolean value) {
+        keepAliveForeground = value;
     }
 
     public Boolean getEnableOnGoing() {
@@ -540,6 +616,8 @@ public class AppConfig {
 
     public static synchronized AppConfig load() {
         File appConfigFile = new File(APP_CONFIG_DIRECTORY_FILE, "appConfig.json");
+        // 清掉上次被中断的原子写临时文件（配置根/账号/*.tmp*），避免目录里越攒越多 0 字节垃圾
+        FileUtil.cleanupStaleTempFiles(APP_CONFIG_DIRECTORY_FILE, 24L * 60 * 60 * 1000, 2);
         loadFailed = false;
         try {
             if (appConfigFile.exists()) {

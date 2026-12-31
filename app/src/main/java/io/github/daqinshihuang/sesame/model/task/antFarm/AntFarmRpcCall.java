@@ -1020,6 +1020,9 @@ public class AntFarmRpcCall {
         if (name.endsWith(".antfarm.feedFriendAnimal") || name.endsWith(".antfarm.visitFriend")
                 || name.endsWith(".antfarm.visitAnimal") || name.endsWith(".antfarm.visitAnimalSendPrize")
                 || name.endsWith(".antfarm.notifyFriend") || name.endsWith(".antfarm.rewardFriend")
+                // 好友榜是纯好友数据分页（通知赶鸡、雇佣小鸡都靠它按页扫），不该占捐蛋额度：
+                // 归进捐蛋时 140 次/天十几轮就被页数吃光，扫描被拒后静默跳过，表现为「通知赶鸡不提醒」
+                || name.endsWith(".antfarm.rankingList")
                 || (name.startsWith("com.alipay.antiep.") && !name.endsWith(".antiep.itemList"))) {
             return MemberActionBudget.CAT_FARM_FRIEND;
         }
@@ -1048,7 +1051,6 @@ public class AntFarmRpcCall {
         }
         if (name.endsWith(".antfarm.getCharityAccount") || name.endsWith(".antfarm.getProjectInfo")
                 || name.endsWith(".antfarm.donation") || name.endsWith(".antfarm.getSoldByProjectInfo")
-                || name.endsWith(".antfarm.rankingList")
                 || name.endsWith(".antfarm.queryCompetitionEntranceInfo")
                 || name.endsWith(".antfarm.enterDonationCompetitionRank")
                 || name.endsWith(".antfarm.setDonationCompetitionConf")
@@ -1066,6 +1068,8 @@ public class AntFarmRpcCall {
                 || name.endsWith(".antfarm.queryGameList") || name.endsWith(".antfarm.queryOptionalPlay")
                 || name.startsWith("com.alipay.charitygamecenter.")
                 || name.startsWith("alipay.content.reading.life.")
+                // 读书小游戏走的是另一套前缀，漏配会落到兜底 OTHER（60 次/天），和好友榜同一类问题
+                || name.startsWith("com.alipay.reading.game.")
                 || name.endsWith(".antcommonweal.exchange.h5.exchangeBenefit")
                 || name.endsWith(".antiep.itemList")) {
             return MemberActionBudget.CAT_FARM_GAME;

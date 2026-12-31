@@ -56,7 +56,10 @@ public final class OrchardRequestGate {
             new MemberActionPacer(MAX_ROUND_REQUESTS, MIN_INTERVAL_MS, JITTER_MS, MAX_CONSECUTIVE_FAILURES),
             new MemberLoopGuard(MAX_ROUND_REQUESTS, 20, DEFAULT_MAX_ATTEMPTS_PER_KEY,
                     MAX_CONSECUTIVE_FAILURES, 3),
-            OrchardBudget::consume);
+            OrchardBudget::consume,
+            null,
+            // 开园检查是芭芭农场唯一入口：被预算拦下时 run() 直接返回，整轮 0 秒结束
+            new java.util.HashSet<>(java.util.Collections.singletonList("com.alipay.antfarm.orchardIndex")));
 
     private OrchardRequestGate() {
     }
@@ -81,7 +84,7 @@ public final class OrchardRequestGate {
     public static boolean allow(String key, String category) {
         return !GATE.isStopped()
                 && GATE.tryRequest(key, maxAttemptsFor(category))
-                && GATE.consumeBudget(category);
+                && (GATE.isCore(key, category) || GATE.consumeBudget(category));
     }
 
     /**

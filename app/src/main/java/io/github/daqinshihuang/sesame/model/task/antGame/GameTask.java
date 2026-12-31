@@ -427,9 +427,7 @@ public final class GameTask {
         try {
             if ("aslk2018".equals(game.getSdk())) {
                 for (int attempt = 0; attempt < 2; attempt++) {
-                    if (game.cachedToken == null || game.cachedToken.isEmpty()) {
-                        game.cachedToken = game.ensureToken();
-                    }
+                    game.cachedToken = game.ensureToken();
                     if (game.cachedToken == null || game.cachedToken.isEmpty()) {
                         return false;
                     }
@@ -628,9 +626,7 @@ public final class GameTask {
             if (tried++ >= 6) {
                 break;
             }
-            if (game.cachedToken == null || game.cachedToken.isEmpty()) {
-                game.cachedToken = game.ensureToken();
-            }
+            game.cachedToken = game.ensureToken();
             if (game.cachedToken == null || game.cachedToken.isEmpty()) {
                 Log.i("游戏任务⚠️[" + title + "]aslk 未取到 token");
                 return false;
@@ -1062,6 +1058,13 @@ public final class GameTask {
             return GameReportOutcome.ATTEMPTED;
         }
         if (!browseOnly) {
+            // 通用游戏表已收录且厂商协议可用：直接按表内动作上报并复查，不走标题拼音猜 gid
+            GameReportOutcome tableOutcome = reportByMiniGameTable(appId, channel, cleanTitle, hint,
+                    targetUrl, verify, taskRequire, attemptKey);
+            if (tableOutcome != null) {
+                Status.flagToday(dayFlag);
+                return tableOutcome;
+            }
             String[] outerSpec = extractOuterTaskSpec(targetUrl, appId);
             String preferredAction = outerSpec != null ? outerSpec[0] : null;
             int preferredCount = outerSpec != null ? Integer.parseInt(outerSpec[1])
@@ -1091,6 +1094,56 @@ public final class GameTask {
         }
         // 每天最多试一轮：未确认也打当日标记防止后续轮次重复慢刷；跨天自动失效再试
         Status.flagToday(dayFlag);
+        return GameReportOutcome.ATTEMPTED;
+    }
+
+    /**
+     * 通用游戏表（MiniGameTaskTable）已收录、厂商协议可用时的上报通道：
+     * 表里已有该游戏的厂商参数与动作码，直接复用即可推进任务，不必再用标题拼音盲猜 gid。
+     * 不适用（本类已有映射 / 厂商未适配 / 标题匹配不到动作码）返回 null，交后续流程。
+     */
+    private static GameReportOutcome reportByMiniGameTable(String appId, String channel, String title,
+                                                           String hint, String targetUrl,
+                                                           BooleanSupplier verify, int taskRequire,
+                                                           String attemptKey) {
+        if (matchAppId(appId) != null || !MiniGameVendorReporter.supports(appId)) {
+            return null;
+        }
+        String[] outerSpec = extractOuterTaskSpec(targetUrl, appId);
+        String action = outerSpec != null ? outerSpec[0] : MiniGameVendorReporter.resolveAction(appId, hint);
+        if (action == null || action.isEmpty()) {
+            return null;
+        }
+        int every = Math.max(1, MiniGameTaskTable.everyOf(appId, action));
+        int target = outerSpec != null ? Integer.parseInt(outerSpec[1])
+                : (taskRequire > 0 ? Math.min(taskRequire, 60) : 0);
+        // 表里动作码的 every_N 表示 1 次上报推进 N 次游戏行为，提交次数按进度差折算
+        int times = target > 0 ? Math.max(1, (target + every - 1) / every)
+                : Math.min(repeatTimes(hint, action), 60);
+        Log.record("游戏任务🎮[" + title + "]通用表厂商上报#sdk=" + MiniGameVendorReporter.sdkName(appId)
+                + "#动作[" + action + "]#次数[" + times + "]");
+        boolean accepted = MiniGameVendorReporter.report(appId, title, channel, action, times, attemptKey);
+        if (!accepted) {
+            // 厂商侧未受理（授权码/预算/协议失败）：交后续流程走游戏行为兜底，保持原有完成率
+            Log.record("游戏任务🔎[" + title + "]通用表厂商上报未受理，回退游戏行为兜底");
+            return null;
+        }
+        if (verify == null) {
+            return GameReportOutcome.COMPLETED;
+        }
+        try {
+            for (int p = 0; p < 3; p++) {
+                Thread.sleep(4_000L);
+                if (Boolean.TRUE.equals(verify.getAsBoolean())) {
+                    Log.record("游戏任务🎮[" + title + "]厂商上报后列表已确认完成");
+                    return GameReportOutcome.COMPLETED;
+                }
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (Throwable ignored) {
+        }
+        Log.record("游戏任务🔎[" + title + "]通用表厂商上报未确认完成");
         return GameReportOutcome.ATTEMPTED;
     }
 
@@ -1244,6 +1297,17 @@ public final class GameTask {
             Log.record("游戏任务🧬厂商识别[" + title + "]#厂商=" + vendor + "#abbr=" + abbr
                     + (revenue == null ? "" : "#变现=" + revenue));
             return task;
+        }
+        // 通用游戏表已收录（含厂商参数）的游戏不算「缺参数」：本类没有对应上报通道时
+        // 只需说明暂不支持，不能把已收录的游戏标成需人工补 sdk/params
+        MiniGameTaskTable.Game collected = MiniGameTaskTable.get(appId);
+        if (collected == null) {
+            collected = MiniGameTaskTable.byTitle(title);
+        }
+        if (collected != null) {
+            Log.record("游戏任务⏭️[" + title + "]通用表已收录#游戏=" + collected.name
+                    + "#sdk=" + collected.sdk + "，不写缺参数清单");
+            return null;
         }
         // 5 家可盲试的都不匹配：记进「缺参数清单」，人工补一次即可永久复用
         recordMissing(appId, title, revenue, abbr);
@@ -1665,6 +1729,11 @@ public final class GameTask {
     private static volatile GameReportBudget reportBudget;
     private static volatile String budgetUid;
 
+    /** 该游戏今日上报额度是否已耗尽：供循环调用方提前退出，避免每 3.5 秒空转重试。 */
+    public static boolean isReportBudgetExhausted(String appId) {
+        return !budget().canConsume(appId, System.currentTimeMillis());
+    }
+
     private static GameReportBudget budget() {
         String uid = UserIdMap.getCurrentUid();
         String key = uid == null ? "" : uid.trim();
@@ -1786,9 +1855,22 @@ public final class GameTask {
         return BY_APP_ID.get(appId);
     }
 
+    /** 游戏中心索引中是否已有该 appId 的名称或 gameId（有才值得按标题/盲试厂商识别） */
+    public static boolean hasIndexedGame(String appId) {
+        if (appId == null || appId.isEmpty()) {
+            return false;
+        }
+        return INDEX.containsKey(appId) || GAME_ID_INDEX.containsKey(appId);
+    }
+
+    /** 游戏中心索引里的游戏名，缺失返回空串 */
+    public static String indexedName(String appId) {
+        String name = appId == null ? null : INDEX.get(appId);
+        return name == null ? "" : name;
+    }
+
     /** 按任务标题匹配已收录游戏（取标题中出现的最长游戏名，避免短名误配）。 */
-    public static GameTask matchByTitle(String title) {
-        if (title == null || title.isEmpty()) {
+    public static GameTask matchByTitle(String title) {        if (title == null || title.isEmpty()) {
             return null;
         }
         GameTask best = null;
@@ -1888,6 +1970,7 @@ public final class GameTask {
         String token = postAslkLogin(authCode);
         if (token != null && !token.isEmpty()) {
             this.cachedToken = token;
+            this.cachedTokenUid = UserIdMap.getCurrentUid();
             this.cachedTokenAt = System.currentTimeMillis();
             // 登录是过程信息（每个游戏各自登录一次），进运行日志，不占「其他记录」
             Log.record("登录成功✅Token已获取[" + title + "]");
@@ -2048,7 +2131,8 @@ public final class GameTask {
                 }
                 long now = System.currentTimeMillis();
                 if (!budget().tryConsume(appId, now)) {
-                    Log.record("任务流程⚠️今日上报已达上限[" + title + "]，提前结束");
+                    // 区分单游戏与全局上限：原来两种情况打印同一句，无法判断是谁把额度吃光
+                    Log.record("任务流程⚠️今日上报已达上限[" + title + "]：" + budget().denyReason(appId, now) + "，提前结束");
                     break;
                 }
                 long wait = budget().delayBefore(appId, now);
@@ -2164,7 +2248,8 @@ public final class GameTask {
     /** 非 aslk2018 厂商经 GameVendorReporter 按 sdk 上报，单次失败即停 */
     private int reportViaVendor(String gameType, int eggCount, String channelOverride, BooleanSupplier reached) {
         int maxReports = Math.max(1, eggCount * this.requestsPerEgg);
-        String act = actions.isEmpty() || actions.get(0).isEmpty() ? action : actions.get(0);
+        String act = action != null && !action.isEmpty() ? action
+                : (actions.isEmpty() ? "" : actions.get(0));
         if (act == null || act.isEmpty()) {
             // 缺动作码属配置缺口而非运行错误，进运行日志即可，避免每轮刷 error 日志
             Log.i("游戏进度⚠️[" + gameType + "][" + title + "]缺少动作码，跳过");

@@ -18,6 +18,7 @@ import io.github.daqinshihuang.sesame.util.Log;
 import io.github.daqinshihuang.sesame.util.MessageUtil;
 import io.github.daqinshihuang.sesame.util.NotificationUtil;
 import io.github.daqinshihuang.sesame.util.Status;
+import io.github.daqinshihuang.sesame.util.TaskWakeLock;
 import io.github.daqinshihuang.sesame.util.TodayLedger;
 import io.github.daqinshihuang.sesame.util.idMap.MemberBenefitIdMap;
 import io.github.daqinshihuang.sesame.util.idMap.UserIdMap;
@@ -1662,6 +1663,8 @@ public class AntMemberExchange {
         try {
             // 整点前 15 秒就开始让路，到整点后 90 秒结束：其他模块这一轮直接不跑
             SecKillBurst.begin(SEC_KILL_PREWARM_MS + 95_000L);
+            // 锁屏防深睡：从预热点火到整点后 90 秒保持 CPU 清醒，到时自动释放
+            TaskWakeLock.hold("seckill", targetMillis + 95_000L - System.currentTimeMillis());
             GATE.beginRound();
             beginSecKillRound(targetHour);
             calibrateServerClock();
@@ -1848,12 +1851,17 @@ public class AntMemberExchange {
             long delta = System.currentTimeMillis() - fireLocal;
             Log.i(TAG, "秒杀触达+" + offset + "ms#实际偏差" + delta + "ms"
                     + (serverOffsetKnown ? "#已校时" + serverOffsetMs + "ms" : "#未校时"));
+            // 今日台账留一行最后一次触发的计划/实际偏差，真机不用翻日志也能看到精度
+            TodayLedger.snapshot("秒杀触发偏差", "第+" + offset + "ms枪#实际" + delta + "ms"
+                    + (serverOffsetKnown ? "#已校时" : "#未校时"));
             doBurstExchange(targetHour, offset);
         } catch (Throwable t) {
             Log.err(TAG, "executeSecKill err:", t);
         } finally {
             // 仅窗口末次尝试滚动到下一轮，避免同一整点的多次尝试各排一遍下一轮
             if (offset >= SEC_KILL_RETRY_WINDOW_MS) {
+                // 窗口结束，提前归还唤醒锁（不归还也会按时长自动释放）
+                TaskWakeLock.release();
                 rescheduleSecKill();
             }
         }

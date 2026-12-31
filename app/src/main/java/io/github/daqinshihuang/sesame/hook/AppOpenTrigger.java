@@ -487,6 +487,46 @@ public final class AppOpenTrigger {
         Status.flagToday(DAILY_FLAG_PREFIX + group.getCode());
     }
 
+    // ==================== 每日尝试次数（未完成补跑上限）====================
+
+    /** 每个活动每天最多尝试次数：首轮 1 次 + 补跑 2 次。超过后当日不再重试，避免反复撞限流。 */
+    public static final int MAX_ATTEMPTS_PER_DAY = 3;
+    private static final String ATTEMPT_FLAG_PREFIX = "appopen::attempt::";
+
+    /** 今日该活动已尝试次数（收尾时计数，跨天自动归零）。 */
+    public static int getAttemptCountToday(ModelGroup group) {
+        if (group == null) {
+            return 0;
+        }
+        // 先走一次 hasFlagToday 触发当前账号状态加载，避免读到上一个账号的计数
+        Status.hasFlagToday(DAILY_FLAG_PREFIX + group.getCode());
+        return Status.getIntFlagToday(ATTEMPT_FLAG_PREFIX + group.getCode());
+    }
+
+    /** 记录该活动今日又完成了一次尝试，返回累计次数。 */
+    public static int noteAttempt(ModelGroup group) {
+        if (group == null) {
+            return 0;
+        }
+        Status.hasFlagToday(DAILY_FLAG_PREFIX + group.getCode());
+        int next = Status.getIntFlagToday(ATTEMPT_FLAG_PREFIX + group.getCode()) + 1;
+        Status.setIntFlagToday(ATTEMPT_FLAG_PREFIX + group.getCode(), next);
+        return next;
+    }
+
+    /** 今日该活动是否还可以补跑（尝试次数未达上限）。 */
+    public static boolean canRetryToday(ModelGroup group) {
+        return getAttemptCountToday(group) < MAX_ATTEMPTS_PER_DAY;
+    }
+
+    /**
+     * 五个活动每日执行的固定顺序：打开支付宝后的第 1 次跑森林，第 2 次跑海洋，
+     * 第 3 次跑庄园，第 4 次跑农场，第 5 次跑会员。
+     */
+    public static final ModelGroup[] DAILY_ORDER = new ModelGroup[]{
+            ModelGroup.FOREST, ModelGroup.OCEAN, ModelGroup.FARM, ModelGroup.ORCHARD, ModelGroup.MEMBER
+    };
+
     /** 森林与其余活动一致：每日一次（完成后同样写每日标记，避免每次满足间隔就重复跑）。 */
     public static boolean isForest(ModelGroup group) {
         return group == ModelGroup.FOREST;

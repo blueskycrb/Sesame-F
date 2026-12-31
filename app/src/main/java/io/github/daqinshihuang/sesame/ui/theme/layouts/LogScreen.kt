@@ -586,9 +586,11 @@ fun LogScreen(activity: ComponentActivity, initialLogType: LogType, onBack: (() 
                         // 左右只留 8dp：日志折行多，沿用全局 14dp 会明显浪费横向空间
                         modifier = Modifier.fillMaxSize().padding(horizontal = 8.dp),
                         verticalArrangement = Arrangement.Top,
-                        // reverseLayout 会交换内容起点/终点的 padding：top 对应列表起点（屏幕底部），
-                        // bottom 对应列表终点（屏幕顶部）。按物理方向填反会导致正文穿到玻璃头下面。
-                        contentPadding = PaddingValues(top = listBottomPad, bottom = 8.dp + headerDp)
+                        // top/bottom 仍是物理方向：reverseLayout 只把「起点」挪到屏幕底部，
+                        // 起点留白取的是 contentPadding.bottom，top 依然留给屏幕顶部。
+                        // 底部要留出悬浮底栏（含系统导航栏）的高度，否则最新一条会被压在底栏下；
+                        // 顶部留出玻璃头高度，滚到最早一条时不会穿到玻璃头下面。
+                        contentPadding = PaddingValues(top = 8.dp + headerDp, bottom = 8.dp + listBottomPad)
                     ) {
                         itemsIndexed(
                             displayList,

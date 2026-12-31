@@ -24,6 +24,9 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- 整点秒杀：整点前用精确闹钟唤醒模块 App，再把宿主拉到前台 -->
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+    <!-- 模块 App 进程常驻（默认关闭）：前台服务需要声明类型，用 specialUse 表示「保活」这类自建用途 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <!--
       配置写在 /sdcard/Android/media/<宿主包名>/ 下：
       · Android 11+ 只需要 MANAGE_EXTERNAL_STORAGE（PermissionUtil 也只检查 isExternalStorageManager）
@@ -140,7 +143,7 @@
             android:resizeableActivity="true"
             tools:targetApi="n" />
 
-        <!-- 云备份触发：每日闹钟（本地令牌校验）、宿主任务结束请求（配对令牌校验）、开机补排 -->
+        <!-- 整点秒杀唤醒：整点前把自己叫醒，再把宿主拉到前台 -->
         <receiver
             android:name=".ui.SecKillWakeReceiver"
             android:exported="false">
@@ -149,6 +152,27 @@
             </intent-filter>
         </receiver>
 
+        <!-- 低频存活巡检：宿主离线时由模块 App 拉起（不精确重复闹钟，15 分钟一次） -->
+        <receiver
+            android:name=".ui.KeepAliveReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="io.github.daqinshihuang.sesame.keepalive.check" />
+            </intent-filter>
+        </receiver>
+
+        <!-- 模块 App 进程常驻（默认关闭）：开启后留一条常驻通知 -->
+        <service
+            android:name=".ui.KeepAliveService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="keepAlive" />
+        </service>
+
+        <!-- 云备份触发：每日闹钟（本地令牌校验）、宿主任务结束请求（配对令牌校验）、开机补排
+             （开机时同时补排秒杀唤醒闹钟，否则重启后整点没有任何人拉起宿主） -->
         <receiver
             android:name=".ui.CloudBackupReceiver"
             android:exported="true">

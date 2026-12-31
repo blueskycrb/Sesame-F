@@ -5,9 +5,6 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 
-import java.util.ArrayList;
-import java.util.List;
-
 import io.github.daqinshihuang.sesame.util.KeepAliveHelper;
 
 /**
@@ -51,14 +48,7 @@ public final class AlipayAlarmRecoveryReceiver extends BroadcastReceiver {
             } catch (Throwable ignored) {
             }
             // 2) 拉起支付宝：进程已死时转发落空，静默唤醒主进程兜底
-            List<KeepAliveHelper.WakeTarget> targets = new ArrayList<>();
-            targets.add(new KeepAliveHelper.WakeTarget(ALIPAY_PACKAGE,
-                    "com.alipay.mobile.security.widget.receiver.WidgetJSAddReceiver",
-                    "com.alipay.widget.js.add"));
-            targets.add(new KeepAliveHelper.WakeTarget(ALIPAY_PACKAGE,
-                    "com.alipay.android.msp.core.component.CertPayReceiver",
-                    "com.alipay.android.app.pay.certpay"));
-            KeepAliveHelper.wake(context, ALIPAY_PACKAGE, targets,
+            KeepAliveHelper.wake(context, ALIPAY_PACKAGE, KeepAliveHelper.hostWakeTargets(),
                     message -> {
                         android.util.Log.i(TAG, message);
                         // 同步进模块日志：拉起方式（广播/ Activity /服务）是定位重启风暴的关键证据

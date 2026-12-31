@@ -127,6 +127,9 @@ public class FarmRequestGateTest {
                 AntFarmRpcCall.categoryOf("com.alipay.antfarm.getCharityAccount", ""));
         assertEquals(MemberActionBudget.CAT_FARM_DONATE,
                 AntFarmRpcCall.categoryOf("com.alipay.antfarm.donation", ""));
+        // 好友榜是好友数据分页，归好友分类；归捐蛋会十几轮把 140 次额度吃光，扫描被拒后通知赶鸡静默失效
+        assertEquals(MemberActionBudget.CAT_FARM_FRIEND,
+                AntFarmRpcCall.categoryOf("com.alipay.antfarm.rankingList", ""));
         assertEquals(MemberActionBudget.CAT_FARM_OTHER,
                 AntFarmRpcCall.categoryOf("com.alipay.unknown.api", ""));
         assertEquals(MemberActionBudget.CAT_FARM_OTHER, AntFarmRpcCall.categoryOf(null, null));

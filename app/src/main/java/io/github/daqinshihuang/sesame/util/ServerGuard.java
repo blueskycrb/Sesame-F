@@ -106,8 +106,12 @@ public final class ServerGuard {
     private static final Set<String> CORE_INTERFACES = new HashSet<>(Arrays.asList(
             "alipay.antforest.forest.h5.queryHomePage",
             "alipay.antforest.forest.h5.queryFriendHomePage",
-            "alipay.antforest.forest.h5.queryEnergyRanking",
+            // 好友榜实际是 antmember 前缀；写成 antforest 时全局限停期间照样拦下好友榜，
+            // 调用方拿到 "{}" 只看到「好友榜查询失败[无响应]」，整天偷不到好友能量。
+            "alipay.antmember.forest.h5.queryEnergyRanking",
             "alipay.antforest.forest.h5.fillUserRobFlag",
+            // 能量明细分页只做当日入账校准，被限停拦下会让今日统计停在旧值。
+            "alipay.antmember.forest.h5.pagingQueryEnergyRecord",
             "alipay.antmember.forest.h5.collectEnergy"));
 
     private static final long VERIFY_LOG_GAP_MS = 30 * 60_000L;

@@ -142,6 +142,20 @@ public class ApplicationHook {
 
     // 回调对象可能是 JDK Proxy，用 IdentityHashMap 避免 put/get 触发其 hashCode()
     private static final Map<Object, Object[]> rpcHookMap = Collections.synchronizedMap(new IdentityHashMap<>());
+    /**
+     * 抓包记录整理线程：H5 页面（如蚂蚁森林）一屏要发几十个 RPC，
+     * 在桥回调线程里把请求/响应 JSON 序列化成字符串再拼日志会直接拖慢页面，统一挪到这里做。
+     * 队列满时直接丢弃（抓包记录允许丢，不能让宿主卡住）。
+     */
+    private static final java.util.concurrent.ThreadPoolExecutor RPC_DUMP =
+            new java.util.concurrent.ThreadPoolExecutor(1, 1, 30L, java.util.concurrent.TimeUnit.SECONDS,
+                    new java.util.concurrent.ArrayBlockingQueue<>(256),
+                    r -> {
+                        Thread thread = new Thread(r, "Sesame-RpcDump");
+                        thread.setDaemon(true);
+                        return thread;
+                    },
+                    new java.util.concurrent.ThreadPoolExecutor.DiscardPolicy());
     private static final Map<String, PendingIntent> wakenAtTimeAlarmMap = new ConcurrentHashMap<>();
 
     @Getter
@@ -597,16 +611,20 @@ public class ApplicationHook {
                         while (!Thread.currentThread().isInterrupted()) {
                             try {
                                 Thread.sleep(1_500);
-                                for (String appId : AuthCodeBridge.pending()) {
+                                for (String reqKey : AuthCodeBridge.pending()) {
                                     try {
+                                        String appId = AuthCodeBridge.appIdOfKey(reqKey);
+                                        if (appId.isEmpty()) {
+                                            continue;
+                                        }
                                         String code = AuthCodeHelper.fetchDirect(appId);
                                         if (code != null) {
-                                            AuthCodeBridge.put(appId, code);
+                                            AuthCodeBridge.putKey(reqKey, code);
                                             Log.record("授权码桥✅[" + lpparam.processName + "][" + appId + "]");
                                         }
                                     } finally {
                                         // 每个请求只取一次：无论成败都消费掉，避免失败或缓存过期后每 1.5 秒重复取授权码
-                                        AuthCodeBridge.consume(appId);
+                                        AuthCodeBridge.consume(reqKey);
                                     }
                                 }
                             } catch (InterruptedException e) {
@@ -942,7 +960,9 @@ public class ApplicationHook {
                                                 AccountSwitchController.getRoundResumeAt());
                                         return;
                                     }
-                                    Log.record("应用版本：" + alipayVersion.getVersionString());
+                                    AlipayVersionProfile versionProfile = AlipayVersionProfile.current();
+                                    Log.record("应用版本：" + alipayVersion.getVersionString()
+                                            + "，适配档位 " + versionProfile.accountSegment + " / " + versionProfile.captchaSegment);
                                     Log.record("模块版本：" + modelVersion);
                                     Log.record("开始执行");
                                     /*
@@ -1273,6 +1293,8 @@ public class ApplicationHook {
                     return;
                 }
                 MiniProgramCaptureHook.install(classLoader, processName, ApplicationHook::miniDebugEnabled);
+                // 小程序网络补通道：ariver 触发器 / 异步请求 / TinyApp 扩展，覆盖 WebView 与 OkHttp 抓不到的厂商 SDK 上报
+                MiniProgramHook.install(classLoader, processName);
                 ensureDeferredNetworkHook();
             } catch (Throwable t) {
                 Log.printStackTrace(TAG + "#延迟安装抓包 Hook", t);
@@ -1514,6 +1536,11 @@ public class ApplicationHook {
      */
     private synchronized Boolean runInit(Boolean force, boolean exec) {
         checkBootStormOnce();
+        // 上一次进程是怎么死的（API 30+ 才有历史记录）：被内存回收/被冻结回收在日志里可查，
+        // 否则「支付宝莫名消失」只能靠猜。只在宿主进程调用——查自己包不需要额外权限。
+        if (context != null) {
+            io.github.daqinshihuang.sesame.util.ProcessExitRecorder.record(context);
+        }
         destroyHandler(force);
         // destroyHandler 只是通知旧模型线程作废，它们要到下一个检查点才真正退出。
         // 这里等它们退完再建新模型，否则新旧两代任务会同时跑 ——
@@ -1556,9 +1583,21 @@ public class ApplicationHook {
                 if (io.github.daqinshihuang.sesame.data.AppConfig.INSTANCE.getBatteryPerm() && !init && !PermissionUtil.checkBatteryPermissions()) {
                     Log.record("支付宝无始终在后台运行权限");
                     mainHandler.postDelayed(() -> {
-                        if (!PermissionUtil.checkOrRequestBatteryPermissions(context)) {
-                            android.widget.Toast.makeText(context, "请授予支付宝终在后台运行权限", android.widget.Toast.LENGTH_SHORT).show();
-                        }
+                        // 双通道：先试 root 静默加白（不弹系统页），拿不到 root 再走系统授权页。
+                        // su 授权与命令等待会阻塞，不能压在刚切回来的主线程上
+                        new Thread(() -> {
+                            if (io.github.daqinshihuang.sesame.util.DozeWhitelist
+                                    .grantWithRoot(context, HOST_PACKAGE_NAME)) {
+                                Log.record(io.github.daqinshihuang.sesame.ui.settings.DozeWhitelistPolicy
+                                        .rootSuccessText());
+                                return;
+                            }
+                            mainHandler.post(() -> {
+                                if (!PermissionUtil.checkOrRequestBatteryPermissions(context)) {
+                                    android.widget.Toast.makeText(context, "请授予支付宝终在后台运行权限", android.widget.Toast.LENGTH_SHORT).show();
+                                }
+                            });
+                        }, "Sesame-DozeWhitelist").start();
                     }, 2000);
                 }
                 // 只有 load() 成功才挂到全局: 3.9.0 曾把未加载完成的桥先赋给 rpcBridge,
@@ -1686,12 +1725,18 @@ public class ApplicationHook {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) throws Throwable {
                     Object object = param.args[15];
-                    Object[] recordArray = rpcHookMap.remove(object);
-                    if (recordArray != null) {
-                        Log.debug("记录\n时间: " + recordArray[0] + "\n方法: " + recordArray[1] + "\n参数: " + recordArray[2] + "\n数据: " + recordArray[3] + "\n");
-                    } else {
-                        Log.debug("删除记录ID: " + object.hashCode());
+                    final Object[] recordArray = rpcHookMap.remove(object);
+                    if (recordArray == null) {
+                        return;
                     }
+                    // 只搬引用，序列化与拼串交给后台线程：这里跑在 H5 桥回调线程上
+                    RPC_DUMP.execute(() -> {
+                        try {
+                            Log.debug("记录\n时间: " + recordArray[0] + "\n方法: " + recordArray[1]
+                                    + "\n参数: " + recordArray[2] + "\n数据: " + recordArray[3] + "\n");
+                        } catch (Throwable ignored) {
+                        }
+                    });
                 }
 
             });
@@ -2312,6 +2357,7 @@ public class ApplicationHook {
                     UserIdMap.unload();
                 }
                 uninstallRpcRecordHook();
+                MiniProgramHook.uninstall();
                 // 复位 MTOP dump 安装标记, 下次 initHandler 允许重新安装(mtopsdk 重载后类可能变化)
                 mtopDumpHooksInstalled = false;
                 mtopRetryCount.set(0);
@@ -3821,9 +3867,12 @@ public class ApplicationHook {
                         AppConfig.load();
                         if (miniDebugEnabled()) {
                             MiniProgramCaptureHook.install(childLoader, childProcess, ApplicationHook::miniDebugEnabled);
+                            MiniProgramHook.install(childLoader, childProcess);
                             ensureDeferredNetworkHook();
                         } else {
                             MiniProgramCaptureHook.resetWebViewDebugging();
+                            MiniProgramHook.uninstall();
+                            uninstallDeferredNetworkHook();
                         }
                     } catch (Throwable t) {
                         Log.printStackTrace(TAG + " child capture reload", t);
@@ -3845,6 +3894,7 @@ public class ApplicationHook {
                     return;
                 }
                 MiniProgramCaptureHook.install(childLoader, childProcess, ApplicationHook::miniDebugEnabled);
+                MiniProgramHook.install(childLoader, childProcess);
                 ensureDeferredNetworkHook();
             } catch (Throwable t) {
                 Log.printStackTrace(TAG + "#延迟安装子进程抓包 Hook", t);
@@ -3865,10 +3915,31 @@ public class ApplicationHook {
     }
 
     private static boolean deferredNetworkHookInstalled = false;
+    /** loadClass 监听的两条 Unhook：抓包会话结束后必须卸载，否则宿主每次类加载都要过一遍 hook */
+    private static final java.util.List<XC_MethodHook.Unhook> deferredLoadClassUnhooks = new java.util.ArrayList<>();
 
-    /** 仅在抓包开启时监听延迟加载的目标类，避免关闭状态下拖慢宿主每一次类加载。 */
+    /**
+     * 是否处于「小程序抓包会话」：小程序抓包总开关 + 手动会话同时开启。
+     * <p>PC「抓包记录」只需记录 RPC/MTOP，不该让普通 H5 页面（蚂蚁森林等）也背上
+     * 全进程 loadClass 监听这种热路径开销，所以类加载监听只认这个会话。
+     */
+    static boolean miniCaptureSession() {
+        try {
+            return io.github.daqinshihuang.sesame.ui.settings.CapturePolicy.session(
+                    Boolean.TRUE.equals(AppConfig.INSTANCE.getGameAutoCapture()),
+                    Boolean.TRUE.equals(AppConfig.INSTANCE.getGameCaptureActive()));
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /** 仅在抓包会话内监听延迟加载的目标类；非会话状态会顺手卸载已挂的监听。 */
     private static synchronized void ensureDeferredNetworkHook() {
-        if (deferredNetworkHookInstalled || !miniDebugEnabled()) {
+        if (!miniCaptureSession()) {
+            uninstallDeferredNetworkHookLocked();
+            return;
+        }
+        if (deferredNetworkHookInstalled) {
             return;
         }
         deferredNetworkHookInstalled = true;
@@ -3882,11 +3953,32 @@ public class ApplicationHook {
                     }
                 }
             };
-            XposedBridge.hookAllMethods(ClassLoader.class, "loadClass", callback);
-            XposedBridge.hookAllMethods(BaseDexClassLoader.class, "loadClass", callback);
+            deferredLoadClassUnhooks.addAll(
+                    XposedBridge.hookAllMethods(ClassLoader.class, "loadClass", callback));
+            deferredLoadClassUnhooks.addAll(
+                    XposedBridge.hookAllMethods(BaseDexClassLoader.class, "loadClass", callback));
         } catch (Throwable t) {
             Log.printStackTrace(TAG, t);
         }
+    }
+
+    /** 抓包关闭/会话结束时卸载 loadClass 监听（未安装时是空操作） */
+    private static synchronized void uninstallDeferredNetworkHook() {
+        uninstallDeferredNetworkHookLocked();
+    }
+
+    private static void uninstallDeferredNetworkHookLocked() {
+        if (!deferredNetworkHookInstalled && deferredLoadClassUnhooks.isEmpty()) {
+            return;
+        }
+        for (XC_MethodHook.Unhook unhook : deferredLoadClassUnhooks) {
+            try {
+                unhook.unhook();
+            } catch (Throwable ignored) {
+            }
+        }
+        deferredLoadClassUnhooks.clear();
+        deferredNetworkHookInstalled = false;
     }
 
     /** 把逗号分隔的模块 code 列表拆成数组 */
@@ -3924,10 +4016,14 @@ public class ApplicationHook {
             }
             if (miniDebugEnabled()) {
                 MiniProgramCaptureHook.install(classLoader, processName, ApplicationHook::miniDebugEnabled);
+                MiniProgramHook.install(classLoader, processName);
+                // 内部按「抓包会话」判断：只开了 PC 抓包记录时会顺手卸载类加载监听
                 ensureDeferredNetworkHook();
             } else {
                 // Hook 保留但回调实时读开关；停止后立即断记并关闭 WebView 调试。
                 MiniProgramCaptureHook.resetWebViewDebugging();
+                MiniProgramHook.uninstall();
+                uninstallDeferredNetworkHook();
             }
             // 令牌副本跟随抓包开关：关掉调试就立刻删副本，不留到进程重启
             if (!Boolean.TRUE.equals(AppConfig.INSTANCE.getEnableDebugLog())) {

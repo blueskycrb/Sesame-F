@@ -213,6 +213,23 @@ public class NewRpcBridge implements RpcBridge {
         }
     }
 
+    /**
+     * 是否属于「数据不是合法 JSON」的确定性失败。
+     *
+     * <p>fastjson 的解析异常（如 {@code expect ':' at 0, name version}）说明请求参数或应答体本身
+     * 不是 JSON，重试拿到的还是同一份内容，只会白等 600ms 再打两遍、把 error 日志刷成三条重复。
+     */
+    private static boolean isUnparsableJson(Throwable t) {
+        Throwable cur = t;
+        for (int depth = 0; cur != null && depth < 8; depth++, cur = cur.getCause()) {
+            String name = cur.getClass().getName();
+            if (name.endsWith("JSONException") || name.endsWith("JsonParseException")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private RpcEntity doRequestObject(RpcEntity rpcEntity, int tryCount, int retryInterval) {
         // 火力全开提升桥内重试次数；解除封印起请求间隔为 0，默认退避也同样跳过。
         tryCount = PerformanceMode.retryAttempts(tryCount);
@@ -326,6 +343,12 @@ if (innerMethod.getDeclaringClass() == Object.class) {
                 } catch (Throwable t) {
                     Log.error("new rpc request | id: " + id + " | method: " + method + " err:");
                     Log.printStackTrace(t);
+                    // 请求/响应不是合法 JSON（fastjson 解析失败）是确定性错误：同一次请求重试 3 遍
+                    // 只在同一份坏数据上打转，日志里就是三条一模一样的 JSONException。
+                    if (isUnparsableJson(t)) {
+                        Log.record("RPC数据非JSON，本次不再重试：" + method);
+                        return null;
+                    }
                     if (retryInterval < 0) {
                         try {
                             Thread.sleep(600 + RandomUtil.delay());
@@ -472,6 +495,12 @@ if (innerMethod.getDeclaringClass() == Object.class) {
                 } catch (Throwable t) {
                     Log.error("new rpc request | id: " + id + " | method: " + method + " err:");
                     Log.printStackTrace(t);
+                    // 请求/响应不是合法 JSON（fastjson 解析失败）是确定性错误：同一次请求重试 3 遍
+                    // 只在同一份坏数据上打转，日志里就是三条一模一样的 JSONException。
+                    if (isUnparsableJson(t)) {
+                        Log.record("RPC数据非JSON，本次不再重试：" + method);
+                        return null;
+                    }
                     if (retryInterval < 0) {
                         try {
                             Thread.sleep(600 + RandomUtil.delay());

@@ -38,7 +38,9 @@ public final class MemberActionPacer {
         /** 连续失败达到阈值。 */
         CONSECUTIVE_FAILURES,
         /** 单轮请求预算耗尽。 */
-        BUDGET
+        BUDGET,
+        /** 每日分类预算连续打满：剩余步骤只会被瞬间拒绝，提前收尾。 */
+        DAILY_BUDGET
     }
 
     /** 默认最小请求间隔：450ms。 */

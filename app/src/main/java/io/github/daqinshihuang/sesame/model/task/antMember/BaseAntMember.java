@@ -50,7 +50,7 @@ public abstract class BaseAntMember extends ModelTask {
     }
 
     private static final String AUX_TAG = "BaseAntMember";
-    private static final String LABEL = "会员任务";
+    private static final String LABEL = "会员任务（新版）";
     private static final String SOURCE_MAIN = "main";
     private static final String SOURCE_WELFARE = "welfare";
 
@@ -700,6 +700,12 @@ public abstract class BaseAntMember extends ModelTask {
 
     /** 占用一次每日额度；超限按分类只记一次日志，返回是否允许本次请求。 */
     protected static boolean consumeBudget(String category) {
+        // 两类任务列表取数是会员所有步骤的入口：额度只有 20，打满后连任务列表都读不到，
+        // 整轮只剩「跳过#本轮无操作」；只读查询不占每日预算，仍受节拍、轮内尝试与风控熔断约束。
+        if (MemberActionBudget.CAT_TASK_FETCH.equals(category)
+                || MemberActionBudget.CAT_TASK_QUERY.equals(category)) {
+            return true;
+        }
         boolean ok = budget().tryConsume(category, System.currentTimeMillis());
         if (!ok && !hasFlag("antmember::budget::" + category)) {
             flagDay("antmember::budget::" + category);
@@ -822,14 +828,14 @@ public abstract class BaseAntMember extends ModelTask {
             JSONObject extMap = it.lightsAdExtMap;
             if (extMap == null) {
                 Log.i(TAG, label + "⏭️跳过[" + it.name + "]#广告任务缺少扩展参数");
-                MessageUtil.MarkTaskBlackListConfirm("AntMember", "AntMemberAdTaskList", "会员广告任务", it.name);
+                MessageUtil.MarkTaskBlackListConfirm("AntMember", "AntMemberTaskList", "会员任务（新版）", it.name);
                 return;
             }
             String bizId = extMap.optString("bizId", "");
             String adId = extMap.optString("adId", "");
             if (bizId.isEmpty() || adId.isEmpty()) {
                 Log.i(TAG, label + "⏭️跳过[" + it.name + "]#广告任务缺少必要参数");
-                MessageUtil.MarkTaskBlackListConfirm("AntMember", "AntMemberAdTaskList", "会员广告任务", it.name);
+                MessageUtil.MarkTaskBlackListConfirm("AntMember", "AntMemberTaskList", "会员任务（新版）", it.name);
                 return;
             }
             int awardNum = parseIntSafe(it.awardPoint);
@@ -854,7 +860,7 @@ public abstract class BaseAntMember extends ModelTask {
                     return;
                 }
                 Log.i(TAG, label + "⏭️广告任务申请失败[" + it.name + "]#" + StringUtil.truncate(applyJo.toString(), 160));
-                MessageUtil.checkResultCodeAndMarkTaskBlackList("AntMemberAdTaskList", it.name, applyJo);
+                MessageUtil.checkResultCodeAndMarkTaskBlackList("AntMemberTaskList", it.name, applyJo);
                 setTaskCooldown(it.name, System.currentTimeMillis() / 1000L);
                 return;
             }
@@ -880,7 +886,7 @@ public abstract class BaseAntMember extends ModelTask {
                     return;
                 }
                 Log.i(TAG, label + "⏭️广告任务完成失败[" + it.name + "]#" + StringUtil.truncate(finishJo.toString(), 160));
-                MessageUtil.checkResultCodeAndMarkTaskBlackList("AntMemberAdTaskList", it.name, finishJo);
+                MessageUtil.checkResultCodeAndMarkTaskBlackList("AntMemberTaskList", it.name, finishJo);
                 setTaskCooldown(it.name, System.currentTimeMillis() / 1000L);
                 return;
             }
@@ -997,7 +1003,7 @@ public abstract class BaseAntMember extends ModelTask {
             cacheUid = uid;
             cacheAtMs = now;
             cachedResult = res;
-            if (res.ok && res.tasks.isEmpty()) {
+            if (res.tasks.isEmpty()) {
                 Status.setIntFlagToday(INT_EMPTY_COOLDOWN, (int) (now / 1000L + EMPTY_COOLDOWN_SEC));
             }
             return res;

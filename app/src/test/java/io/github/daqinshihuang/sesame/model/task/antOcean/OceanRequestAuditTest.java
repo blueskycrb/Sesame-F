@@ -95,7 +95,7 @@ public class OceanRequestAuditTest {
                 + "    public static boolean allow(String key, String category) {\n"
                 + "        return !GATE.isStopped()\n"
                 + "                && GATE.tryRequest(key, maxAttemptsFor(category))\n"
-                + "                && GATE.consumeBudget(category);\n"
+                + "                && (GATE.isCore(key, category) || GATE.consumeBudget(category));\n"
                 + "    }\n"
                 + "    static int maxAttemptsFor(String category) {\n"
                 + "        if (MemberActionBudget.CAT_OCEAN_TASK.equals(category)\n"
@@ -238,7 +238,7 @@ public class OceanRequestAuditTest {
         write(T + "MemberActionBudgetTest.java",
                 "class MemberActionBudgetTest {\n"
                         + "    void t() {\n"
-                        + "        assertEquals(241, m.size());\n"
+                        + "        assertEquals(242, m.size());\n"
                         + "        MemberActionBudget.CAT_OCEAN_HOME.getClass();\n"
                         + "        MemberActionBudget.CAT_OCEAN_FRIEND.getClass();\n"
                         + "        MemberActionBudget.CAT_OCEAN_TASK.getClass();\n"

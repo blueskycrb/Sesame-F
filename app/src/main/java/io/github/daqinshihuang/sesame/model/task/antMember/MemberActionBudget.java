@@ -62,6 +62,8 @@ public final class MemberActionBudget {
     public static final String CAT_SESAME_CLAIM = "sesame.claim";
     /** 芝麻粒每日签到。 */
     public static final String CAT_SESAME_SIGN = "sesame.sign";
+    /** 芝麻树净化点击（单轮最多 100 次，与领奖分开计）。 */
+    public static final String CAT_SESAME_TREE = "sesame.tree";
     /** 我的快递任务（推荐+普通）。 */
     public static final String CAT_EXPRESS_TASK = "express.task";
     /** 游戏中心会员场景宝箱领取。 */
@@ -553,6 +555,7 @@ public final class MemberActionBudget {
         m.put(CAT_SESAME_TASK, 20);
         m.put(CAT_SESAME_CLAIM, 20);
         m.put(CAT_SESAME_SIGN, 1);
+        m.put(CAT_SESAME_TREE, 100);
         m.put(CAT_EXPRESS_TASK, 12);
         m.put(CAT_GAME_PRIZE, 40);
         m.put(CAT_ALCHEMY_SIGN, 2);
@@ -604,17 +607,17 @@ public final class MemberActionBudget {
         m.put(CAT_STALL_FRIEND, 160);
         m.put(CAT_STALL_TASK, 160);
         m.put(CAT_STALL_SHOP, 60);
-        m.put(CAT_STALL_MANURE, 20);
+        m.put(CAT_STALL_MANURE, 40);
         m.put(CAT_STALL_HELP, 80);
         m.put(CAT_STALL_PROJECT, 20);
-        m.put(CAT_STALL_TICKET, 80);
+        m.put(CAT_STALL_TICKET, 120);
         m.put(CAT_STALL_OTHER, 40);
         m.put(CAT_OCEAN_HOME, 160);
         m.put(CAT_OCEAN_FRIEND, 240);
         m.put(CAT_OCEAN_TASK, 160);
         m.put(CAT_OCEAN_REPLICA, 80);
         m.put(CAT_OCEAN_PROP, 200);
-        m.put(CAT_OCEAN_ANSWER, 8);
+        m.put(CAT_OCEAN_ANSWER, 12);
         m.put(CAT_OCEAN_ANTFISH, 300);
         m.put(CAT_OCEAN_ANTFISH_TASK, 80);
         m.put(CAT_OCEAN_OTHER, 60);
@@ -635,7 +638,11 @@ public final class MemberActionBudget {
         m.put(CAT_SPORTS_CLUB, 200);
         m.put(CAT_SPORTS_ITEM, 20);
         m.put(CAT_SPORTS_ISLAND, 180);
-        m.put(CAT_SPORTS_OTHER, 40);
+        // 40 与实测用量差一个量级：天天动物猜一轮就要「配置 + 期号 + 任务名单 + 下注 + 领奖」
+        // 十几条请求（它按本分类计预算、落盘 animalguess_daily_budget.json），40 只够跑两轮，
+        // 之后全天日志都是「今日请求已达上限[运动其它/40]」+「执行结束-动物竞猜，耗时0秒」。
+        // 160 约合十轮，仍远低于其它模块的数百上限，只压重复空撞、不放开节奏。
+        m.put(CAT_SPORTS_OTHER, 160);
         m.put(CAT_DOGSPORT_HOME, 600);
         m.put(CAT_DOGSPORT_SIGN, 40);
         m.put(CAT_DOGSPORT_TASK, 900);
@@ -827,6 +834,9 @@ public final class MemberActionBudget {
         }
         if (CAT_SESAME_SIGN.equals(cat)) {
             return "芝麻粒签到";
+        }
+        if (CAT_SESAME_TREE.equals(cat)) {
+            return "芝麻树净化";
         }
         if (CAT_EXPRESS_TASK.equals(cat)) {
             return "我的快递任务";
