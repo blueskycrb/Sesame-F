@@ -299,6 +299,11 @@ public abstract class ModelTask extends Model {
                         Log.printStackTrace(t);
                     }
                 }
+                // 打开支付宝触发的批次里还有本次要执行的活动（每次打开串行 2 个）：
+                // 当前活动正常收尾并写好今日标记后，接着启动批次里的下一个，直到本次配额用完。
+                if (completedNormally && run.markDailyOnDone && task.generation == myGen) {
+                    continuePendingFollowUps();
+                }
                 // 身份化移除：只删本代登记的那条，避免旧代收尾误删新一代条目
                 MAIN_TASK_MAP.remove(task, run);
                 // 身份化复位：被看门狗强制接管后旧代才收尾时，不能把新一代的槽清掉
@@ -745,10 +750,12 @@ public abstract class ModelTask extends Model {
      * <p>规则：
      * <ul>
      *   <li>按配置间隔节流（appOpenIntervalHours，默认 4 小时）：距上次触发不足间隔，整轮跳过；</li>
-     *   <li>6 个活动按固定顺序（森林 → 海洋 → 庄园 → 农场 → 会员 → 金豆）分摊到每天前 6 次有效打开：
-     *       每次只执行「今日第一个还没完成」的那个活动，跑完并写好今日标记后，下一次打开才轮到下一个；</li>
-     *   <li>某个活动本轮正常跑完（含收尾 ⏳ 有遗留待领取/回查项）即写今日标记，下一次打开进入下一个活动；
-     *       只有被划后台/进程被杀/异常没跑完才不写标记，下次继续补跑同一个活动；</li>
+     *   <li>6 个活动按固定顺序（森林 → 海洋 → 庄园 → 农场 → 会员 → 金豆）分成 3 批，
+     *       每次打开串行执行 2 个「今日还没完成」的活动：第 1 次跑森林+海洋，第 2 次跑庄园+农场，
+     *       第 3 次跑会员+金豆，每天打开 3 次即可全部完成；</li>
+     *   <li>同一批内严格串行：前一个活动正常收尾并写好今日标记后，才启动下一个；
+     *       每个活动正常跑完（含收尾 ⏳ 有遗留待领取/回查项）即写今日标记，不再重复；
+     *       被划后台/进程被杀/异常没跑完则不写标记，下次打开继续补跑未完成的那个活动；</li>
      *   <li>6 个活动今日全部完成后，之后的每次打开只做轻量检查（森林收能量 + 庄园喂鸡）。</li>
      * </ul>
      * 复用原执行链的所有前置动作（轮次序号、能量清零、配置备份、RPC 请求等），
@@ -779,6 +786,8 @@ public abstract class ModelTask extends Model {
             return;
         }
         Log.record("打开支付宝：已间隔配置的触发周期，开始执行任务");
+        // 清掉上一次可能残留的续跑队列（正常流程里上一轮结束前已消费完）
+        clearPendingFollowUps();
         // 记下「本轮运行中」：进程被杀或本轮被中断时标记会留下，下次打开立即补跑
         io.github.daqinshihuang.sesame.hook.AppOpenTrigger.beginRound(UserIdMap.getCurrentUid());
 
@@ -793,44 +802,38 @@ public abstract class ModelTask extends Model {
 
         roundDispatching.incrementAndGet();
         try {
-            // 每日六个活动按固定顺序（森林 → 海洋 → 庄园 → 农场 → 会员 → 金豆），
-            // 每次打开支付宝（满触发间隔）只执行其中一个：每次挑今日第一个还没完成的活动，
-            // 直到它「完全跑完」写好今日标记，下一次打开才轮到下一个活动。
+            // 每日 6 个活动按固定顺序（森林 → 海洋 → 庄园 → 农场 → 会员 → 金豆），
+            // 每次打开支付宝（满触发间隔）串行执行其中 2 个未完成的活动：
+            // 第 1 次打开跑森林+海洋，第 2 次跑庄园+农场，第 3 次跑会员+金豆，三次即可完成全部活动。
+            // 同一轮内两个活动严格串行（前一个写好今日标记并收尾后，才启动下一个），避免同时发请求互相抢风控。
             int totalCount = 0;
-            for (ModelGroup g : io.github.daqinshihuang.sesame.hook.AppOpenTrigger.DAILY_ORDER) {
-                ModelTask candidate = findTaskByGroup(g);
-                if (candidate != null && candidate.isEnable()) {
-                    totalCount++;
-                }
-            }
-            ModelTask nextTask = null;
             int doneCount = 0;
+            List<ModelTask> pending = new ArrayList<>();
             for (ModelGroup g : io.github.daqinshihuang.sesame.hook.AppOpenTrigger.DAILY_ORDER) {
                 ModelTask candidate = findTaskByGroup(g);
                 if (candidate == null || !candidate.isEnable()) {
                     continue;
                 }
+                totalCount++;
                 if (io.github.daqinshihuang.sesame.hook.AppOpenTrigger.isDailyDone(g)) {
                     doneCount++;
                     continue;
                 }
-                nextTask = candidate;
-                break;
+                pending.add(candidate);
             }
-            if (nextTask != null) {
-                String name = nextTask.getName();
-                Log.record("打开支付宝：本次只执行【" + name + "】（" + totalCount + " 个活动按打开次数依次执行，今日已完成 "
-                        + doneCount + "/" + totalCount + "，剩余活动下次打开继续）");
-                try {
-                    // 每日标记不在起跑时写，而是传给任务线程：只有任务正常跑完且没有待领取项由收尾逻辑落盘。
-                    // 中途划掉后台/进程被杀时标记不会写，下次打开支付宝满触发间隔后继续补跑本活动。
-                    boolean started = nextTask.startTask(false, false, true);
-                    if (!started) {
-                        Log.record("打开支付宝：【" + name + "】未能启动（未启用或上一代未退出），本次跳过");
+            if (!pending.isEmpty()) {
+                List<ModelTask> batch = new ArrayList<>(
+                        pending.subList(0, Math.min(TASKS_PER_OPEN, pending.size())));
+                StringBuilder names = new StringBuilder();
+                for (int i = 0; i < batch.size(); i++) {
+                    if (i > 0) {
+                        names.append(" + ");
                     }
-                } catch (Throwable t) {
-                    Log.err("ModelTask", "打开支付宝触发失败:" + name, t);
+                    names.append(batch.get(i).getName());
                 }
+                Log.record("打开支付宝：本次依次执行【" + names + "】（" + totalCount + " 个活动，每次打开串行执行 "
+                        + TASKS_PER_OPEN + " 个，今日已完成 " + doneCount + "/" + totalCount + "，剩余活动下次打开继续）");
+                launchBatch(batch);
             } else {
                 // 六个活动今日都已完成：之后的每次打开只做轻量检查（森林收能量 + 庄园喂鸡）。
                 Log.record("打开支付宝：" + totalCount + " 个活动今日均已完成，本次只做森林收能量/庄园喂鸡检查");
@@ -855,7 +858,7 @@ public abstract class ModelTask extends Model {
         }
     }
 
-    /** 按分组查找已注册的任务实例（用于「每次打开只跑一个活动」的顺序调度）。 */
+    /** 按分组查找已注册的任务实例（用于「每次打开跑两个活动」的顺序调度）。 */
     private static ModelTask findTaskByGroup(ModelGroup group) {
         if (group == null) {
             return null;
@@ -870,6 +873,74 @@ public abstract class ModelTask extends Model {
             }
         }
         return null;
+    }
+
+    /** 每次打开支付宝串行执行的活动个数：6 个活动分 3 次打开完成（森林+海洋 / 庄园+农场 / 会员+金豆）。 */
+    public static final int TASKS_PER_OPEN = 2;
+
+    /** 本次打开批次里还没启动的后续活动（串行队列，前一个活动正常收尾后自动接着跑）。 */
+    private static final List<ModelTask> PENDING_FOLLOW_UPS = new ArrayList<>();
+
+    private static synchronized void setPendingFollowUps(List<ModelTask> rest) {
+        PENDING_FOLLOW_UPS.clear();
+        if (rest != null) {
+            PENDING_FOLLOW_UPS.addAll(rest);
+        }
+    }
+
+    private static synchronized ModelTask pollPendingFollowUp() {
+        return PENDING_FOLLOW_UPS.isEmpty() ? null : PENDING_FOLLOW_UPS.remove(0);
+    }
+
+    private static synchronized void clearPendingFollowUps() {
+        PENDING_FOLLOW_UPS.clear();
+    }
+
+    /**
+     * 启动本次打开批次：逐个尝试启动，第一个启动成功即返回；其余留在续跑队列里，
+     * 等它正常收尾后由 {@link #continuePendingFollowUps()} 接着串行启动。
+     */
+    private static void launchBatch(List<ModelTask> batch) {
+        for (int i = 0; i < batch.size(); i++) {
+            ModelTask current = batch.get(i);
+            setPendingFollowUps(batch.subList(i + 1, batch.size()));
+            boolean started = false;
+            try {
+                started = current.startTask(false, false, true);
+                if (started) {
+                    if (i > 0) {
+                        Log.record("打开支付宝：本次第 " + (i + 1) + " 个活动【" + current.getName() + "】已启动");
+                    }
+                    return;
+                }
+            } catch (Throwable t) {
+                Log.err("ModelTask", "打开支付宝触发失败:" + current.getName(), t);
+            }
+            Log.record("打开支付宝：【" + current.getName() + "】未能启动（未启用或上一代未退出），本次跳过");
+        }
+        clearPendingFollowUps();
+    }
+
+    /**
+     * 当前活动正常收尾后调用：把本次打开批次里剩下的活动接着串行启动。
+     * 启动失败的（未启用/上一代未退出）跳过，继续尝试下一个，直到队列为空。
+     */
+    private static void continuePendingFollowUps() {
+        while (true) {
+            ModelTask next = pollPendingFollowUp();
+            if (next == null) {
+                return;
+            }
+            try {
+                if (next.startTask(false, false, true)) {
+                    Log.record("打开支付宝：接着串行执行本次批次的下一个活动【" + next.getName() + "】");
+                    return;
+                }
+            } catch (Throwable t) {
+                Log.err("ModelTask", "打开支付宝续跑失败:" + next.getName(), t);
+            }
+            Log.record("打开支付宝：续跑【" + next.getName() + "】未能启动（未启用或上一代未退出），本次跳过");
+        }
     }
 
     /**
@@ -913,6 +984,8 @@ public abstract class ModelTask extends Model {
     }
 
     public static void stopAllTask() {
+        // 整轮叫停：本次打开批次里还没启动的后续活动一并作废，不再续跑
+        clearPendingFollowUps();
         // 正在跑的一轮被整轮叫停（重载/切号/宿主服务销毁等）：把「本轮运行中」标记改成已中断，
         // 下次打开支付宝时回退 4 小时计时并立即补跑，而不是把中断的一轮当成刚跑过
         if (isAnyTaskRunning()) {

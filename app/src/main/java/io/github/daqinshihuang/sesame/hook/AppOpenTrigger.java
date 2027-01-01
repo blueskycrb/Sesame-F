@@ -520,9 +520,10 @@ public final class AppOpenTrigger {
     }
 
     /**
-     * 六个活动每日执行的固定顺序：打开支付宝后的第 1 次跑森林，第 2 次跑海洋，
-     * 第 3 次跑庄园（FARM，蚂蚁庄园喂鸡），第 4 次跑农场（ORCHARD，芭芭农场），第 5 次跑会员，
-     * 第 6 次跑金豆（GOLDENBEANS，金豆夺宝）。
+     * 六个活动每日执行的固定顺序：森林 → 海洋 → 庄园（FARM，蚂蚁庄园喂鸡）→ 农场（ORCHARD，芭芭农场）
+     * → 会员 → 金豆（GOLDENBEANS，金豆夺宝）。
+     * <p>每次打开支付宝串行执行其中 2 个未完成的活动（ModelTask.TASKS_PER_OPEN）：
+     * 第 1 次打开跑森林+海洋，第 2 次跑庄园+农场，第 3 次跑会员+金豆，每天打开 3 次即可全部完成。
      */
     public static final ModelGroup[] DAILY_ORDER = new ModelGroup[]{
             ModelGroup.FOREST, ModelGroup.OCEAN, ModelGroup.FARM, ModelGroup.ORCHARD, ModelGroup.MEMBER,
