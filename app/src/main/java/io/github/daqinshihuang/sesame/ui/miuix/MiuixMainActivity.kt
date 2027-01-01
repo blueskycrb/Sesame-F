@@ -1165,7 +1165,7 @@ fun LogRecordSettings(
             onReloadConfig()
             if (!it) clearLogAsync("farm")
         }
-        // 5 个活动各有独立分类日志：森林/庄园用专用开关（旧配置字段），海洋/农场/会员复用模块日志开关。
+        // 6 个活动各有独立分类日志：森林/庄园用专用开关（旧配置字段），海洋/农场/会员/金豆复用模块日志开关。
         var ocean by remember { mutableStateOf(AppConfig.INSTANCE.isModuleLogEnabled("OCEAN")) }
         LogSwitchRow("海洋记录", ocean, onClick = { onOpenLog(LogType.MODULE_OCEAN) }) {
             ocean = it
@@ -1190,7 +1190,15 @@ fun LogRecordSettings(
             onReloadConfig()
             if (!it) FileUtil.clearLog(LogType.MODULE_MEMBER.prefix)
         }
-        // 好友/金豆/其他/信息/贴浇属于被裁功能，已移除开关。
+        var goldenBeans by remember { mutableStateOf(AppConfig.INSTANCE.isModuleLogEnabled("GOLDENBEANS")) }
+        LogSwitchRow("金豆记录", goldenBeans, onClick = { onOpenLog(LogType.GOLDENBEANS) }) {
+            goldenBeans = it
+            AppConfig.INSTANCE.setModuleLogEnabled("GOLDENBEANS", it)
+            AppConfig.save()
+            onReloadConfig()
+            if (!it) FileUtil.clearLog(LogType.GOLDENBEANS.prefix)
+        }
+        // 好友/其他/信息/贴浇属于被裁功能，已移除开关。
         var debug by remember { mutableStateOf(AppConfig.INSTANCE.enableDebugLog ?: false) }
         LogSwitchRow(
             "抓包记录", debug,

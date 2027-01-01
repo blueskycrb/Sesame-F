@@ -175,9 +175,9 @@ enum class LogType(val displayName: String) {
 
 /**
  * 日志页顶部分类：精简版只展示有实际内容且与被保留活动相关的分类。
- * 5 个活动各有独立记录页：森林(FOREST)/海洋(OCEAN)/庄园(FARM)/农场(ORCHARD)/会员(MEMBER)，
+ * 6 个活动各有独立记录页：森林(FOREST)/海洋(OCEAN)/庄园(FARM)/农场(ORCHARD)/会员(MEMBER)/金豆(GOLDENBEANS)，
  * 其中海洋/农场/会员写 module-<GROUP> 独立文件，流程同时保留在「运行日志」中（带模块 tag）。
- * 金豆/其他/好友/信息/贴浇 等被裁功能保留枚举以兼容历史 logTabOrder 与代码引用，不再显示。
+ * 其他/好友/信息/贴浇 等被裁功能保留枚举以兼容历史 logTabOrder 与代码引用，不再显示。
  */
 enum class LogTab(val label: String, val types: List<LogType>) {
     TOTAL("总记录", listOf(LogType.TOTAL)),
@@ -194,7 +194,7 @@ enum class LogTab(val label: String, val types: List<LogType>) {
     ERROR("异常", listOf(LogType.ERROR)),
     RUNTIME("运行", listOf(LogType.RUNTIME));
 
-    /** 设置页勾选了才会出现在顶栏分类条；精简版放行 5 个活动 + 抓包/运行/异常/总记录。 */
+    /** 设置页勾选了才会出现在顶栏分类条；精简版放行 6 个活动 + 抓包/运行/异常/总记录。 */
     val enabled: Boolean
         get() = when (this) {
             TOTAL -> AppConfig.INSTANCE.isModuleLogEnabled("TOTAL")
@@ -203,11 +203,12 @@ enum class LogTab(val label: String, val types: List<LogType>) {
             FARM -> AppConfig.INSTANCE.enableFarmLog ?: true
             ORCHARD -> AppConfig.INSTANCE.isModuleLogEnabled("ORCHARD")
             MEMBER -> AppConfig.INSTANCE.isModuleLogEnabled("MEMBER")
+            GOLDENBEANS -> AppConfig.INSTANCE.isModuleLogEnabled("GOLDENBEANS")
             DEBUG -> (AppConfig.INSTANCE.enableDebugLog ?: false) ||
                     (AppConfig.INSTANCE.gameAutoCapture ?: true)
             ERROR -> AppConfig.INSTANCE.enableViewErrorLog ?: true
             RUNTIME -> AppConfig.INSTANCE.enableViewRuntimeLog ?: true
-            // 金豆/其他/好友/信息/贴浇 属于被裁功能，精简版不再显示
+            // 其他/好友/信息/贴浇 属于被裁功能，精简版不再显示
             else -> false
         }
 

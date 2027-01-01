@@ -745,11 +745,11 @@ public abstract class ModelTask extends Model {
      * <p>规则：
      * <ul>
      *   <li>按配置间隔节流（appOpenIntervalHours，默认 4 小时）：距上次触发不足间隔，整轮跳过；</li>
-     *   <li>5 个活动按固定顺序（森林 → 海洋 → 庄园 → 农场 → 会员）分摊到每天前 5 次有效打开：
+     *   <li>6 个活动按固定顺序（森林 → 海洋 → 庄园 → 农场 → 会员 → 金豆）分摊到每天前 6 次有效打开：
      *       每次只执行「今日第一个还没完成」的那个活动，跑完并写好今日标记后，下一次打开才轮到下一个；</li>
      *   <li>某个活动本轮正常跑完（含收尾 ⏳ 有遗留待领取/回查项）即写今日标记，下一次打开进入下一个活动；
      *       只有被划后台/进程被杀/异常没跑完才不写标记，下次继续补跑同一个活动；</li>
-     *   <li>5 个活动今日全部完成后，之后的每次打开只做轻量检查（森林收能量 + 庄园喂鸡）。</li>
+     *   <li>6 个活动今日全部完成后，之后的每次打开只做轻量检查（森林收能量 + 庄园喂鸡）。</li>
      * </ul>
      * 复用原执行链的所有前置动作（轮次序号、能量清零、配置备份、RPC 请求等），
      * 只是把「逐模型起跑」换成带节流的单活动版本。
@@ -793,9 +793,16 @@ public abstract class ModelTask extends Model {
 
         roundDispatching.incrementAndGet();
         try {
-            // 每日五个活动按固定顺序（森林 → 海洋 → 庄园 → 农场 → 会员），
+            // 每日六个活动按固定顺序（森林 → 海洋 → 庄园 → 农场 → 会员 → 金豆），
             // 每次打开支付宝（满触发间隔）只执行其中一个：每次挑今日第一个还没完成的活动，
             // 直到它「完全跑完」写好今日标记，下一次打开才轮到下一个活动。
+            int totalCount = 0;
+            for (ModelGroup g : io.github.daqinshihuang.sesame.hook.AppOpenTrigger.DAILY_ORDER) {
+                ModelTask candidate = findTaskByGroup(g);
+                if (candidate != null && candidate.isEnable()) {
+                    totalCount++;
+                }
+            }
             ModelTask nextTask = null;
             int doneCount = 0;
             for (ModelGroup g : io.github.daqinshihuang.sesame.hook.AppOpenTrigger.DAILY_ORDER) {
@@ -812,8 +819,8 @@ public abstract class ModelTask extends Model {
             }
             if (nextTask != null) {
                 String name = nextTask.getName();
-                Log.record("打开支付宝：本次只执行【" + name + "】（5 个活动按打开次数依次执行，今日已完成 "
-                        + doneCount + "/5，剩余活动下次打开继续）");
+                Log.record("打开支付宝：本次只执行【" + name + "】（" + totalCount + " 个活动按打开次数依次执行，今日已完成 "
+                        + doneCount + "/" + totalCount + "，剩余活动下次打开继续）");
                 try {
                     // 每日标记不在起跑时写，而是传给任务线程：只有任务正常跑完且没有待领取项由收尾逻辑落盘。
                     // 中途划掉后台/进程被杀时标记不会写，下次打开支付宝满触发间隔后继续补跑本活动。
@@ -825,8 +832,8 @@ public abstract class ModelTask extends Model {
                     Log.err("ModelTask", "打开支付宝触发失败:" + name, t);
                 }
             } else {
-                // 五个活动今日都已完成：之后的每次打开只做轻量检查（森林收能量 + 庄园喂鸡）。
-                Log.record("打开支付宝：5 个活动今日均已完成，本次只做森林收能量/庄园喂鸡检查");
+                // 六个活动今日都已完成：之后的每次打开只做轻量检查（森林收能量 + 庄园喂鸡）。
+                Log.record("打开支付宝：" + totalCount + " 个活动今日均已完成，本次只做森林收能量/庄园喂鸡检查");
                 try {
                     io.github.daqinshihuang.sesame.model.task.antForest.ForestEnergyCheck.checkAndCollect("打开支付宝");
                 } catch (Throwable t) {

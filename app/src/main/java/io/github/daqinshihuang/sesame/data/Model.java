@@ -42,7 +42,16 @@ public abstract class Model {
     }
 
     public Model() {
-        this.enableField = new BooleanModelField("enable", getEnableFieldName(), false);
+        this.enableField = new BooleanModelField("enable", getEnableFieldName(), isDefaultEnable());
+    }
+
+    /**
+     * 模块总开关的代码默认值（配置里没有该键时生效）。
+     * <p>默认全部关闭；精简版默认要自动运行的活动（如金豆夺宝）可覆写返回 true，
+     * 老配置里缺少该模块的键时也能直接启用，不必手工去配置页勾选。
+     */
+    protected boolean isDefaultEnable() {
+        return false;
     }
 
     public String getEnableFieldName() {

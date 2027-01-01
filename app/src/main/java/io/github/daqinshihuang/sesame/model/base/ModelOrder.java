@@ -46,7 +46,7 @@ public class ModelOrder {
     private static final List<Class<? extends Model>> clazzList = new ArrayList<>();
 
     static {
-        // ===== 精简版：只保留 基础 + 森林 / 海洋 / 庄园 / 农场 / 会员 五个活动 =====
+        // ===== 精简版：只保留 基础 + 森林 / 海洋 / 庄园 / 农场 / 会员 / 金豆 六个活动 =====
         // 其余模块源码全部保留（可编译、可随时回退），仅从调度注册表移除：
         //   - 配置页只显示已注册模块（Model.getGroupModelConfig 基于 modelArray）
         //   - 一轮执行 startAllTask 只跑已注册模块
@@ -56,6 +56,7 @@ public class ModelOrder {
         clazzList.add(AntOrchard.class);     // 农场
         clazzList.add(AntOcean.class);       // 海洋
         clazzList.add(AntMember.class);      // 会员
+        clazzList.add(goldenbeans.class);    // 金豆夺宝（第 6 个活动：金豆乐园签到/任务/抽奖/矿工）
         // ===== 以下模块在精简版中停用（源码保留，取消注释即可恢复）=====
         // clazzList.add(FriendCleanupModel.class);
         // clazzList.add(AncientTree.class);
@@ -70,7 +71,6 @@ public class ModelOrder {
         // clazzList.add(ParcelJourney.class);
         // clazzList.add(GreenFinance.class);
         // clazzList.add(ConsumeGold.class);
-        // clazzList.add(goldenbeans.class);
         // clazzList.add(OtherTask.class);
         // clazzList.add(ManualTaskModel.class);
         // clazzList.add(FriendManage.class);
