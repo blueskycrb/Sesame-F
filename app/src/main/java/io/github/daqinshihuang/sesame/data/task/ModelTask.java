@@ -281,25 +281,19 @@ public abstract class ModelTask extends Model {
                 // 打开支付宝触发的活动：只有本轮正常跑完且未被代际作废才计入当日尝试。
                 // 进程被杀（划掉后台）不会进入收尾逻辑，取消（代际递增）或抛异常也不计数，
                 // 下次（过了触发间隔）打开支付宝会继续补跑这个活动。
-                // 每日标记写入规则：
-                //   - 本轮 ✅ 完成 / ✅ 无操作（没有待完成、待领取项）→ 写「今日已完成」标记，进入下一个活动；
-                //   - 本轮 ⏳ 仍有待完成/待领取 → 不写标记，下次打开支付宝继续补跑同一个活动；
-                //     最多尝试 MAX_ATTEMPTS_PER_DAY（首轮+2次补跑）次，达到上限才写标记跳过，
-                //     避免被限流/冷却卡住时一天反复撞同一个接口。
+                // 每日标记写入规则：本轮正常跑完（completedNormally）就写「今日已完成」标记，
+                // 下一次打开进入下一个活动——即使收尾是 ⏳（个别任务级遗留待领取/回查/限流），
+                // 也照常推进：否则一个活动卡 3 次补跑，前面几天根本轮不到后面 4 个活动。
+                // 遗留项由模块下一次运行（次日）按列表复核补领；被杀/异常没跑完则不写标记。
                 if (completedNormally && run.markDailyOnDone && task.generation == myGen) {
                     try {
                         int attempts = io.github.daqinshihuang.sesame.hook.AppOpenTrigger.noteAttempt(group);
+                        io.github.daqinshihuang.sesame.hook.AppOpenTrigger.markDailyDone(group);
                         if (!unresolved) {
-                            io.github.daqinshihuang.sesame.hook.AppOpenTrigger.markDailyDone(group);
                             Log.record("每日进度：" + task.getName() + "今日已完成（第 " + attempts + " 次尝试）");
-                        } else if (attempts >= io.github.daqinshihuang.sesame.hook.AppOpenTrigger.MAX_ATTEMPTS_PER_DAY) {
-                            io.github.daqinshihuang.sesame.hook.AppOpenTrigger.markDailyDone(group);
-                            Log.record("每日进度：" + task.getName() + "⏳今日补跑已达上限(" + attempts
-                                    + "次)，标记今日已完成，剩余待领取项待明日再处理");
                         } else {
-                            Log.record("每日进度：" + task.getName() + "⏳本轮未完成，保留补跑机会（今日第 "
-                                    + attempts + "/" + io.github.daqinshihuang.sesame.hook.AppOpenTrigger.MAX_ATTEMPTS_PER_DAY
-                                    + " 次尝试），下次打开支付宝满触发间隔后继续补跑本活动");
+                            Log.record("每日进度：" + task.getName() + "今日已执行（第 " + attempts
+                                    + " 次尝试）⏳有遗留待领取/待回查项，不阻塞调度，下次打开进入下一个活动（遗留项明日再复核）");
                         }
                     } catch (Throwable t) {
                         Log.printStackTrace(t);
@@ -753,8 +747,8 @@ public abstract class ModelTask extends Model {
      *   <li>按配置间隔节流（appOpenIntervalHours，默认 4 小时）：距上次触发不足间隔，整轮跳过；</li>
      *   <li>5 个活动按固定顺序（森林 → 海洋 → 庄园 → 农场 → 会员）分摊到每天前 5 次有效打开：
      *       每次只执行「今日第一个还没完成」的那个活动，跑完并写好今日标记后，下一次打开才轮到下一个；</li>
-     *   <li>某个活动本轮以「⏳仍有待完成/待领取」收尾时不写今日标记，下次打开继续补跑同一个活动，
-     *       最多尝试 3 次（首轮 + 2 次补跑），达上限后标记今日完成进入下一个活动；</li>
+     *   <li>某个活动本轮正常跑完（含收尾 ⏳ 有遗留待领取/回查项）即写今日标记，下一次打开进入下一个活动；
+     *       只有被划后台/进程被杀/异常没跑完才不写标记，下次继续补跑同一个活动；</li>
      *   <li>5 个活动今日全部完成后，之后的每次打开只做轻量检查（森林收能量 + 庄园喂鸡）。</li>
      * </ul>
      * 复用原执行链的所有前置动作（轮次序号、能量清零、配置备份、RPC 请求等），
