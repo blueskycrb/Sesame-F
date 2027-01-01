@@ -45,6 +45,19 @@ public class TaskAttemptPolicy {
     /** 「行为已发」（行为伪造/调用点自报，非伪申报）的当日标记前缀：同一天补跑不按兜底未生效拉黑。 */
     private static final String BEHAVIOR_SENT_PREFIX = "attemptBehaviorSent::";
 
+    /**
+     * 调用点自报「行为已发」：行为（浇水/收能量/看一眼/能量雨/第三方上报）已真实发出，
+     * 但服务端列表确认有延迟。当日补跑再见到该任务时不按「兜底未生效」交自动黑名单，
+     * 仅按当日已试跳过，次日重新尝试。
+     * <p>必须在行为发出之后、列表探针之前调用（见森林 {@code probeVitalityDone}）。
+     */
+    public static void markBehaviorSent(String key) {
+        if (key == null) {
+            return;
+        }
+        Status.flagToday(BEHAVIOR_SENT_PREFIX + sanitize(key));
+    }
+
     /** 已交给兜底方案的记录：{定位键: 记录时间戳}，跨天留存，用于下一轮判定兜底是否生效 */
     private static final String KEY_TRIGGERED = "taskAttemptPolicy.triggeredFallback";
 

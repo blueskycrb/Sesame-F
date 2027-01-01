@@ -524,7 +524,7 @@ public final class AppOpenTrigger {
      * 第 3 次跑庄园，第 4 次跑农场，第 5 次跑会员。
      */
     public static final ModelGroup[] DAILY_ORDER = new ModelGroup[]{
-            ModelGroup.FOREST, ModelGroup.OCEAN, ModelGroup.FARM, ModelGroup.ORCHARD, ModelGroup.MEMBER
+            ModelGroup.FOREST, ModelGroup.OCEAN, ModelGroup.ORCHARD, ModelGroup.FARM, ModelGroup.MEMBER
     };
 
     /** 森林与其余活动一致：每日一次（完成后同样写每日标记，避免每次满足间隔就重复跑）。 */

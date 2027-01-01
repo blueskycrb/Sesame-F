@@ -807,6 +807,9 @@ final class AntForestTask {
      * <p>返回 false 只表示"本次没等到确认"，不代表行为没发出；日志据此如实措辞。
      */
     private static boolean probeVitalityDone(String sceneCode, String taskType) {
+        // 走到这里说明行为已经发出（浇水/收能量/看一眼/能量雨）：先落「行为已发」标记，
+        // 同日再补跑时列表可能还没确认，不能按「兜底未生效」把它交自动黑名单（次日再重新尝试）。
+        TaskAttemptPolicy.markBehaviorSent("forest::" + sceneCode + "/" + taskType);
         for (int round = 0; round < VITALITY_PROBE_ROUNDS; round++) {
             if (ForestRequestGate.isStopped()) {
                 break;
@@ -816,9 +819,10 @@ final class AntForestTask {
                 return true;
             }
         }
-        Log.forest("森林任务⏳[" + taskType + "]#行为已发但列表未确认，下次运行重试");
-        // 行为已发但本轮未确认完成：声明未完成，保留当日补跑机会
-        Log.markUnresolved();
+        Log.forest("森林任务⏳[" + taskType + "]#行为已发但列表未确认，下次运行复核领取");
+        // 仅任务级延迟（服务端回查有延迟/当日额度冷却），不是森林模块没跑完：
+        // 不声明 markUnresolved，否则整个森林会被判 ⏳、不写每日标记，下一次打开又补跑森林，
+        // 后面四个活动一直轮不到。次日列表若变 FINISHED，森林会正常复核补领。
         return false;
     }
 
