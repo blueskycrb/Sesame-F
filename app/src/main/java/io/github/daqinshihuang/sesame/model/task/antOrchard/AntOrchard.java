@@ -3028,8 +3028,14 @@ public class AntOrchard extends ModelTask {
             JSONArray taskArray = jo.optJSONArray("taskList");
             if (taskArray != null) {
                 handleTaskList(taskArray);
-                // 触发已完成任务的奖励
+                // 先领旧快照里本来就已完成的任务
                 triggerTbTask(taskArray);
+                // 本轮新完成的任务（finishTask/doFarmTask/游戏上报只写「已触发/完成，以列表为准」）
+                // 在旧快照里还是 TODO，上面那次领不到；重拉一次列表把刚转 FINISHED 的奖励当场领掉，
+                // 否则要等次日农场再跑时才补领（表现为「任务都完成了却没领到肥料」）。
+                if (!OrchardRequestGate.isStopped()) {
+                    triggerTbTask();
+                }
             } else {
                 triggerTbTask();
             }
